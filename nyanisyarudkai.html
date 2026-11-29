@@ -5908,15 +5908,32 @@ function yokaiCircuitZones(){
 }
 // 地面に穴：掘割の所の地面の頂点を、道の高さより下へ下げる(道から離れるほど元の高さへ戻す)。トンネルの上は地面のまま
 function yokaiCircuitCarveGround(ground){
-  const {cut,tunnel}=yokaiCircuitZones();if(!cut.length)return;const samples=[];
+  const {cut}=yokaiCircuitZones();if(!cut.length)return;const samples=[];
   for(const z of cut)for(let d=z.from-6;d<=z.to+6;d+=3){const tr=getTrackAtDist(d);samples.push({x:tr.p.x,z:tr.p.z,y:tr.p.y+ROAD_Y});}
-  // トンネルの出入口近くは天井が地面より上に出るので、地面が筒の中を横切って入口が緑にふさがる。天井が地面+1mより高い所(と網目1つ分先)も下げる
-  for(const z of tunnel)for(let d=z.from;d<=z.to;d+=3){const tr=getTrackAtDist(d),y=tr.p.y+ROAD_Y;if(y+YOKAI_CIRCUIT_CUT.height>GROUND_Y-1||[-8,8].some(k=>{const q=getTrackAtDist(d+k);return q.p.y+ROAD_Y+YOKAI_CIRCUIT_CUT.height>GROUND_Y-1;}))samples.push({x:tr.p.x,z:tr.p.z,y});}
   const {width,height}=ground.geometry.parameters,geo=new THREE.PlaneGeometry(width,height,Math.ceil(width/6),Math.ceil(height/6)),pos=geo.attributes.position,half=ROAD_HALF+WALL_OFFSET+1.5;
   for(let i=0;i<pos.count;i++){const wx=ground.position.x+pos.getX(i),wz=ground.position.z-pos.getY(i);let y=GROUND_Y;
     for(const sp of samples){const dist=Math.hypot(wx-sp.x,wz-sp.z);if(dist>half+40)continue;y=Math.min(y,sp.y-1.2+Math.max(0,dist-half)*.9);}
     pos.setZ(i,y-GROUND_Y);}
-  geo.computeVertexNormals();ground.geometry.dispose();ground.geometry=geo;
+  // トンネルの筒の中を通る地面の三角形は消す(網目が6mなので、地面の高さを変えるだけでは坂が筒の中を横切る)
+  const hits=yokaiCircuitTubeHits(geo,ground),idx=geo.index.array,keep=[];
+  for(let f=0;f<idx.length;f+=3)if(!hits.has(f/3))keep.push(idx[f],idx[f+1],idx[f+2]);
+  geo.setIndex(keep);geo.computeVertexNormals();ground.geometry.dispose();ground.geometry=geo;ground.userData.tubeRemoved=hits.size;
+}
+// 地面の三角形のうち、トンネルの筒の中(道の中心から筒の壁+0.5mの内側で、天井+0.3mより低い所)を通るものの番号。三角形の中の15点で調べる
+function yokaiCircuitTubeHits(geo,ground){
+  const {tunnel}=yokaiCircuitZones(),hits=new Set();if(!tunnel.length||!geo.index)return hits;
+  const C=YOKAI_CIRCUIT_CUT,w=ROAD_HALF+WALL_OFFSET+.8+.5,cell=4,grid=new Map();
+  for(const z of tunnel)for(let d=z.from-2;d<=z.to+2;d+=1){const tr=getTrackAtDist(d),k=Math.floor(tr.p.x/cell)+','+Math.floor(tr.p.z/cell);if(!grid.has(k))grid.set(k,[]);grid.get(k).push({x:tr.p.x,z:tr.p.z,top:tr.p.y+ROAD_Y+C.height+.3});}
+  let x0=Infinity,x1=-Infinity,z0=Infinity,z1=-Infinity;for(const l of grid.values())for(const p of l){x0=Math.min(x0,p.x);x1=Math.max(x1,p.x);z0=Math.min(z0,p.z);z1=Math.max(z1,p.z);}x0-=20;x1+=20;z0-=20;z1+=20;
+  const pos=geo.attributes.position,idx=geo.index.array,P=[0,1,2].map(()=>new THREE.Vector3()),q=new THREE.Vector3();
+  const near=(x,z)=>{const cx=Math.floor(x/cell),cz=Math.floor(z/cell);let best=null,bd=Infinity;for(let i=-2;i<=2;i++)for(let j=-2;j<=2;j++){const l=grid.get((cx+i)+','+(cz+j));if(l)for(const p of l){const dd=(p.x-x)**2+(p.z-z)**2;if(dd<bd){bd=dd;best=p;}}}return best?{p:best,dist:Math.sqrt(bd)}:null;};
+  for(let f=0;f<idx.length;f+=3){
+    {const i=idx[f],x=ground.position.x+pos.getX(i),z=ground.position.z-pos.getY(i);if(x<x0||x>x1||z<z0||z>z1)continue;}
+    for(let k=0;k<3;k++){const i=idx[f+k];P[k].set(ground.position.x+pos.getX(i),ground.position.y+pos.getZ(i),ground.position.z-pos.getY(i));}
+    const c=near((P[0].x+P[1].x+P[2].x)/3,(P[0].z+P[1].z+P[2].z)/3);if(!c||c.dist>w+8)continue;
+    let hit=false;for(let a=0;a<=4&&!hit;a++)for(let b=0;a+b<=4;b++){const u=a/4,v=b/4;q.copy(P[0]).multiplyScalar(1-u-v).addScaledVector(P[1],u).addScaledVector(P[2],v);const n=near(q.x,q.z);if(n&&n.dist<w&&q.y<n.p.top){hit=true;break;}}
+    if(hit)hits.add(f/3);}
+  return hits;
 }
 function yokaiCircuitTunnel(group){
   const {tunnel}=yokaiCircuitZones();if(!tunnel.length)return;const C=YOKAI_CIRCUIT_CUT,w=ROAD_HALF+WALL_OFFSET+.8;
@@ -5950,12 +5967,13 @@ if(new URLSearchParams(location.search).has('circuitdiag')){
   setInterval(()=>{try{
     const def=TRACKS[currentKey];if(!def?.yokaiCircuit){el.textContent='circuitdiag：妖怪サーキットではない ('+currentKey+')';return;}
     const z=yokaiCircuitZones(),lap=totalLength/(def.laps||1),me=((s%lap)+lap)%lap,tr=getTrackAtDist(me),roadY=tr.p.y+ROAD_Y,g=ground?.geometry,segs=g?.parameters?(g.parameters.widthSegments+'x'+g.parameters.heightSegments):'-';
+    if(g&&el.dataset.geo!==g.uuid){el.dataset.geo=g.uuid;el.dataset.left=yokaiCircuitTubeHits(g,ground).size;}const tubeLeft=el.dataset.left;
     let tube=0,portal=0;yokaiCircuitRun?.group.traverse(o=>{if(o.name==='yokaiCircuitTunnel')tube++;if(o.name==='yokaiCircuitPortal')portal++;});
     let minY=Infinity,minD=0;for(let d=0;d<lap;d+=5){const y=getTrackAtDist(d).p.y+ROAD_Y;if(y<minY){minY=y;minD=d;}}
     el.textContent=[`circuitdiag 1周${lap.toFixed(0)}m 今${me.toFixed(0)}m 周回${def.laps}`,
       `道の高さ${roadY.toFixed(2)} 地面${GROUND_Y} 深さ${(GROUND_Y-roadY).toFixed(2)} 一番低い道${minY.toFixed(1)}(${minD}m)`,
       `掘割 ${z.cut.map(c=>c.from+'-'+c.to).join(', ')||'なし'}`,`トンネル ${z.tunnel.map(c=>c.from+'-'+c.to).join(', ')||'なし'}`,
-      `地面の網目 ${segs} 地面の位置y ${ground?.position.y.toFixed(2)} 見える${ground?.visible}`,`トンネルの筒${tube} 門${portal} 景色の部品${yokaiCircuitRun?.group.children.length??'-'}`,
+      `地面の網目 ${segs} 地面の位置y ${ground?.position.y.toFixed(2)} 見える${ground?.visible} 筒の中の地面${tubeLeft} (消した${ground?.userData.tubeRemoved??'-'})`,`トンネルの筒${tube} 門${portal} 景色の部品${yokaiCircuitRun?.group.children.length??'-'}`,
       `カメラy ${camera.position.y.toFixed(2)} (道より${(camera.position.y-roadY).toFixed(2)}m上)`].join('\n');
   }catch(e){el.textContent='circuitdiag エラー '+e.message;}},300);
 }
