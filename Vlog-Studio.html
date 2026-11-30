@@ -6900,6 +6900,8 @@ const vlogStartLatencySummary=list=>{
 const EXPORT_PREWARM=(()=>{try{return new URLSearchParams(location.search).get('exportwarm')==='on';}catch{return false;}})();
 // なめらか書き出し（実時間で録画せず、1コマずつ描いて時刻付きでエンコードする）を標準にする。
 // WebCodecs が使えない端末では自動で実時間の録画に切り替える。?exportengine=realtime で実時間の録画を選べる。
+// 観測用: URL に ?zoomdiag=1 を付けると、プレビューの左上に拡大まわりの状態を出す。
+const ZOOM_DIAG=(()=>{try{return new URLSearchParams(location.search).get('zoomdiag')==='1';}catch{return false;}})();
 const EXPORT_FRAME_ENGINE=(()=>{try{return new URLSearchParams(location.search).get('exportengine')!=='realtime';}catch{return true;}})();
 // 書き出しの新方式（WebCodecs で1コマずつエンコード）の可否を実機で決めるため、使える機能を調べて診断に出す。
 const VLOG_CODEC_PROBE={done:false};
@@ -24092,7 +24094,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       return {...c,_zoom:{z,x:fit(zoom.x),y:fit(zoom.y),sharp}};
     });
     clipsRef.current=next; setClips(next);
-    requestAnimationFrame(()=>drawFrameRef.current(timeRef.current));
+    // 描画は33ミリ秒以内の描き直しを捨てるので、強制の印を付ける（最後の倍率が描かれずに残らないように）。
+    requestAnimationFrame(()=>{ try{ drawFrameRef.current._forceNext=true; drawFrameRef.current(timeRef.current); }catch{} });
   };
   const beginZoomEdit=()=>{ if(!zoomGestureRef.current.before) zoomGestureRef.current.before=editSnapshot(); };
   const finishZoomEdit=()=>{ const before=zoomGestureRef.current.before; zoomGestureRef.current.before=null; if(before) recordEdit(before,{label:'拡大'}); };
@@ -24149,13 +24152,25 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     clearTimeout(zoomWheelTimerRef.current);
     zoomWheelTimerRef.current=setTimeout(finishZoomEdit,600);
   };
+  // 操作面は出直すことがあるので、描くたびに付け直す（付け外しは軽い）。
   useEffect(()=>{
     const el=zoomOverlayRef.current;
     if(!el) return;
     const onWheel=e=>zoomWheelRef.current?.(e);
     el.addEventListener('wheel',onWheel,{passive:false});
     return ()=>el.removeEventListener('wheel',onWheel);
-  },[zoomPickerId,mode]);
+  });
+  // 調整中の素材が無くなったら（削除・切り分け・逆再生で ID が変わったなど）、調整を終える。
+  useEffect(()=>{
+    if(zoomPickerId && !clips.some(c=>c.id===zoomPickerId)) setZoomPickerId(null);
+  },[clips,zoomPickerId]);
+  // 観測用（?zoomdiag=1）: 表を0.5秒ごとに描き直す。
+  const [zoomDiagTick,setZoomDiagTick]=useState(0);
+  useEffect(()=>{
+    if(!ZOOM_DIAG) return;
+    const timer=setInterval(()=>setZoomDiagTick(v=>v+1),500);
+    return ()=>clearInterval(timer);
+  },[]);
   const openProjectList=()=>{handleStop();setProjectBulkIds(null);refreshProjectList().catch(error=>setProjectError(error?.message||'作業一覧を開けません。'));setProjectGate(true);};
   return React.createElement('div', {className:'soft-editorial-ui camera-shell min-h-[100vh] bg-[#0a0a0b] text-white flex flex-col select-none', style:{fontFamily:'-apple-system,BlinkMacSystemFont,sans-serif'}},
     // 1段目「この作品」: 作品名（押すと作業一覧）と保存の状態（押すと今すぐ保存）、おまかせ・書き出し。
@@ -24801,6 +24816,27 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           )
         ),
 
+        ZOOM_DIAG && (()=>{
+          const t=timeRef.current;
+          const dc=clips.find(c=>t>=c.timelineStart && t<c.timelineStart+c.duration);
+          const media=dc ? (dc.type==='photo'?photoRefs.current.get(dc.id):videoRefs.current.get(dc.id)) : null;
+          const dims=media ? vlogMediaDimensions(media,dc) : null;
+          const cv=canvasRef.current;
+          const eff=dc ? vlogZoomOf(dc) : null;
+          const lines=[
+            `tick ${zoomDiagTick} t ${t.toFixed(2)}`,
+            `比率 ${aspectMode} / canvas ${cv?.width}×${cv?.height} / 表示 ${cv?Math.round(cv.clientWidth):'-'}×${cv?Math.round(cv.clientHeight):'-'}`,
+            `素材 ${dc?dc.name:'なし'} (${dc?.type||'-'})`,
+            `設定 _zoom ${dc?._zoom?JSON.stringify(dc._zoom):'なし'}`,
+            `実際の拡大 ${eff?`${eff.z}倍 中心(${eff.x.toFixed(3)},${eff.y.toFixed(3)})`:'なし'} くっきり ${dc?vlogZoomSharpAmount(dc):'-'}`,
+            `はめ方 ${fitMode} / 縦優先 ${verticalPriority?'ON':'OFF'} / 縦モード ${dc?._verticalMode||'contain-black'}`,
+            `素材の大きさ ${dims?`${dims.width}×${dims.height}`:'-'} / 調整中 ${zoomPickerId||'なし'}`,
+            `最後の描画 ${drawFrameRef.current?._lastDraw?Math.round(performance.now()-drawFrameRef.current._lastDraw)+'ms前':'-'}`
+          ];
+          return React.createElement('pre', {'data-paper-preserve':true,
+            style:{position:'absolute',left:'4px',top:'4px',zIndex:40,margin:0,padding:'4px 6px',maxWidth:'calc(100% - 8px)',whiteSpace:'pre-wrap',
+              fontSize:'9px',lineHeight:1.35,background:'rgba(0,0,0,0.72)',color:'#fff',borderRadius:'6px',pointerEvents:'none'}}, lines.join('\n'));
+        })(),
         // 拡大の欄を開いている間だけ、プレビューを指で動かして拡大の位置・倍率を決める。
         zoomPickerId && mode==='normal' && clips.some(c=>c.id===zoomPickerId) && (()=>{
           const zc=clips.find(c=>c.id===zoomPickerId), zv=zc?._zoom?.z||1;
