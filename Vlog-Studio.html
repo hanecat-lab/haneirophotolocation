@@ -7159,6 +7159,23 @@ const applyVlogSharpen=(canvas,amount)=>{
   try{ vlogExportProfileMeasure('filter.sharpen',()=>vlogSharpenRenderer(canvas,amount)); return true; }
   catch{ vlogSharpenRenderer=null; return false; }
 };
+// 書き出しのときに残したエンコード済みのかたまりから、[start,end) 秒だけを MP4 に詰め直す（エンコードし直さない）。
+// start は区切りのコマ（キーフレーム）の時刻であること。
+const vlogRemuxRange=async(source,start,end)=>{
+  const {Muxer,ArrayBufferTarget}=await import('https://esm.sh/mp4-muxer@5.1.3');
+  const s0=Math.round(start*1e6), e0=Math.round(end*1e6), frameUs=Math.round(1e6/(source.fps||30));
+  const video=source.video.filter(c=>c.ts>=s0-1 && c.ts<e0-1);
+  if(!video.length || video[0].type!=='key') throw new Error('切れ目が区切りのコマにありません。');
+  const audio=source.hasAudio ? source.audio.filter(c=>c.ts>=s0 && c.ts<e0) : [];
+  const target=new ArrayBufferTarget();
+  const muxer=new Muxer({target,fastStart:'in-memory',firstTimestampBehavior:'offset',
+    video:{codec:'avc',width:source.width,height:source.height,frameRate:source.fps},
+    ...(audio.length?{audio:{codec:'aac',numberOfChannels:2,sampleRate:source.sampleRate}}:{})});
+  video.forEach((c,i)=>muxer.addVideoChunkRaw(c.data,c.type,c.ts-s0,c.dur||frameUs,i===0?source.videoMeta:undefined));
+  audio.forEach((c,i)=>muxer.addAudioChunkRaw(c.data,c.type,c.ts-s0,c.dur||0,i===0?source.audioMeta:undefined));
+  muxer.finalize();
+  return new Blob([target.buffer],{type:'video/mp4'});
+};
 // 保存名: 入力が空なら元の名前。使えない文字は「-」、80文字まで、元の拡張子を付ける（同じ拡張子で終わっていれば付け足さない）。
 const vlogSaveFileName=(input,fallback)=>{
   const ext=(String(fallback||'').match(/\.[A-Za-z0-9]+$/)||[''])[0];
@@ -12892,6 +12909,8 @@ function App(){
   const exportSavedUrlRef = useRef(null);
   const [exportSaveNote, setExportSaveNote] = useState('');
   const [exportSaveName, setExportSaveName] = useState('');
+  const [exportCuts, setExportCuts] = useState([]);
+  const exportPreviewVideoRef = useRef(null);
   useEffect(()=>{
     if(exportStatus==='done'||exportStatus==='error'||exportStatus==='idle'){ try{ localStorage.removeItem('vlogExportRun'); }catch{} }
   },[exportStatus]);
@@ -16582,30 +16601,60 @@ function App(){
       exportJobRef.current.stopWaiting?.();
     }
   };
-  const saveExport=async()=>{
-    if(!exportFile?.url) return;
+  // 動画を保存する（スマホは共有メニュー、パソコンはダウンロード）。保存できたら true。
+  const saveVideoBlob=async(blob,saveName,label='')=>{
     // iPhone では共有メニューの「ビデオを保存」で写真アプリに入る。使えない端末だけファイルとして保存する。
-    const saveName=vlogSaveFileName(exportSaveName,exportFile.name);
-    const file=exportFile.blob ? new File([exportFile.blob],saveName,{type:exportFile.blob.type||'video/mp4'}) : null;
+    const file=blob ? new File([blob],saveName,{type:blob.type||'video/mp4'}) : null;
+    if(!file) return false;
     const mobile=vlogIsMobileDevice();
-    if(mobile && file && navigator.share && navigator.canShare?.({files:[file]})){
+    if(mobile && navigator.share && navigator.canShare?.({files:[file]})){
       try{
         await navigator.share({files:[file],title:saveName});
-        exportSavedUrlRef.current=exportFile.url;
-        setExportSaveNote('保存しました。「ビデオを保存」を選んだ場合は写真アプリに入っています。');
+        setExportSaveNote(`${label}保存しました。「ビデオを保存」を選んだ場合は写真アプリに入っています。`);
+        return true;
       }catch(e){
         if(e?.name!=='AbortError') setExportSaveNote('共有メニューを開けませんでした。もう一度押してください。');
+        return false;
       }
-      return;
     }
+    const url=URL.createObjectURL(file);
     const link=document.createElement('a');
-    link.href=exportFile.url;
+    link.href=url;
     link.download=saveName;
     document.body.appendChild(link);
     link.click();
     link.remove();
-    exportSavedUrlRef.current=exportFile.url;
-    setExportSaveNote(mobile ? '「ファイル」アプリの「ダウンロード」に保存しました（写真アプリには入りません）。' : 'ダウンロードに保存しました。');
+    setTimeout(()=>{ try{ URL.revokeObjectURL(url); }catch{} },60000);
+    setExportSaveNote(`${label}${mobile ? '「ファイル」アプリの「ダウンロード」に保存しました（写真アプリには入りません）。' : 'ダウンロードに保存しました。'}`);
+    return true;
+  };
+  const saveExport=async()=>{
+    if(!exportFile?.url) return;
+    const saved=await saveVideoBlob(exportFile.blob,vlogSaveFileName(exportSaveName,exportFile.name));
+    if(saved) exportSavedUrlRef.current=exportFile.url;
+  };
+  // 分けて保存: 切れ目（区切りのコマの秒）で区切った i 番目の区間を、詰め直して保存する。
+  const exportSplitEnd=src=>src?.video?.length ? (src.video[src.video.length-1].ts+(src.video[src.video.length-1].dur||Math.round(1e6/(src.fps||30))))/1e6 : 0;
+  const addExportCut=()=>{
+    const src=exportFile?.splitSource, v=exportPreviewVideoRef.current;
+    if(!src || !v) return;
+    const total=exportSplitEnd(src), at=v.currentTime||0;
+    const keys=src.video.filter(c=>c.type==='key').map(c=>c.ts/1e6).filter(t=>t>0.05 && t<total-0.05);
+    if(!keys.length) return;
+    const near=keys.reduce((a,b)=>Math.abs(b-at)<Math.abs(a-at)?b:a);
+    setExportCuts(prev=>prev.some(t=>Math.abs(t-near)<0.01)?prev:[...prev,near].sort((a,b)=>a-b));
+  };
+  const saveExportPart=async(index)=>{
+    const src=exportFile?.splitSource;
+    if(!src) return;
+    const edges=[0,...exportCuts,exportSplitEnd(src)];
+    try{
+      setExportSaveNote(`${index+1}番目を用意しています…`);
+      const blob=await vlogRemuxRange(src,edges[index],edges[index+1]);
+      const whole=vlogSaveFileName(exportSaveName,exportFile.name);
+      const name=whole.replace(/(\.[A-Za-z0-9]+)?$/,m=>`-${index+1}${m}`);
+      await saveVideoBlob(blob,name,`${index+1}番目を`);
+    }catch(error){ setExportSaveNote(`${index+1}番目を保存できませんでした（${error?.message||error?.name||'不明'}）。`); }
   };
   const closeExport=()=>{
     if(exportStatus==='recording' || exportStatus==='preparing' || exportStatus==='verifying') return;
@@ -16657,6 +16706,7 @@ function App(){
     lastExportScopeRef.current=scope;
     setExportEta('');
     setExportSaveName('');
+    setExportCuts([]);
     setExportChoiceOpen(false);
     setExportDiagnosticText('');
     setExportDiagnosticVisible(false);
@@ -17190,7 +17240,16 @@ function App(){
           video:{codec:'avc',width:canvas.width,height:canvas.height,frameRate:exportFps},
           ...(mixed?{audio:{codec:'aac',numberOfChannels:2,sampleRate}}:{})});
         let encoderError=null;
-        const videoEncoder=new VideoEncoder({output:(chunk,meta)=>muxer.addVideoChunk(chunk,meta),
+        // 分けて保存する（書き出し直しなし）ために、エンコード済みのかたまりを残しておく。
+        const splitKeep={video:[],audio:[],videoMeta:null,audioMeta:null,width:canvas.width,height:canvas.height,fps:exportFps,sampleRate,hasAudio:!!mixed};
+        const videoEncoder=new VideoEncoder({output:(chunk,meta)=>{
+            muxer.addVideoChunk(chunk,meta);
+            try{
+              const data=new Uint8Array(chunk.byteLength); chunk.copyTo(data);
+              splitKeep.video.push({type:chunk.type,ts:chunk.timestamp,dur:chunk.duration,data});
+              if(!splitKeep.videoMeta && meta?.decoderConfig) splitKeep.videoMeta=meta;
+            }catch{}
+          },
           error:error=>{encoderError=error;job.failure=`映像のエンコードに失敗しました（${error?.message||error?.name||'不明'}）。`;job.cancelled=true;}});
         videoEncoder.configure({codec:'avc1.42001f',width:canvas.width,height:canvas.height,
           bitrate:exportProfile.videoBitrate,framerate:exportFps,avc:{format:'avc'}});
@@ -17272,7 +17331,7 @@ function App(){
           job.stats.maxDrawMs=Math.max(job.stats.maxDrawMs,performance.now()-drawStart);
           job.stats.frames++;job.stats.drawCalls++;
           const frame=new VideoFrame(canvas,{timestamp:Math.round(index*1e6/exportFps),duration:Math.round(1e6/exportFps)});
-          videoEncoder.encode(frame,{keyFrame:index%(exportFps*2)===0});
+          videoEncoder.encode(frame,{keyFrame:index%exportFps===0});
           frame.close();
           while(videoEncoder.encodeQueueSize>4 && !job.cancelled) await new Promise(resolve=>setTimeout(resolve,4));
           if(index%6===0){
@@ -17320,6 +17379,11 @@ function App(){
             }
             firstAudioChunk=false;
             muxer.addAudioChunk(output,fixedMeta);
+            try{
+              const data=new Uint8Array(output.byteLength); output.copyTo(data);
+              splitKeep.audio.push({type:output.type,ts:output.timestamp,dur:output.duration,data});
+              if(!splitKeep.audioMeta && fixedMeta?.decoderConfig) splitKeep.audioMeta=fixedMeta;
+            }catch{}
           };
           const audioEncoder=new AudioEncoder({output:addEncodedAudio,
             error:error=>{encoderError=error;job.failure=`音のエンコードに失敗しました（${error?.message||error?.name||'不明'}）。`;job.cancelled=true;}});
@@ -17375,7 +17439,8 @@ function App(){
           lastVideoTime:inspection?.lastVideoTime??null,expectedFrames:frameCount,engine:'frame'});
         const name=`Vlog-Studio-${new Date().toISOString().replace(/[:.]/g,'-')}.mp4`;
         setExportFile({url:URL.createObjectURL(blob),blob,name,size:blob.size,bitrateFallback:false,verification,
-          videoSamples:job.stats.recordedVideoSamples,profileLabel:exportProfile.label,actualTotalBitrate:job.stats.actualTotalBitrate});
+          videoSamples:job.stats.recordedVideoSamples,profileLabel:exportProfile.label,actualTotalBitrate:job.stats.actualTotalBitrate,
+          splitSource:splitKeep.video.length && splitKeep.videoMeta ? splitKeep : null});
         const reasonLabel={'unsupported-codec':'この形式は未対応','decoder-error':'デコードに失敗','fetch-error':'読み込みに失敗',
           'decodeAudioData-error':'読み込みに失敗','demux-error':'ファイルを解析できない','not-mp4':'形式を判別できない'};
         const failures=audioReport.decodeFailures.length
@@ -24494,8 +24559,25 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           React.createElement('div', {className:`text-xs mb-3 ${exportSaveNote?'text-emerald-200':'text-white/60'}`, role:'status'},
             exportSaveNote || '押すと共有メニューが開きます。「ビデオを保存」を選ぶと写真アプリに入ります。'),
           // 出来上がった動画をその場で再生して、映像と音を確かめる（なめらか書き出しは書き出し中に音が鳴らないため）。
-          exportFile?.url && React.createElement('video', {key:exportFile.url,src:exportFile.url,controls:true,playsInline:true,preload:'metadata',
+          exportFile?.url && React.createElement('video', {key:exportFile.url,ref:exportPreviewVideoRef,src:exportFile.url,controls:true,playsInline:true,preload:'metadata',
             'aria-label':'書き出した動画の試聴',className:'w-full rounded-xl bg-black mb-3',style:{maxHeight:'min(320px, 40dvh)'}}),
+          // 分けて保存（書き出し直しなし）。切れ目は1秒ごとの区切りのコマに寄せる。
+          exportFile?.splitSource && (()=>{
+            const total=exportSplitEnd(exportFile.splitSource);
+            const edges=[0,...exportCuts,total];
+            const fmt=t=>`${Math.floor(t/60)}:${String(Math.floor(t%60)).padStart(2,'0')}`;
+            return React.createElement('div', {className:'mb-4 rounded-xl border border-white/15 p-3'},
+              React.createElement('div', {className:'text-sm font-bold mb-1'}, '✂️ 分けて保存'),
+              React.createElement('div', {className:'text-[11px] text-white/60 mb-2'}, '上の動画を切りたい所で止めて「ここで切る」。分けたそれぞれを、書き出し直さずに保存できます（切れ目は1秒ごとの区切りに寄ります）。'),
+              React.createElement('div', {className:'flex gap-2 mb-2'},
+                React.createElement('button', {type:'button', onClick:addExportCut, className:'flex-1 h-10 rounded-full bg-white/10 text-xs font-bold'}, '＋ ここで切る（再生位置）'),
+                exportCuts.length>0 && React.createElement('button', {type:'button', onClick:()=>setExportCuts([]), className:'h-10 px-3 rounded-full bg-white/10 text-xs'}, '切れ目をすべて外す')),
+              exportCuts.length>0 && React.createElement('div', {className:'flex flex-col gap-1.5'},
+                edges.slice(0,-1).map((from,i)=>React.createElement('div', {key:i, className:'flex items-center gap-2'},
+                  React.createElement('span', {className:'flex-1 text-xs'}, `${'①②③④⑤⑥⑦⑧⑨⑩'[i]||`${i+1}.`} ${fmt(from)}〜${fmt(edges[i+1])}（${Math.round(edges[i+1]-from)}秒）`),
+                  React.createElement('button', {type:'button', onClick:()=>saveExportPart(i), 'data-paper-preserve':true, style:VLOG_SAVE_LINK_STYLE, className:'h-8 px-3 rounded-full text-xs'}, '保存'),
+                  i>0 && React.createElement('button', {type:'button', 'aria-label':`${fmt(from)} の切れ目を外す`, onClick:()=>setExportCuts(prev=>prev.filter(t=>t!==from)), className:'h-8 w-8 rounded-full bg-white/10 text-xs'}, '✕')))));
+          })(),
           React.createElement('div', {className:'text-xs text-white/55 mb-4'},
             `${exportFile?.size ? (exportFile.size/1048576).toFixed(1)+' MiB' : ''} · ${exportFile?.profileLabel||'標準'} · 実測合計 ${exportFile?.actualTotalBitrate ? (exportFile.actualTotalBitrate/1000000).toFixed(1)+'Mbps' : '不明'}${exportFile?.bitrateFallback?' · 端末の録画方式により指定値と異なります。':''}`),
           exportFile?.verification==='passed' && React.createElement('div',{className:'text-xs text-emerald-200 mb-3'},
