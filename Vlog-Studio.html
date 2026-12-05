@@ -12910,6 +12910,10 @@ function App(){
   const [exportSaveNote, setExportSaveNote] = useState('');
   const [exportSaveName, setExportSaveName] = useState('');
   const [exportCuts, setExportCuts] = useState([]);
+  // 書き出し前に決めておく「分ける位置」（タイムラインの秒）。作業を開いている間だけ持つ。
+  const [splitCuts, setSplitCuts] = useState([]);
+  const splitCutsRef = useRef([]);
+  splitCutsRef.current=splitCuts;
   const exportPreviewVideoRef = useRef(null);
   useEffect(()=>{
     if(exportStatus==='done'||exportStatus==='error'||exportStatus==='idle'){ try{ localStorage.removeItem('vlogExportRun'); }catch{} }
@@ -17272,6 +17276,8 @@ function App(){
         });
         job.phase='recording';
         const frameLoopStartedAt=performance.now();
+        // 書き出し前に決めた「分ける位置」のコマにも区切りのコマを入れる（全素材を書き出すときだけ。切れ目を正確にする）。
+        const preCutFrames=new Set(scope==='all' ? splitCutsRef.current.filter(t=>t>0.05 && t<total-0.05).map(t=>Math.round(t*exportFps)).filter(i=>i>0 && i<frameCount) : []);
         job.videoEncoder=videoEncoder;
         let framePausedMs=0;
         for(let index=0;index<frameCount;index++){
@@ -17331,7 +17337,7 @@ function App(){
           job.stats.maxDrawMs=Math.max(job.stats.maxDrawMs,performance.now()-drawStart);
           job.stats.frames++;job.stats.drawCalls++;
           const frame=new VideoFrame(canvas,{timestamp:Math.round(index*1e6/exportFps),duration:Math.round(1e6/exportFps)});
-          videoEncoder.encode(frame,{keyFrame:index%exportFps===0});
+          videoEncoder.encode(frame,{keyFrame:index%exportFps===0 || preCutFrames.has(index)});
           frame.close();
           while(videoEncoder.encodeQueueSize>4 && !job.cancelled) await new Promise(resolve=>setTimeout(resolve,4));
           if(index%6===0){
@@ -17441,6 +17447,7 @@ function App(){
         setExportFile({url:URL.createObjectURL(blob),blob,name,size:blob.size,bitrateFallback:false,verification,
           videoSamples:job.stats.recordedVideoSamples,profileLabel:exportProfile.label,actualTotalBitrate:job.stats.actualTotalBitrate,
           splitSource:splitKeep.video.length && splitKeep.videoMeta ? splitKeep : null});
+        if(splitKeep.video.length && splitKeep.videoMeta && preCutFrames.size) setExportCuts([...preCutFrames].sort((a,b)=>a-b).map(i=>i/exportFps));
         const reasonLabel={'unsupported-codec':'この形式は未対応','decoder-error':'デコードに失敗','fetch-error':'読み込みに失敗',
           'decodeAudioData-error':'読み込みに失敗','demux-error':'ファイルを解析できない','not-mp4':'形式を判別できない'};
         const failures=audioReport.decodeFailures.length
@@ -24469,6 +24476,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           '動画は実時間で作成するため、素材の長さ以上かかります。終了までこの画面を開いたままにしてください。'),
         vlogIsMobileDevice() && React.createElement('div',{className:'text-[10px] text-amber-100/85 mb-2'},
           'スマホでは、書き出し中にアプリを切り替えたり画面を消したりすると止まります。'),
+        splitCuts.some(t=>t<duration) && React.createElement('div',{className:'text-[10px] text-white/70 mb-2'},
+          `✂️ 分ける位置 ${splitCuts.filter(t=>t<duration).length}か所（全素材を書き出すとき、終わった後に分けて保存できます）`),
         React.createElement('button', {onClick:()=>startExport(exportChoiceScope), disabled:!clips.length || exportChoiceScope==='selected' && !clips.some(c=>selectedClipIds.includes(c.id)),
           className:'camera-key-primary w-full h-11 rounded-full bg-white text-black font-bold disabled:opacity-40 mb-3'}, 'この範囲を書き出す'),
         React.createElement('div', {className:'text-xs text-white/60 mb-2'}, '書き出し対象（上から順に再生）'),
@@ -25532,6 +25541,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           clips.slice(1).map(c=>React.createElement('span',{key:c.id,
             className:'absolute top-2.5 h-4 w-px bg-white/35 pointer-events-none',
             style:{left:`${c.timelineStart/Math.max(0.01,duration)*100}%`},'aria-hidden':true})),
+          splitCuts.filter(t=>t<duration).map(t=>React.createElement('span',{key:`cut-${t}`,'aria-hidden':true,
+            className:'absolute pointer-events-none',
+            style:{left:`calc(${t/Math.max(0.01,duration)*100}% - 1px)`,top:'6px',height:'24px',width:'3px',borderRadius:'2px',background:'#C2410C'}})),
           React.createElement('input',{type:'range',min:0,max:duration,step:0.1,
             value:previewScrubTime??currentTime,
             onPointerDown:e=>{previewScrubbingRef.current=true;handleStop(false);setPreviewScrubTime(Number(e.currentTarget.value));},
@@ -25545,7 +25557,20 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             onBlur:e=>{if(previewScrubbingRef.current)finishPreviewScrub(e.currentTarget.value);},
             className:'relative z-10 w-full h-9 accent-violet-300 bg-transparent',
             'aria-label':`再生位置を選ぶ。現在 ${(previewScrubTime??currentTime).toFixed(1)}秒`})
-        )
+        ),
+        // 書き出し前に「分ける位置」を決めておく。書き出しが終わると、その位置で分けた区間をそれぞれ保存できる。
+        React.createElement('div',{className:'flex flex-wrap items-center gap-1.5 mt-1'},
+          React.createElement('button',{type:'button',
+            onClick:()=>{ const t=Math.round((previewScrubTime??currentTime)*10)/10; if(t<=0.05 || t>=duration-0.05) return;
+              setSplitCuts(prev=>prev.some(x=>Math.abs(x-t)<0.05)?prev:[...prev,t].sort((a,b)=>a-b)); },
+            'data-paper-preserve':true, style:VLOG_SAVE_LINK_STYLE,
+            className:'h-8 px-3 rounded-full text-[11px]',
+            title:'今の再生位置を、書き出し後に分けて保存する位置にします'},'✂️ ここで分ける'),
+          splitCuts.filter(t=>t<duration).map(t=>React.createElement('span',{key:t,className:'inline-flex items-center gap-1 h-7 pl-2 pr-1 rounded-full bg-white/10 text-[10px]'},
+            `✂️ ${t.toFixed(1)}秒`,
+            React.createElement('button',{type:'button','aria-label':`${t.toFixed(1)}秒の分ける位置を外す`,onClick:()=>setSplitCuts(prev=>prev.filter(x=>x!==t)),
+              className:'w-5 h-5 rounded-full bg-white/10 text-[10px] leading-none'},'✕'))),
+          splitCuts.length>1 && React.createElement('button',{type:'button',onClick:()=>setSplitCuts([]),className:'h-7 px-2 rounded-full bg-white/10 text-[10px]'},'すべて外す'))
       ),
       React.createElement('div', {className:'flex items-center gap-2 w-full justify-center mt-1'},
         React.createElement('button', {type:'button',onClick:handleRestartPreview,disabled:clips.length===0,
