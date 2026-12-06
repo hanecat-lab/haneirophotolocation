@@ -6923,7 +6923,7 @@ const EXPORT_PREWARM=(()=>{try{return new URLSearchParams(location.search).get('
 // なめらか書き出し（実時間で録画せず、1コマずつ描いて時刻付きでエンコードする）を標準にする。
 // WebCodecs が使えない端末では自動で実時間の録画に切り替える。?exportengine=realtime で実時間の録画を選べる。
 // 今開いている版の印（書き出し画面の隅に出す）。Vlog-Studio.html を変えて公開するたびに更新する。
-const VLOG_BUILD_LABEL='12/05-1';
+const VLOG_BUILD_LABEL='12/07-1';
 // 観測用: URL に ?zoomdiag=1 を付けると、プレビューの左上に拡大まわりの状態を出す。
 const ZOOM_DIAG=(()=>{try{return new URLSearchParams(location.search).get('zoomdiag')==='1';}catch{return false;}})();
 const EXPORT_FRAME_ENGINE=(()=>{try{return new URLSearchParams(location.search).get('exportengine')!=='realtime';}catch{return true;}})();
@@ -7161,20 +7161,55 @@ const applyVlogSharpen=(canvas,amount)=>{
 };
 // 書き出しのときに残したエンコード済みのかたまりから、[start,end) 秒だけを MP4 に詰め直す（エンコードし直さない）。
 // start は区切りのコマ（キーフレーム）の時刻であること。
+// 分けて保存で失敗した時、どの段階で何が起きたかを1行にまとめる（実機で原因を読むため）。
+const vlogSplitFailText=(error,index)=>{
+  const d=error?.splitDetail||{};
+  const f=v=>typeof v==='number'?Math.round(v*1000)/1000:v;
+  const parts=[`段階:${d.stage||'不明'}`,
+    d.start!=null?`区間:${f(d.start)}〜${f(d.end)}秒`:'',
+    d.videoCount!=null?`映像${d.videoCount}コマ・音${d.audioCount}コマ`:'',
+    d.firstType?`先頭:${d.firstType}`:'',
+    d.keyGapMs!=null?`区切りとのずれ:${d.keyGapMs}ms`:'',
+    d.bytes!=null?`大きさ:${(d.bytes/1048576).toFixed(1)}MB`:'',
+    `${error?.name||'Error'}: ${error?.message||'不明'}`].filter(Boolean);
+  return `${index+1}番目を保存できませんでした［${parts.join(' / ')}］`;
+};
+const vlogSplitStageError=(error,detail)=>{
+  const e=error instanceof Error ? error : new Error(String(error));
+  if(!e.splitDetail) e.splitDetail=detail;
+  return e;
+};
 const vlogRemuxRange=async(source,start,end)=>{
-  const {Muxer,ArrayBufferTarget}=await import('https://esm.sh/mp4-muxer@5.1.3');
+  const detail={stage:'読み込み',start,end};
+  let Muxer,ArrayBufferTarget;
+  try{ ({Muxer,ArrayBufferTarget}=await import('https://esm.sh/mp4-muxer@5.1.3')); }catch(e){ throw vlogSplitStageError(e,detail); }
   const s0=Math.round(start*1e6), e0=Math.round(end*1e6), frameUs=Math.round(1e6/(source.fps||30));
   const video=source.video.filter(c=>c.ts>=s0-1 && c.ts<e0-1);
-  if(!video.length || video[0].type!=='key') throw new Error('切れ目が区切りのコマにありません。');
   const audio=source.hasAudio ? source.audio.filter(c=>c.ts>=s0 && c.ts<e0) : [];
-  const target=new ArrayBufferTarget();
-  const muxer=new Muxer({target,fastStart:'in-memory',firstTimestampBehavior:'offset',
-    video:{codec:'avc',width:source.width,height:source.height,frameRate:source.fps},
-    ...(audio.length?{audio:{codec:'aac',numberOfChannels:2,sampleRate:source.sampleRate}}:{})});
-  video.forEach((c,i)=>muxer.addVideoChunkRaw(c.data,c.type,c.ts-s0,c.dur||frameUs,i===0?source.videoMeta:undefined));
-  audio.forEach((c,i)=>muxer.addAudioChunkRaw(c.data,c.type,c.ts-s0,c.dur||0,i===0?source.audioMeta:undefined));
-  muxer.finalize();
-  return new Blob([target.buffer],{type:'video/mp4'});
+  detail.videoCount=video.length; detail.audioCount=audio.length; detail.firstType=video[0]?.type||'なし';
+  const keys=source.video.filter(c=>c.type==='key');
+  if(keys.length) detail.keyGapMs=Math.round(Math.min(...keys.map(c=>Math.abs(c.ts-s0)))/1000);
+  if(!video.length || video[0].type!=='key'){ detail.stage='区間の確認'; throw vlogSplitStageError(new Error('切れ目が区切りのコマにありません。'),detail); }
+  let target,muxer;
+  try{
+    detail.stage='組み立ての準備';
+    target=new ArrayBufferTarget();
+    muxer=new Muxer({target,fastStart:'in-memory',firstTimestampBehavior:'offset',
+      video:{codec:'avc',width:source.width,height:source.height,frameRate:source.fps},
+      ...(audio.length?{audio:{codec:'aac',numberOfChannels:2,sampleRate:source.sampleRate}}:{})});
+    detail.stage='映像の組み立て';
+    video.forEach((c,i)=>{ detail.at=i; muxer.addVideoChunkRaw(c.data,c.type,c.ts-s0,c.dur||frameUs,i===0?source.videoMeta:undefined); });
+    detail.stage='音の組み立て';
+    audio.forEach((c,i)=>{ detail.at=i; muxer.addAudioChunkRaw(c.data,c.type,c.ts-s0,c.dur||0,i===0?source.audioMeta:undefined); });
+    detail.stage='仕上げ';
+    muxer.finalize();
+    detail.stage='ファイル作成';
+    detail.bytes=target.buffer?.byteLength;
+    return new Blob([target.buffer],{type:'video/mp4'});
+  }catch(e){
+    if(detail.stage==='映像の組み立て'||detail.stage==='音の組み立て') detail.stage+=`（${detail.at+1}コマ目）`;
+    throw vlogSplitStageError(e,detail);
+  }
 };
 // 保存名: 入力が空なら元の名前。使えない文字は「-」、80文字まで、元の拡張子を付ける（同じ拡張子で終わっていれば付け足さない）。
 const vlogSaveFileName=(input,fallback)=>{
@@ -9780,7 +9815,7 @@ function VlogSourceSplitter({clip,blob,onSave,onClose}){
       ok=await onSave(out,`${base}-${i+1}.mp4`,`${i+1}番目を`);
       setNote(ok?`${i+1}番目を保存しました。`:'');
       if(ok) setSaved(prev=>({...prev,[i]:true}));
-    }catch(e){ setNote(`${i+1}番目を保存できませんでした（${e?.message||e?.name||'不明'}）。`); }
+    }catch(e){ setNote(vlogSplitFailText(e?.splitDetail?e:vlogSplitStageError(e,{stage:'組み立てか保存',start:edges[i],end:edges[i+1]}),i)); }
     setBusy(-1);
     return ok;
   };
@@ -9822,7 +9857,7 @@ function VlogSourceSplitter({clip,blob,onSave,onClose}){
         cuts.length>0 && React.createElement('div',{className:'flex gap-2 mb-2'},
           React.createElement('button',{type:'button',disabled:busy>=0,onClick:saveAll,'data-paper-preserve':true,style:VLOG_SAVE_LINK_STYLE,className:'flex-1 min-h-10 rounded-full text-[12px] disabled:opacity-50'},'全部まとめて保存'),
           React.createElement('button',{type:'button',onClick:()=>changeCuts([]),className:`${btn} bg-white/5`},'切れ目をすべて外す')),
-        note && React.createElement('div',{className:'text-[11px] text-amber-100 mb-2',role:'status'},note),
+        note && React.createElement('div',{className:'text-[11px] text-amber-100 mb-2',role:'status',style:{userSelect:'text',WebkitUserSelect:'text'}},note),
         React.createElement('div',{className:'flex flex-col gap-1.5'},
           edges.slice(0,-1).map((from,i)=>React.createElement('div',{key:i,className:'flex items-center gap-2'},
             React.createElement('button',{type:'button','aria-label':`${i+1}番目を再生`,onClick:()=>playPart(i),className:'w-9 h-9 shrink-0 rounded-full bg-white/10 text-[12px]'},'▶'),
@@ -16873,7 +16908,10 @@ function App(){
       const whole=vlogSaveFileName(exportSaveName,exportFile.name);
       const name=whole.replace(/(\.[A-Za-z0-9]+)?$/,m=>`-${index+1}${m}`);
       await saveVideoBlob(blob,name,`${index+1}番目を`);
-    }catch(error){ setExportSaveNote(`${index+1}番目を保存できませんでした（${error?.message||error?.name||'不明'}）。`); }
+    }catch(error){
+      if(!error?.splitDetail) error=vlogSplitStageError(error,{stage:'保存',start:edges[index],end:edges[index+1]});
+      setExportSaveNote(vlogSplitFailText(error,index));
+    }
   };
   const closeExport=()=>{
     if(exportStatus==='recording' || exportStatus==='preparing' || exportStatus==='verifying') return;
@@ -17475,6 +17513,8 @@ function App(){
         job.stats.requestedVideoBitrate=exportProfile.videoBitrate;
         const frameCount=Math.max(1,Math.round(total*exportFps));
         const seekTimes=[];
+        // 速さの内訳を測る（書き出しの動きは変えない）。
+        const speedTimes={draw:[],frameCreate:[],encodeCall:[],encodeQueueWait:[]};
         const settleVideo=(video,time)=>new Promise(resolve=>{
           if(!video.seeking && Math.abs(video.currentTime-time)<0.0005 && video.readyState>=2){ resolve(false); return; }
           let done=false;
@@ -17550,11 +17590,18 @@ function App(){
           vlogExportDrawProfiler=job.drawProfiler;
           try{ drawFrameRef.current(t,items,exportTexts); }finally{ vlogExportDrawProfiler=previousProfiler; }
           job.stats.maxDrawMs=Math.max(job.stats.maxDrawMs,performance.now()-drawStart);
+          speedTimes.draw.push(performance.now()-drawStart);
           job.stats.frames++;job.stats.drawCalls++;
+          const createStart=performance.now();
           const frame=new VideoFrame(canvas,{timestamp:Math.round(index*1e6/exportFps),duration:Math.round(1e6/exportFps)});
+          const encodeStart=performance.now();
           videoEncoder.encode(frame,{keyFrame:index%exportFps===0 || preCutFrames.has(index)});
           frame.close();
+          const waitStart=performance.now();
           while(videoEncoder.encodeQueueSize>4 && !job.cancelled) await new Promise(resolve=>setTimeout(resolve,4));
+          speedTimes.frameCreate.push(encodeStart-createStart);
+          speedTimes.encodeCall.push(waitStart-encodeStart);
+          speedTimes.encodeQueueWait.push(performance.now()-waitStart);
           if(index%6===0){
             setExportProgress(Math.min(95,Math.round(index/frameCount*(mixed?90:95))));
             // 残り時間: ここまでの1コマあたりの時間 × 残りのコマ数。最初の2秒は計算しない。
@@ -17562,7 +17609,11 @@ function App(){
             setExportEta(index>0 && elapsedMs>2000 ? vlogRemainingLabel(elapsedMs/index*(frameCount-index)/1000) : '残り時間を計算中');
           }
         }
+        job.stats.frameLoopMs=Math.round(performance.now()-frameLoopStartedAt-framePausedMs);
+        const flushStart=performance.now();
         await videoEncoder.flush();
+        job.stats.encoderFlushMs=Math.round(performance.now()-flushStart);
+        const audioPhaseStart=performance.now();
         videoEncoder.close();
         if(encoderError || job.cancelled) throw new Error(job.failure||'書き出しを中止しました。');
         if(mixed){
@@ -17633,6 +17684,12 @@ function App(){
         const pick=q=>sortedSeeks.length?Math.round(sortedSeeks[Math.min(sortedSeeks.length-1,Math.floor(q*sortedSeeks.length))]):null;
         job.stats.frameSeekP50Ms=pick(0.5);job.stats.frameSeekP95Ms=pick(0.95);job.stats.frameSeekMaxMs=pick(1);
         job.stats.frameTotalMs=Math.round(performance.now()-frameStartedAt);
+        job.stats.afterVideoMs=Math.round(performance.now()-audioPhaseStart);
+        job.stats.speedBreakdown=Object.fromEntries(Object.entries(speedTimes).map(([key,list])=>{
+          const sorted=[...list].sort((a,b)=>a-b), at=q=>sorted.length?Math.round(sorted[Math.min(sorted.length-1,Math.floor(q*sorted.length))]*10)/10:null;
+          return [key,{p50Ms:at(0.5),p95Ms:at(0.95),totalMs:Math.round(list.reduce((a,b)=>a+b,0)),count:list.length}];
+        }));
+        try{ const probe=document.createElement('canvas').getContext('2d'); probe.filter='saturate(0.5)'; job.stats.canvasFilterSupported=probe.filter==='saturate(0.5)'; }catch{ job.stats.canvasFilterSupported=false; }
         job.stats.recordingMimeType='video/mp4; codecs=avc1.42001f,mp4a.40.2';
         job.stats.recordedBytes=blob.size;
         job.stats.actualTotalBitrate=Math.round(blob.size*8/total);
@@ -24787,7 +24844,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           // 保存はスクロールせずに押せるよう、試聴の動画より上に置く。
           React.createElement('button', {onClick:saveExport, 'data-paper-preserve':true, style:VLOG_SAVE_BUTTON_STYLE, className:'w-full h-11 rounded-full font-bold mb-3'},
             ['short','uncertain','unknown','motion-degraded'].includes(exportFile?.verification)?'確認用動画を保存':'端末に保存'),
-          React.createElement('div', {className:`text-xs mb-3 ${exportSaveNote?'text-emerald-200':'text-white/60'}`, role:'status'},
+          React.createElement('div', {className:`text-xs mb-3 ${exportSaveNote?'text-emerald-200':'text-white/60'}`, role:'status', style:{userSelect:'text',WebkitUserSelect:'text'}},
             exportSaveNote || '押すと共有メニューが開きます。「ビデオを保存」を選ぶと写真アプリに入ります。'),
           // 出来上がった動画をその場で再生して、映像と音を確かめる（なめらか書き出しは書き出し中に音が鳴らないため）。
           exportFile?.url && React.createElement('video', {key:exportFile.url,ref:exportPreviewVideoRef,src:exportFile.url,controls:true,playsInline:true,preload:'metadata',
