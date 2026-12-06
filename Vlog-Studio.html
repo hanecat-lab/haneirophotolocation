@@ -6923,7 +6923,7 @@ const EXPORT_PREWARM=(()=>{try{return new URLSearchParams(location.search).get('
 // なめらか書き出し（実時間で録画せず、1コマずつ描いて時刻付きでエンコードする）を標準にする。
 // WebCodecs が使えない端末では自動で実時間の録画に切り替える。?exportengine=realtime で実時間の録画を選べる。
 // 今開いている版の印（書き出し画面の隅に出す）。Vlog-Studio.html を変えて公開するたびに更新する。
-const VLOG_BUILD_LABEL='12/07-4';
+const VLOG_BUILD_LABEL='12/07-5';
 // 観測用: URL に ?zoomdiag=1 を付けると、プレビューの左上に拡大まわりの状態を出す。
 const ZOOM_DIAG=(()=>{try{return new URLSearchParams(location.search).get('zoomdiag')==='1';}catch{return false;}})();
 const EXPORT_FRAME_ENGINE=(()=>{try{return new URLSearchParams(location.search).get('exportengine')!=='realtime';}catch{return true;}})();
@@ -7597,7 +7597,65 @@ const vlogMediaDimensions=(media,clip)=>{
   return vlogClipRotation(clip)%180?{width:height,height:width}:{width,height};
 };
 // クロップ座標は回転後の素材を基準とする。追加の全解像度Canvasは作らない。
+// 案A（試験中）: 書き出し中だけ、動画のコマを WebGL で縮小コピーしてから 2D へ描く。
+// iPhone では video を 2D キャンバスへ直接描くのが重く（実測 約12ms/コマ）、WebGL へ渡すのは軽い（約3ms）ため。
+// URL に ?fastvideo=1 を付けた時だけ有効。位置・切り抜き・回転の計算は呼び出し側のまま変えない。
+const VLOG_FAST_VIDEO=(()=>{try{return new URLSearchParams(location.search).get('fastvideo')==='1';}catch{return false;}})();
+const vlogFastVideoStats={calls:0,fallbacks:0,lastError:null};
+let vlogFastVideoGl;
+const vlogVideoProxy=(video,maxSide)=>{
+  try{
+    const vw=video.videoWidth, vh=video.videoHeight;
+    if(!vw || !vh || video.readyState<2) return null;
+    if(vlogFastVideoGl===undefined){
+      vlogFastVideoGl=null;
+      const canvas=document.createElement('canvas');
+      const gl=canvas.getContext('webgl',{alpha:false,premultipliedAlpha:false,preserveDrawingBuffer:true,antialias:false});
+      if(!gl) throw new Error('WebGL なし');
+      const shader=(type,src)=>{ const item=gl.createShader(type); gl.shaderSource(item,src); gl.compileShader(item);
+        if(!gl.getShaderParameter(item,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(item)); return item; };
+      const program=gl.createProgram();
+      gl.attachShader(program,shader(gl.VERTEX_SHADER,'attribute vec2 p;varying vec2 uv;void main(){uv=(p+1.0)*0.5;gl_Position=vec4(p,0.0,1.0);}'));
+      gl.attachShader(program,shader(gl.FRAGMENT_SHADER,'precision mediump float;varying vec2 uv;uniform sampler2D s;void main(){gl_FragColor=texture2D(s,uv);}'));
+      gl.linkProgram(program);
+      if(!gl.getProgramParameter(program,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      gl.useProgram(program);
+      const buffer=gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER,buffer);
+      gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+      const loc=gl.getAttribLocation(program,'p'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+      const tex=gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D,tex);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
+      vlogFastVideoGl={canvas,gl,video:null,time:-1,k:1};
+    }
+    const state=vlogFastVideoGl;
+    if(!state) return null;
+    const k=Math.min(1,maxSide/Math.max(vw,vh));
+    if(state.video===video && state.time===video.currentTime && state.k===k) return state;
+    const {canvas,gl}=state;
+    const w=Math.max(1,Math.round(vw*k)), h=Math.max(1,Math.round(vh*k));
+    if(canvas.width!==w || canvas.height!==h){ canvas.width=w; canvas.height=h; }
+    gl.viewport(0,0,w,h);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,video);
+    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    state.video=video; state.time=video.currentTime; state.k=w/vw;
+    return state;
+  }catch(error){
+    vlogFastVideoStats.lastError=String(error?.message||error?.name||error).slice(0,120);
+    return null;
+  }
+};
 const drawVlogMedia=(ctx,media,clip,...args)=>{
+  if(VLOG_FAST_VIDEO && vlogExportDrawProfiler && typeof HTMLVideoElement!=='undefined' && media instanceof HTMLVideoElement){
+    const cw=ctx.canvas?.width||540, ch=ctx.canvas?.height||960;
+    const proxy=vlogVideoProxy(media,Math.max(cw,ch)*2);
+    if(proxy){
+      vlogFastVideoStats.calls++;
+      media=proxy.canvas;
+      if(args.length===8) args=[args[0]*proxy.k,args[1]*proxy.k,args[2]*proxy.k,args[3]*proxy.k,...args.slice(4)];
+    }else vlogFastVideoStats.fallbacks++;
+  }
   const angle=vlogClipRotation(clip);
   if(!angle){ctx.drawImage(media,...args);return;}
   const cropped=args.length===8;
@@ -17590,6 +17648,25 @@ function App(){
             return settleVideo(video,Math.min(Math.max(0,(video.duration||Infinity)-0.001),time));
           }));
           seekTimes.push(performance.now()-seekStart);
+          if(index===0){
+            vlogFastVideoStats.calls=0; vlogFastVideoStats.fallbacks=0; vlogFastVideoStats.lastError=null;
+            job.stats.fastVideoDraw=VLOG_FAST_VIDEO;
+            // 縮小コピーの方式で見た目が変わらないかを、最初のコマで比べる（画素の平均差。0〜255）。
+            if(VLOG_FAST_VIDEO){
+              try{
+                const v=visible.map(clip=>job.videos.get(clip.id)?.video).find(item=>item && item.readyState>=2);
+                const proxy=v ? vlogVideoProxy(v,Math.max(canvas.width,canvas.height)*2) : null;
+                if(proxy){
+                  const make=()=>{ const t=document.createElement('canvas'); t.width=canvas.width; t.height=canvas.height; return t.getContext('2d',{willReadFrequently:true}); };
+                  const a=make(), b=make();
+                  a.drawImage(v,0,0,canvas.width,canvas.height); b.drawImage(proxy.canvas,0,0,canvas.width,canvas.height);
+                  const da=a.getImageData(0,0,canvas.width,canvas.height).data, db=b.getImageData(0,0,canvas.width,canvas.height).data;
+                  let sum=0,n=0; for(let i=0;i<da.length;i+=16){ sum+=Math.abs(da[i]-db[i])+Math.abs(da[i+1]-db[i+1])+Math.abs(da[i+2]-db[i+2]); n+=3; }
+                  job.stats.fastVideoDiff=Math.round(sum/n*100)/100;
+                }else job.stats.fastVideoDiff=vlogFastVideoStats.lastError||'比べられませんでした';
+              }catch(error){ job.stats.fastVideoDiff=String(error?.message||error).slice(0,120); }
+            }
+          }
           const drawStart=performance.now();
           const previousProfiler=vlogExportDrawProfiler;
           vlogExportDrawProfiler=job.drawProfiler;
@@ -17690,6 +17767,7 @@ function App(){
         job.stats.frameSeekP50Ms=pick(0.5);job.stats.frameSeekP95Ms=pick(0.95);job.stats.frameSeekMaxMs=pick(1);
         job.stats.frameTotalMs=Math.round(performance.now()-frameStartedAt);
         job.stats.afterVideoMs=Math.round(performance.now()-audioPhaseStart);
+        if(VLOG_FAST_VIDEO){ job.stats.fastVideoCalls=vlogFastVideoStats.calls; job.stats.fastVideoFallbacks=vlogFastVideoStats.fallbacks; if(vlogFastVideoStats.lastError) job.stats.fastVideoError=vlogFastVideoStats.lastError; }
         job.stats.speedBreakdown=Object.fromEntries(Object.entries(speedTimes).map(([key,list])=>{
           const sorted=[...list].sort((a,b)=>a-b), at=q=>sorted.length?Math.round(sorted[Math.min(sorted.length-1,Math.floor(q*sorted.length))]*10)/10:null;
           return [key,{p50Ms:at(0.5),p95Ms:at(0.95),totalMs:Math.round(list.reduce((a,b)=>a+b,0)),count:list.length}];
@@ -17801,31 +17879,43 @@ function App(){
               const from=startKey>=0?startKey:0;
               const list=vs.slice(from,from+48);
               const buf=await blob.slice(list[0].offset,list[list.length-1].offset+list[list.length-1].size).arrayBuffer();
-              const outTimes=[],uploadMs=[];
-              let firstOut=null;
-              const decoder=new VideoDecoder({output:frame=>{
-                const at=performance.now();
-                if(firstOut===null) firstOut=at;
-                outTimes.push(at);
-                try{ uploadMs.push(upload(frame)); }catch{}
-                frame.close();
-              },error:()=>{}});
               const baseConfig={codec:index.codec,codedWidth:index.width,codedHeight:index.height,description:index.description};
-              // ハードウェアでの取り出しを優先し、使えない端末では指定なしにする（どちらで測ったかを残す）。
               const hwConfig={...baseConfig,hardwareAcceleration:'prefer-hardware'};
+              const decodeRun=async config=>{
+                const outTimes=[],uploadMs=[];
+                let firstOut=null, decodeError=null;
+                const decoder=new VideoDecoder({output:frame=>{
+                  const at=performance.now();
+                  if(firstOut===null) firstOut=at;
+                  outTimes.push(at);
+                  try{ uploadMs.push(upload(frame)); }catch{}
+                  frame.close();
+                },error:e=>{ decodeError=e; }});
+                try{
+                  decoder.configure(config);
+                  const start=performance.now();
+                  for(const x of list){
+                    decoder.decode(new EncodedVideoChunk({type:x.sync?'key':'delta',timestamp:Math.round(x.cts*1e6),duration:Math.round(x.dur*1e6),
+                      data:new Uint8Array(buf,x.offset-list[0].offset,x.size)}));
+                  }
+                  await withTimeout(decoder.flush(),8000,'取り出し');
+                  if(decodeError) throw decodeError;
+                  const total=performance.now()-start;
+                  return {frames:outTimes.length,firstFrameMs:firstOut!==null?Math.round(firstOut-start):null,
+                    perFrameMs:outTimes.length?Math.round(total/outTimes.length*10)/10:null,uploadMedianMs:med(uploadMs)};
+                }finally{ try{ decoder.close(); }catch{} }
+              };
+              // ハードウェアでの取り出しを優先し、失敗したら指定なしでもう一度試す（どちらで測れたかを残す）。
               const hwOk=(await VideoDecoder.isConfigSupported(hwConfig).catch(()=>null))?.supported===true;
               speedProbe.planCHardware=hwOk;
-              decoder.configure(hwOk?hwConfig:baseConfig);
-              t0=performance.now();
-              for(const x of list){
-                decoder.decode(new EncodedVideoChunk({type:x.sync?'key':'delta',timestamp:Math.round(x.cts*1e6),duration:Math.round(x.dur*1e6),
-                  data:new Uint8Array(buf,x.offset-list[0].offset,x.size)}));
+              try{ speedProbe.planC=await decodeRun(hwOk?hwConfig:baseConfig); }
+              catch(error){
+                speedProbe.planCError=String(error?.message||error?.name||error).slice(0,120);
+                if(hwOk){
+                  try{ speedProbe.planCRetry=await decodeRun(baseConfig); }
+                  catch(retryError){ speedProbe.planCRetry={error:String(retryError?.message||retryError?.name||retryError).slice(0,120)}; }
+                }
               }
-              await withTimeout(decoder.flush(),8000,'取り出し');
-              const total=performance.now()-t0;
-              try{ decoder.close(); }catch{}
-              speedProbe.planC={frames:outTimes.length,firstFrameMs:firstOut!==null?Math.round(firstOut-t0):null,
-                perFrameMs:outTimes.length?Math.round(total/outTimes.length*10)/10:null,uploadMedianMs:med(uploadMs)};
             }catch(error){ speedProbe.planCError=String(error?.message||error?.name||error).slice(0,120); }
           }catch(error){ speedProbe.error=String(error?.message||error?.name||error).slice(0,120); }
           try{ gl?.getExtension('WEBGL_lose_context')?.loseContext(); }catch{}
