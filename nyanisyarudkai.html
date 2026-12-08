@@ -6041,7 +6041,45 @@ function buildChaseRoad(def){
   // 港：海側に岸壁と海
   {const from=z.harbor+60;flat(from,L,seaSide,()=>E+C.walk,()=>C.sea[0],ROAD_Y+.02,0xc9c4b6,'chaseQuay');flat(from,L,seaSide,()=>C.sea[0],()=>C.sea[1],ROAD_Y-.05,0x3f7fb5,'chaseSea');}
   chaseLoadKits().then(items=>{if(chaseRun===r)chasePlaceKit(r,items);});
+  // 一般車：走る予定と、表示に使い回す車の模型
+  r.traffic=chaseTrafficPlan(z,L);r.time=0;r.hits={same:0,oncoming:0};r.cool={};r.warned={};r.pool=[];for(let i=0;i<CHASE_TRAFFIC.pool;i++){const m=chaseCarMesh();m.name='chaseCar';r.pool.push(m);group.add(m);}
   return group;
+}
+// 段階2 一般車：左側通行。自分の車線(横-lane)を同じ向きに、対向車線(横+lane)を向かってくる向きに、どちらも法定速度 kmh で走る。
+// 位置はレースの時間だけで決まる(毎回同じ並び)。区間の端まで来た車は区間の始まりへ戻る(路地には入らない)。表示は近い pool 台だけ。
+// 当たると同じ向きの車は速さ×same、対向車は×oncoming。対向車は自分の進路に入りそうな時、warn m 手前で「対向車！」を出す
+const CHASE_TRAFFIC=Object.freeze({kmh:60,lane:1.9,sameGap:130,oncomingGap:160,startClear:120,halfLen:2.1,halfWid:.9,catHalf:.5,same:.6,oncoming:.3,cool:1,warn:150,pool:16,ahead:320,behind:70});
+function chaseTrafficPlan(z,L){
+  const T=CHASE_TRAFFIC,segs=[[0,z.alley[0]-40],[z.alley[1]+20,L-5]],cars=[];let seed=777;const rand=()=>{seed=(seed*16807)%2147483647;return seed/2147483647;};
+  for(const [from,to] of segs)for(const [dir,gap] of [[1,T.sameGap],[-1,T.oncomingGap]])for(let d=from+(from===0?T.startClear:20);d<to-10;d+=gap*(.75+rand()*.5))cars.push({from,to,s0:d,dir,color:[0xe8e4dc,0x2f3e5c,0xb83a32,0x4f7f4a,0xd9b03c,0x6b6f78,0x7a4c8c,0x3c8fb5][Math.floor(rand()*8)],id:cars.length});
+  return cars;
+}
+function chaseCarMesh(){
+  const g=new THREE.Group(),body=new THREE.MeshLambertMaterial({color:0xffffff}),dark=new THREE.MeshLambertMaterial({color:0x22262c}),glass=new THREE.MeshLambertMaterial({color:0x7fa3c0});
+  const box=(w,h,l,mat,x,y,zz)=>{const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,l),mat);m.position.set(x,y,zz);g.add(m);return m;};
+  box(1.8,.75,4.2,body,0,.55,0);box(1.6,.6,2.1,body,0,1.2,-.2);box(1.62,.42,1.9,glass,0,1.22,-.2);
+  for(const [x,zz] of [[-.8,1.35],[.8,1.35],[-.8,-1.35],[.8,-1.35]]){const w=new THREE.Mesh(new THREE.CylinderGeometry(.34,.34,.26,12),dark);w.rotation.z=Math.PI/2;w.position.set(x,.34,zz);g.add(w);}
+  const head=new THREE.MeshBasicMaterial({color:0xfff6c8}),tail=new THREE.MeshBasicMaterial({color:0xff3a2a});
+  for(const x of [-.6,.6]){box(.36,.18,.06,head,x,.66,2.11);box(.36,.16,.06,tail,x,.66,-2.11);}
+  g.userData.body=body;g.visible=false;return g;
+}
+function chaseCarAt(c,time){const T=CHASE_TRAFFIC,v=T.kmh/3.6,len=c.to-c.from;return {s:c.from+(((c.s0-c.from+c.dir*v*time)%len)+len)%len,lat:-c.dir*T.lane};}
+// 毎コマ：時間を進め、近い車を表示し、当たりを調べる
+function chaseFx(dt){
+  const r=chaseRun;if(!r||!TRACKS[currentKey]?.chase||!r.traffic)return;const T=CHASE_TRAFFIC,racing=gameState==='racing';
+  if(racing&&r.prevState!=='racing'&&s<30){r.time=0;r.hits={same:0,oncoming:0};r.cool={};r.warned={};}r.prevState=gameState;
+  if(racing&&dt>0)r.time+=dt;
+  const list=r.traffic.map(c=>({c,...chaseCarAt(c,r.time)})).filter(o=>o.s>s-T.behind&&o.s<s+T.ahead).sort((a,b)=>Math.abs(a.s-s)-Math.abs(b.s-s)).slice(0,T.pool);
+  r.shown=list.length;r.nearOncoming=null;
+  r.pool.forEach((m,i)=>{const o=list[i];if(!o){m.visible=false;return;}const tr=getTrackAtDist(o.s),n=new THREE.Vector3(tr.n.x,0,tr.n.z).normalize();
+    m.position.set(tr.p.x+n.x*o.lat,tr.p.y+ROAD_Y,tr.p.z+n.z*o.lat);m.rotation.set(0,Math.atan2(tr.t.x,tr.t.z)+(o.c.dir<0?Math.PI:0),0);if(m.userData.color!==o.c.color){m.userData.body.color.setHex(o.c.color);m.userData.color=o.c.color;}m.visible=true;});
+  if(!racing)return;
+  for(const o of list){const ahead=o.s-s,side=Math.abs(lateral-o.lat);
+    if(o.c.dir<0&&ahead>0&&(r.nearOncoming===null||ahead<r.nearOncoming))r.nearOncoming=ahead;
+    if(o.c.dir<0&&ahead>0&&ahead<=T.warn&&side<T.halfWid+T.catHalf+.6&&!r.warned[o.c.id]){r.warned[o.c.id]=true;showDriveNotice('対向車！','前から車が来る','none');}
+    if(o.c.dir<0&&ahead<-T.halfLen*2)r.warned[o.c.id]=false;
+    if(Math.abs(ahead)<T.halfLen+.6&&side<T.halfWid+T.catHalf&&(r.cool[o.c.id]??-1)<r.time){r.cool[o.c.id]=r.time+T.cool;const on=o.c.dir<0;speed*=on?T.oncoming:T.same;r.hits[on?'oncoming':'same']++;
+      lateral+=Math.sign(lateral-o.lat||1)*.4;showDriveNotice(on?'対向車に衝突！':'一般車に追突！',on?'大きく減速':'減速','none');}}
 }
 // 建物のモデルを集める：街のキット(ビル・店・中華そば・ホテル・民家・駐車場)、港のキット(うおにゃ・ひもの日和・ねこめし・売店・番屋・港の民家と、屋根3色の遠景版・灯台・船)、月見坂の町家・カフェ・蔵。
 // どれも {parts:[{geometry,material}], box} にそろえる。読めなかったキットは使わない
@@ -6118,7 +6156,7 @@ if(new URLSearchParams(location.search).has('circuitdiag')||new URLSearchParams(
         '門 '+r.gates.map(g=>Math.round(g.d)+'m 上限'+g.limit+'km/h').join(' / '),`畳 ${r.tatami?r.tatami.rows+'列 '+f([r.tatami.from,r.tatami.from+r.tatami.rows*G.tatami.row]):'-'} 今${tt?(tt.sunk?'沈んだ畳':'畳'):'-'}`,
         `鬼火 ${r.onibi.map((o,k)=>Math.round(enmaOnibiD(k))).join(',')}m 追い風${enmaInDraft(s,lateral)?'中':'-'}`,`落ちる区間 ${f(r.open)}${s>r.open[0]&&s<r.open[1]?' (今ここ)':''} 縁まで${(ROAD_HALF+ENMA_GIMMICK.fall.edge-Math.abs(lateral)).toFixed(2)}m`,probe].join('\n');return;}
     if(def?.chase){const z=chaseZones(def),w=chaseHalfWidthAt(s);el.textContent=[`街道チェイス 今${Math.round(s)}m/${Math.round(totalLength)}m ${chaseSectionAt(s)} 横${lateral.toFixed(2)} 道の半幅${w.toFixed(2)}m 壁まで${(w-Math.abs(lateral)).toFixed(2)}m 自分${Math.round(speed*3.6)}km/h`,
-      z?`区間の始まり 商店街${Math.round(z.shopping)}m 高架下${Math.round(z.viaduct)}m 路地${Math.round(z.alley[0])}〜${Math.round(z.alley[1])}m 港${Math.round(z.harbor)}m ゴール前の直線${Math.round(z.goal)}m 海の側${chaseRun?.seaSide>0?'右':'左'}`:'区間 -',`建物 ${chaseRun?.placed??'読み込み中'}軒(${chaseRun?.kinds??'-'}種) ${chaseRun?.mix?Object.entries(chaseRun.mix).map(([k,v])=>k+v).join(' '):''}`,probe].join('\n');return;}
+      z?`区間の始まり 商店街${Math.round(z.shopping)}m 高架下${Math.round(z.viaduct)}m 路地${Math.round(z.alley[0])}〜${Math.round(z.alley[1])}m 港${Math.round(z.harbor)}m ゴール前の直線${Math.round(z.goal)}m 海の側${chaseRun?.seaSide>0?'右':'左'}`:'区間 -',`一般車 ${chaseRun?.traffic?.length??0}台(表示${chaseRun?.shown??0}台) 当たり 同じ向き${chaseRun?.hits?.same??0}回 対向${chaseRun?.hits?.oncoming??0}回 一番近い対向車${chaseRun?.nearOncoming==null?'-':Math.round(chaseRun.nearOncoming)+'m'} 時間${(chaseRun?.time??0).toFixed(1)}秒`,`建物 ${chaseRun?.placed??'読み込み中'}軒(${chaseRun?.kinds??'-'}種) ${chaseRun?.mix?Object.entries(chaseRun.mix).map(([k,v])=>k+v).join(' '):''}`,probe].join('\n');return;}
     if(!def?.yokaiCircuit){el.textContent='circuitdiag：妖怪サーキットではない ('+currentKey+')';return;}
     const z=yokaiCircuitZones(),lap=totalLength/(def.laps||1),me=((s%lap)+lap)%lap,tr=getTrackAtDist(me),roadY=tr.p.y+ROAD_Y,g=ground?.geometry,segs=g?.parameters?(g.parameters.widthSegments+'x'+g.parameters.heightSegments):'-';
     if(g&&el.dataset.geo!==g.uuid){el.dataset.geo=g.uuid;el.dataset.left=yokaiCircuitTubeHits(g,ground).size;}const tubeLeft=el.dataset.left;
@@ -30576,7 +30614,7 @@ function advanceGameFrame(realDelta){
 }
 function animate(){requestAnimationFrame(animate);const frameDelta0=clock.getDelta();advanceGameFrame(frameDelta0);
   // ぽーず中は演出の時間も止める(走りの計算は advanceGameFrame で止めている)
-  const frameDelta=pausedNow()?0:frameDelta0;updateGhostPlayback(Math.min(frameDelta,.1));renderGhostSplitHUD();updateMini();if(debugEnabled)updateDebugPanel();updateRoadsideVisibility();updateTownCulling();updateNightLights(Math.min(frameDelta,.1));updateTunnel(Math.min(frameDelta,.1));updateBay777();updateCameraCourseFx(Math.min(frameDelta,.1));deepFx();futureFx();gelFx();tsukimiFx();overtakeFx();yokaiCircuitFx(Math.min(frameDelta,.1));enmaFx(Math.min(frameDelta,.1));updateRoboNitro(Math.min(frameDelta,.1));updateBakenekoFx(Math.min(frameDelta,.1));updatePerfectFinish(Math.min(frameDelta,.1));updateFishBowl(Math.min(frameDelta,.1));syncCardboardCat();syncRoboCat(Math.min(frameDelta,.1));syncRedcatPose(Math.min(frameDelta,.1));syncManekiCat(Math.min(frameDelta,.1));syncYukionnaCat(Math.min(frameDelta,.1));syncAkaoniCat(Math.min(frameDelta,.1));syncKimonoCat(Math.min(frameDelta,.1));syncRivalBotCat(Math.min(frameDelta,.1));syncSuberiCat(Math.min(frameDelta,.1));syncSlimeCat(Math.min(frameDelta,.1));syncTakenekoCat(Math.min(frameDelta,.1));syncNekomataCat(Math.min(frameDelta,.1));updateYokai(Math.min(frameDelta,.1));updateBambooHazards(Math.min(frameDelta,.1));updateOni(Math.min(frameDelta,.1));updateHyakken(Math.min(frameDelta,.1));updateSnow(Math.min(frameDelta,.1));updateGoalBanner(Math.min(frameDelta,.033));updateBonusStreaks();updateCatMotionFx(Math.min(frameDelta,.1));updateCatWaterRingGuide();faceRoadsideTrees();applyPhotoCam();updateBamboo();updateLandscapeZoom(Math.min(frameDelta,.1));updateNightMarks(Math.min(frameDelta,.1));renderDragonLight();const replayRenderState=replayBeforeRender();renderer.render(scene,camera);cameraFinishAfterRender();deepFinish();replayAfterRender(replayRenderState);renderSkyPeripheralBlur();placeBridgeBoostTag();placeSuberiJudge(Math.min(frameDelta,.1));placeSlideStarTag(Math.min(frameDelta,.1));placeSlideRingMeter(Math.min(frameDelta,.1));updateSlideLights();updateSlideScenery(Math.min(frameDelta,.1));updateSlideFlow(Math.min(frameDelta,.1));updateSlideFx(Math.min(frameDelta,.1));updateSuberiRings(Math.min(frameDelta,.1));perfHud?.(frameDelta0);renderCountdownPaw(Math.min(frameDelta,.1));}
+  const frameDelta=pausedNow()?0:frameDelta0;updateGhostPlayback(Math.min(frameDelta,.1));renderGhostSplitHUD();updateMini();if(debugEnabled)updateDebugPanel();updateRoadsideVisibility();updateTownCulling();updateNightLights(Math.min(frameDelta,.1));updateTunnel(Math.min(frameDelta,.1));updateBay777();updateCameraCourseFx(Math.min(frameDelta,.1));deepFx();futureFx();gelFx();tsukimiFx();overtakeFx();yokaiCircuitFx(Math.min(frameDelta,.1));chaseFx(Math.min(frameDelta,.1));enmaFx(Math.min(frameDelta,.1));updateRoboNitro(Math.min(frameDelta,.1));updateBakenekoFx(Math.min(frameDelta,.1));updatePerfectFinish(Math.min(frameDelta,.1));updateFishBowl(Math.min(frameDelta,.1));syncCardboardCat();syncRoboCat(Math.min(frameDelta,.1));syncRedcatPose(Math.min(frameDelta,.1));syncManekiCat(Math.min(frameDelta,.1));syncYukionnaCat(Math.min(frameDelta,.1));syncAkaoniCat(Math.min(frameDelta,.1));syncKimonoCat(Math.min(frameDelta,.1));syncRivalBotCat(Math.min(frameDelta,.1));syncSuberiCat(Math.min(frameDelta,.1));syncSlimeCat(Math.min(frameDelta,.1));syncTakenekoCat(Math.min(frameDelta,.1));syncNekomataCat(Math.min(frameDelta,.1));updateYokai(Math.min(frameDelta,.1));updateBambooHazards(Math.min(frameDelta,.1));updateOni(Math.min(frameDelta,.1));updateHyakken(Math.min(frameDelta,.1));updateSnow(Math.min(frameDelta,.1));updateGoalBanner(Math.min(frameDelta,.033));updateBonusStreaks();updateCatMotionFx(Math.min(frameDelta,.1));updateCatWaterRingGuide();faceRoadsideTrees();applyPhotoCam();updateBamboo();updateLandscapeZoom(Math.min(frameDelta,.1));updateNightMarks(Math.min(frameDelta,.1));renderDragonLight();const replayRenderState=replayBeforeRender();renderer.render(scene,camera);cameraFinishAfterRender();deepFinish();replayAfterRender(replayRenderState);renderSkyPeripheralBlur();placeBridgeBoostTag();placeSuberiJudge(Math.min(frameDelta,.1));placeSlideStarTag(Math.min(frameDelta,.1));placeSlideRingMeter(Math.min(frameDelta,.1));updateSlideLights();updateSlideScenery(Math.min(frameDelta,.1));updateSlideFlow(Math.min(frameDelta,.1));updateSlideFx(Math.min(frameDelta,.1));updateSuberiRings(Math.min(frameDelta,.1));perfHud?.(frameDelta0);renderCountdownPaw(Math.min(frameDelta,.1));}
 
 
 // === スマホ向けトップバー修正 - startupクラスを確実に解除 ===
