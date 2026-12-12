@@ -20005,8 +20005,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     projectCoverRef.current={key,url};
     return url;
   };
-  const projectSnapshot=()=>{
-    const savedClips=clipsRef.current.map(serializeVlogClip);
+  const projectSnapshot=(sourceClips=clipsRef.current)=>{
+    const savedClips=sourceClips.map(serializeVlogClip);
     const savedBgms=customBgms.map(({url,file,...bgm})=>({...bgm,assetId:bgm.assetId||bgm.id}));
     const ids=[...new Set([...vlogMediaClips(savedClips).map(c=>c.assetId),...savedBgms.map(b=>b.assetId)])];
     return {version:1,clips:savedClips,texts:textsRef.current.map(t=>({...t})),customBgms:savedBgms,
@@ -20022,11 +20022,11 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         bgmTrack,bgmOffset,bgmVolume,bgmDuckAmount,sourceAudioVolume,bgmTimelineStart,bgmTimelineDuration,bgmFadeIn,bgmFadeOut,
         showSafeArea,autoLayoutEnabled,cafeStoreName,look,playhead:timeRef.current}};
   };
-  const saveCurrentProject=async()=>{
+  const saveCurrentProject=async(snapshotOverride)=>{
     clearTimeout(projectSaveTimerRef.current);
     if(!projectIdRef.current || projectRestoringRef.current) return false;
     const id=projectIdRef.current;
-    const snapshot=projectSnapshot();
+    const snapshot=snapshotOverride??projectSnapshot();
     const ids=projectAssetIds(snapshot);
     const sequence=++projectSaveSequenceRef.current;
     const dirtyVersion=projectDirtyVersionRef.current;
@@ -24717,6 +24717,51 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         if(list.length!==files.length || list.some(c=>c.type==='video'
           ? !videoRefs.current.get(c.id)?.videoWidth : !photoRefs.current.get(c.id)?.naturalWidth))
           throw Error('読み込めない素材があります。形式を確認してください');
+        return list[0]?.id;
+      },
+      shuffleTime(clipId){
+        const clip=clipsRef.current.find(c=>c.id===clipId);
+        if(!clip || clip.type!=='video' || clip._motion || clip._splitScreen) return null;
+        if(timeRef.current<clip.timelineStart || timeRef.current>=clip.timelineStart+clip.duration) return 0;
+        return (clip.trimStart||0)+(timeRef.current-clip.timelineStart)*vlogClipSourceRate(clip);
+      },
+      async replaceShuffle(clipId,file){
+        const clip=clipsRef.current.find(c=>c.id===clipId);
+        if(!clip || clip.type!=='video' || clip._motion || clip._splitScreen)
+          throw Error('下書きのシャッフル素材が見つかりません');
+        if(projectFailedAssetsRef.current.size>0) throw Error('先にVlog-Studioで下書きを保存してください');
+        const assetId=`shuffle-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const url=URL.createObjectURL(file);
+        let video;
+        let saved=false;
+        try{
+          video=await loadMotionVideo(url,'auto');
+          if(!video?.videoWidth) throw Error('調整後の動画を読み込めませんでした');
+          await storeProjectAsset(assetId,file);
+          const source={assetId,url,name:file.name};
+          const replace=clips=>clips.map(c=>c.id===clipId&&c.assetId===clip.assetId?{...c,...source}:c);
+          const next=replace(clipsRef.current);
+          saved=await projectSaveNowRef.current(projectSnapshot(next));
+          if(!saved) throw Error('調整後の下書きを保存できませんでした');
+          const previous=videoRefs.current.get(clipId);
+          videoRefs.current.set(clipId,video);
+          clipsRef.current=next;
+          setClips(next);
+          // Position adjustment changes the source without changing the clip identity.
+          editHistoryRef.current=editHistoryRef.current.map(entry=>({...entry,clips:replace(entry.clips)}));
+          seekEditorTime(timeRef.current);
+          previous?.removeAttribute('src');
+          previous?.load();
+          URL.revokeObjectURL(clip.url);
+        }finally{
+          if(!saved){
+            video?.removeAttribute('src');
+            video?.load();
+            URL.revokeObjectURL(url);
+            projectAssetMetaRef.current.delete(assetId);
+            cleanupVlogAssetIds([assetId]).catch(()=>{});
+          }
+        }
       },
       async photoTime(file){
         try{
