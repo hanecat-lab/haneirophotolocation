@@ -1756,7 +1756,7 @@ function defaultState(){
 }
 const reelMode=window.parent!==window && location.search==='?puyoReel';
 const draftKey='puyo-collage-v3';
-let saveT=null,saveVersion=0,restoreLargeDraft=false;
+let saveT=null,saveVersion=0,restoreLargeDraft=false,expectDraft=false;
 function withDraftStore(mode,work,failed){
   try{
     const req=indexedDB.open('puyo-collage-db',1);
@@ -1811,7 +1811,8 @@ function load(){
     const raw=localStorage.getItem(draftKey);
     const s=raw && JSON.parse(raw);
     if(s?.cells && s?.tray) return s;
-    restoreLargeDraft=!!s?.indexed;
+    expectDraft=!!s?.indexed;
+    restoreLargeDraft=expectDraft||!raw;
   }catch{restoreLargeDraft=true;}
   return null;
 }
@@ -1858,12 +1859,13 @@ try{
 normalizeDraft();
 if(restoredLocal) setTimeout(()=>toast('前回の編集を復元しました'),600);
 if(restoreLargeDraft){
-  const failed=()=>{if(!saveVersion) $('#saveState').textContent='前回の編集を復元できませんでした';};
+  const failed=()=>{if(expectDraft && !saveVersion) $('#saveState').textContent='前回の編集を復元できませんでした';};
   withDraftStore('readonly',store=>{
     const read=store.get('current');
     read.onsuccess=()=>{
       if(saveVersion || saveT || photoImport) return;
       try{
+        if(!read.result) return failed();
         const draft=JSON.parse(read.result);
         if(!draft?.cells || !draft?.tray) return failed();
         state=draft;
@@ -2487,6 +2489,10 @@ function renderDividers(){
 }
 function renderTray(){
   const shown=new Set(state.cells.map(c=>c.photo));
+  if(_photoColorCache.size){
+    const retained=new Set([...shown,...state.tray.map(t=>t.src)]);
+    for(const src of _photoColorCache.keys()) if(!retained.has(src)) _photoColorCache.delete(src);
+  }
   function update(tray,sheet){
     // Retain existing image nodes during incremental imports and reorders.
     const nodes=new Map([...tray.children].map(el=>[el.dataset.id,el]));
@@ -2696,23 +2702,30 @@ function _trayFileToDataUrl(file){
 async function _trayCompressWithDraw(drawFn,origW,origH){
   const TARGET=400*1024;
   let edge=1600, quality=0.88, lastBlob=null, lastW=origW, lastH=origH;
-  for(let step=0; step<8; step++){
-    const s=Math.min(1, edge/Math.max(origW,origH));
-    const w=Math.max(1,Math.round(origW*s)), h=Math.max(1,Math.round(origH*s));
-    lastW=w; lastH=h;
-    const c=document.createElement('canvas'); c.width=w; c.height=h;
-    const x=c.getContext('2d'); if(!x) return null;
-    x.fillStyle='#fff'; x.fillRect(0,0,w,h);
-    try{ x.imageSmoothingEnabled=true; x.imageSmoothingQuality='high'; }catch(e){}
-    try{ drawFn(x,w,h); }catch(e){ return null; }
-    const blob=await _trayCanvasToBlob(c,quality);
-    if(!blob) return null;
-    lastBlob=blob;
-    if(blob.size<=TARGET) break;
-    if(quality>0.72){ quality=Math.max(0.72, quality-0.07); continue; }
-    if(edge>1200){ edge=(edge===1600)?1400:1200; quality=0.80; continue; }
-    break;
-  }
+  // 同じ寸法の再圧縮では描画済みの画素を使う。
+  const c=document.createElement('canvas');
+  c.width=0;
+  try{
+    for(let step=0; step<8; step++){
+      const s=Math.min(1, edge/Math.max(origW,origH));
+      const w=Math.max(1,Math.round(origW*s)), h=Math.max(1,Math.round(origH*s));
+      lastW=w; lastH=h;
+      if(c.width!==w || c.height!==h){
+        c.width=w; c.height=h;
+        const x=c.getContext('2d'); if(!x) return null;
+        x.fillStyle='#fff'; x.fillRect(0,0,w,h);
+        try{ x.imageSmoothingEnabled=true; x.imageSmoothingQuality='high'; }catch(e){}
+        try{ drawFn(x,w,h); }catch(e){ return null; }
+      }
+      const blob=await _trayCanvasToBlob(c,quality);
+      if(!blob) return null;
+      lastBlob=blob;
+      if(blob.size<=TARGET) break;
+      if(quality>0.72){ quality=Math.max(0.72, quality-0.07); continue; }
+      if(edge>1200){ edge=(edge===1600)?1400:1200; quality=0.80; continue; }
+      break;
+    }
+  }finally{ c.width=0; c.height=0; }
   if(!lastBlob) return null;
   const src=await _trayBlobToDataUrl(lastBlob);
   return {src:src, sizeKB:lastBlob.size/1024, w:lastW, h:lastH};
@@ -2784,12 +2797,19 @@ async function handleFiles(files){
   meter.max=batch.length;meter.value=0;
   stop.disabled=false;
   stop.onclick=()=>{ job.cancelled=true;stop.disabled=true;$('#importLabel').textContent='取り込みを停止中…'; };
-  let added=0, totalOrigKB=0, totalNewKB=0, lastUpdate=0;
+  // Only overlap a second ordinary JPEG on devices reporting enough memory.
+  // Consume results in selection order. A stopped job never inserts a pending photo.
+  const canOverlap=navigator.deviceMemory>=8 && navigator.hardwareConcurrency>=2;
+  const ordinary=f=>f?.type==='image/jpeg' && f.size<=8*1024*1024;
+  let ahead=null, added=0, totalOrigKB=0, totalNewKB=0, lastUpdate=0;
   try{
     for(const [index,file] of batch.entries()){
       $('#importLabel').textContent='写真を取り込み中 '+(index+1)+' / '+batch.length;
       let comp;
-      try{comp=await compressTrayFile(file,false,added?null:source=>showIncomingPhoto(source,job));}
+      const current=ahead || compressTrayFile(file,false,added?null:source=>showIncomingPhoto(source,job));
+      ahead=added && canOverlap && ordinary(file) && ordinary(batch[index+1])
+        ? compressTrayFile(batch[index+1]).catch(()=>null) : null;
+      try{comp=await current;}
       catch{}finally{job.preview?.remove();job.preview=null;}
       if(job.cancelled) break;
       meter.value=index+1;
@@ -2808,7 +2828,7 @@ async function handleFiles(files){
         _historyPaused=true;
         try{assignPhoto(comp.src);}finally{_historyPaused=false;}
         lastUpdate=performance.now();
-      }else if(performance.now()-lastUpdate>300){
+      }else if(performance.now()-lastUpdate>550){
         renderTray();
         lastUpdate=performance.now();
       }
@@ -3177,7 +3197,7 @@ function trayFlowRender(){
     const _strip=$('#trayFlowStrip'); if(_strip){
       _strip.innerHTML='';
       (state.tray||[]).forEach((tr,idx)=>{
-        const _im=document.createElement('img'); _im.src=tr.src; _im.alt=tr.name||'';
+        const _im=document.createElement('img'); _im.loading='lazy'; _im.decoding='async'; _im.src=tr.src; _im.alt=tr.name||'';
         if(idx===_trayFlowIdx&&_trayFlowActive) _im.classList.add('cur');
         if(state.photoDisplay&&state.photoDisplay[tr.id]) _im.classList.add('done');
         _im.title=tr.name||'';
@@ -3395,7 +3415,7 @@ function assignCropRender(){
       _trayList.innerHTML='';
       (state.tray||[]).forEach((tr,idx)=>{
         const _row=document.createElement('div'); _row.className='assignTrayRow';
-        const _im=document.createElement('img'); _im.src=tr.src; _im.alt='';
+        const _im=document.createElement('img'); _im.loading='lazy'; _im.decoding='async'; _im.src=tr.src; _im.alt='';
         const _txt=document.createElement('div');
         const _b=document.createElement('b'); _b.textContent=(idx+1)+'枚目 ・ '+tr.name;
         const _s=document.createElement('span');
@@ -4012,8 +4032,10 @@ async function shuffleMoviePreload(plan,firstOnly=false){
 function shuffleMovieUpdateStatus(msg){ const _el=$('#shuffleStatus'); if(_el) _el.textContent=msg; }
 function shuffleMoviePreviewSize(){
   const _rs=typeof ratioSize==='function'?ratioSize():{W:1080,H:1920};
-  const _pw=270,_ph=Math.round(270*_rs.H/_rs.W);
-  return{w:_pw,h:_ph,W:_rs.W,H:_rs.H};
+  const mobile=!reelMode && window.matchMedia?.('(pointer: coarse)').matches;
+  const limited=mobile && ((navigator.deviceMemory||8)<=4 || (navigator.hardwareConcurrency||8)<=4 || state.tray.length>=24);
+  const _pw=limited?216:270,_ph=Math.round(_pw*_rs.H/_rs.W);
+  return{w:_pw,h:_ph,W:_rs.W,H:_rs.H,fps:mobile?30:0};
 }
 function shuffleMovieStopPreview(){
   _shuffleMovie.playing=false;
@@ -4085,6 +4107,7 @@ async function shuffleMovieStartPreview(forceNew){
     const _t0=performance.now();
     _shuffleMovie.playing=true;
     shuffleMovieUpdateStatus('プレビュー再生中… '+shuffleMovieStatusForPlan(_plan));
+    let lastFrame=0;
     const _tick=()=>{
       if(!_shuffleMovie.playing) return;
       const _t=(performance.now()-_t0)/1000;
@@ -4094,7 +4117,11 @@ async function shuffleMovieStartPreview(forceNew){
         shuffleMovieUpdateStatus('プレビュー完了。'+shuffleMovieStatusForPlan(_plan));
         return;
       }
-      shuffleMovieDrawFrame(_ctx,_sz.w,_sz.h,_plan,_t);
+      const frame=Math.floor(_t*_sz.fps);
+      if(!_sz.fps || frame!==lastFrame){
+        shuffleMovieDrawFrame(_ctx,_sz.w,_sz.h,_plan,_t);
+        lastFrame=frame;
+      }
       _shuffleMovie.raf=requestAnimationFrame(_tick);
     };
     _shuffleMovie.raf=requestAnimationFrame(_tick);
