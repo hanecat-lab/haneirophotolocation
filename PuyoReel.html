@@ -284,18 +284,10 @@ document.addEventListener('click',event=>{
     .map(transform=>({transform})),{duration:460,easing:'ease-out'});
 },true);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-let files=[], variant=0, frame, animation;
-let photoFrame, shuffle, shuffleClipId;
-let stillScenes=[];
-let photoPositions=new Map();
-function clearPhotoEditor(){
-  photoFrame?.remove();
-  photoFrame=shuffle=shuffleClipId=null;
-  stillScenes=[];
-  photoPositions=new Map();
-}
+let files=[], variant=0, preview, animation;
+const shuffleSettings=[...$('shuffleSettings').querySelectorAll('select')];
 
-const studio=()=>frame.contentWindow.reelStudio;
+const studio=(reel=preview)=>reel?.frame?.contentWindow?.reelStudio;
 const video=f=>f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp|avi|mkv)$/i.test(f.name);
 async function waitFor(test){
   for(let i=0;i<600;i++){
@@ -314,13 +306,16 @@ function openFrame(name){
   return el;
 }
 let mode='collage';
+function setMode(next){
+  mode=next;
+  $('shuffleSettings').hidden=mode!=='shuffle';
+  $('timing').hidden=mode!=='slideshow';
+  for(const item of $('modes').children) item.setAttribute('aria-pressed',item.id===mode);
+}
 for(const button of $('modes').children){
   button.onclick=()=>{
     if(mode===button.id) return;
-    mode=button.id;
-    $('shuffleSettings').hidden=mode!=='shuffle';
-    $('timing').hidden=mode!=='slideshow';
-    for(const item of $('modes').children) item.setAttribute('aria-pressed',item.id===mode);
+    setMode(button.id);
     variant=0;
     if(files.length) generate();
   };
@@ -328,9 +323,9 @@ for(const button of $('modes').children){
 $('shuffleSettings').onchange=()=>{
   if(files.length) generate();
 };
-async function arrangeShuffle(){
-  const photos=files.filter(file=>!video(file));
-  const movies=files.filter(video);
+async function arrangeShuffle(reel){
+  const photos=reel.files.filter(file=>!video(file));
+  const movies=reel.files.filter(video);
   const count=Number($('shuffleCount').value);
   if(photos.length<count) throw Error('写真を'+count+'枚以上選ぶか、表示枚数を減らしてください');
   if($('shuffleOrder').value==='random'){
@@ -340,25 +335,27 @@ async function arrangeShuffle(){
     }
   }else{
     const dated=[];
-    for(const file of photos) dated.push({file,time:await studio().photoTime(file)});
+    for(const file of photos) dated.push({file,time:await studio(reel).photoTime(file)});
     dated.sort((a,b)=>a.time-b.time);
     photos.splice(0,photos.length,...dated.map(item=>item.file));
   }
-  photoFrame=openFrame('PuyoCollage');
-  await waitFor(()=>photoFrame.contentWindow.prepareReelShuffle);
-  shuffle=await photoFrame.contentWindow.prepareReelShuffle(photos,{
-    count,interval:Number($('shuffleInterval').value),motion:$('shuffleMotion').value
+  reel.photoFrame=openFrame('PuyoCollage');
+  await waitFor(()=>reel.photoFrame.contentWindow.prepareReelShuffle);
+  reel.shuffle=await reel.photoFrame.contentWindow.prepareReelShuffle(photos,{
+    count,interval:Number($('shuffleInterval').value),motion:$('shuffleMotion').value,
+    photoIds:photos.map(file=>reel.photoIds.get(file))
   },message=>{ $('status').textContent=message; });
-  const movie=await shuffle.record(photoPositions,message=>{ $('status').textContent=message; });
+  const movie=await reel.shuffle.record(reel.positions,message=>{ $('status').textContent=message; });
   return [movie,...movies];
 }
-async function prepareStill(scene){
-  if(!photoFrame) photoFrame=openFrame('PuyoCollage');
-  await waitFor(()=>photoFrame.contentWindow.prepareReelStill);
-  return photoFrame.contentWindow.prepareReelStill(scene.photos,variant,scene.first);
+async function prepareStill(scene,reel=preview){
+  reel.photoFrame ??= openFrame('PuyoCollage');
+  await waitFor(()=>reel.photoFrame.contentWindow.prepareReelStill);
+  return reel.photoFrame.contentWindow.prepareReelStill(scene.photos,reel.variant,scene.photoIds);
 }
-async function arrange(){
-  if(mode==='shuffle') return arrangeShuffle();
+async function arrange(reel){
+  const {files,mode,variant}=reel;
+  if(mode==='shuffle') return arrangeShuffle(reel);
   function rotate(items){
     if(!items.length) return items;
     const offset=variant%items.length;
@@ -366,31 +363,38 @@ async function arrange(){
   }
   // Keep stills and movies together in the original timeline for a slideshow.
   if(mode==='slideshow'){
-    const list=rotate(files);
-    stillScenes=list.filter(file=>!video(file)).map((file,index)=>({
-      file,photos:[file],first:index+1
-    }));
+    const list=rotate(files).slice();
+    for(const [index,file] of list.entries()){
+      if(video(file)) continue;
+      const photoId=reel.photoIds.get(file);
+      const scene={photos:[file],photoIds:[photoId],index};
+      reel.stillScenes.push(scene);
+      if(reel.positions.has(photoId)){
+        list[index]=await (await prepareStill(scene,reel)).image(reel.positions);
+      }
+    }
     return list;
   }
   const photos=rotate(files.filter(f=>!video(f))), movies=rotate(files.filter(video));
   if(!photos.length) return movies;
   const groups=Math.ceil(photos.length/4);
   const cards=[];
-  let first=1;
   for(let i=0;i<groups;i++){
     $('status').textContent='写真をまとめています '+(i+1)+' / '+groups;
     const group=photos.splice(0,Math.ceil(photos.length/(groups-i)));
-    const scene={photos:group,first};
-    const still=await prepareStill(scene);
-    scene.file=await still.image(photoPositions);
-    stillScenes.push(scene);
-    cards.push(scene.file);
-    first+=group.length;
+    const scene={photos:group,photoIds:group.map(file=>reel.photoIds.get(file))};
+    const still=await prepareStill(scene,reel);
+    reel.stillScenes.push(scene);
+    cards.push({scene,file:await still.image(reel.positions)});
   }
   const list=[];
   while(cards.length || movies.length){
     if(variant%2 && movies.length) list.push(movies.shift());
-    if(cards.length) list.push(cards.shift());
+    if(cards.length){
+      const {scene,file}=cards.shift();
+      scene.index=list.length;
+      list.push(file);
+    }
     if(!(variant%2) && movies.length) list.push(movies.shift());
   }
   return list;
@@ -404,79 +408,102 @@ function mirror(now=0){
   if(source?.width) $('result').querySelector('canvas').getContext('2d').drawImage(source,0,0,540,960);
   $('play').textContent=api.playing()?'Ⅱ 一時停止':'▶ 再生';
 }
-async function applyLook(){
-  const name=await studio().look($('look').value,mode==='shuffle');
+async function applyLook(reel=preview){
+  const name=await studio(reel).look($('look').value,reel.mode==='shuffle');
   await sleep(450);
-  await waitFor(()=>!studio().busy);
+  await waitFor(()=>studio(reel)?.busy===false);
   if(!name) throw Error('雰囲気を適用できませんでした');
   return name;
 }
-function applyTiming(){
-  if(mode==='slideshow' && $('seconds').value) studio().setSlideSeconds(Number($('seconds').value));
+function applyTiming(reel=preview){
+  if(reel.mode==='slideshow' && $('seconds').value) studio(reel).setSlideSeconds(Number($('seconds').value));
 }
-async function showLook(){
-  const name=studio().applyFilter($('filter').value);
+async function showLook(reel=preview){
+  const name=studio(reel).applyFilter($('filter').value);
   await new Promise(requestAnimationFrame);
-  studio().preview();
-  const saved=await studio().save();
-  $('status').textContent=name+' ・ '+studio().duration().toFixed(1)+'秒 ・ '+(saved?'端末に下書き保存済み':'下書き保存を確認できません。閉じる前に書き出してください');
+  studio(reel).preview();
+  const saved=await studio(reel).save();
+  $('status').textContent=name+' ・ '+studio(reel).duration().toFixed(1)+'秒 ・ '+(saved?'端末に下書き保存済み':'下書き保存を確認できません。閉じる前に書き出してください');
+}
+function setBusy(busy){
+  $('result').inert=$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=busy;
 }
 $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
   if(event.target===$('seconds') && !$('seconds').value && files.some(f=>!video(f))) return generate();
   if($('result').hidden) return;
-  $('result').inert=$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=true;
+  setBusy(true);
   try{
     studio().stop();
     $('status').textContent='仕上がりを更新しています…';
     if(event.target===$('look')) await applyLook();
     if(event.target!==$('filter')) applyTiming();
     await showLook();
+    preview.seconds=$('seconds').value;
   }catch(error){
     $('status').textContent=error.message;
   }finally{
-    $('result').inert=$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=false;
+    setBusy(false);
   }
 };
 async function generate(){
-  cancelAnimationFrame(animation);
-  frame?.remove();
-  clearPhotoEditor();
-  $('result').hidden=$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=true;
+  if($('pick').disabled) return;
+  // File objects stay the same when a mode or shuffle setting reorders the selection.
+  const sameFiles=preview?.files===files;
+  const reel={
+    files,mode,variant,stillScenes:[],
+    photoIds:sameFiles ? preview.photoIds : new Map(files.map((file,index)=>[file,index+1])),
+    positions:sameFiles ? preview.positions : new Map(),
+    shuffleSettings:shuffleSettings.map(select=>select.value),
+    seconds:$('seconds').value
+  };
+  setBusy(true);
   try{
+    studio()?.stop();
     $('status').textContent='準備しています…';
-    frame=openFrame('Vlog-Studio');
-    await waitFor(()=>studio());
-    const list=await arrange();
+    reel.frame=openFrame('Vlog-Studio');
+    await waitFor(()=>studio(reel));
+    const list=await arrange(reel);
     $('status').textContent='動画を読み込んでいます…';
     const count=list.filter(f=>!video(f)).length;
     const seconds=Math.max(1.2,Math.min(4,(15+.5*(list.length-1)-2*(list.length-count))/Math.max(1,count)));
-    const clipIds=await studio().importMedia(list,seconds);
-    shuffleClipId=shuffle?clipIds[0]:null;
-    for(const scene of stillScenes) scene.clipId=clipIds[list.indexOf(scene.file)];
-    $('crop').hidden=!shuffleClipId && !stillScenes.length;
+    const clipIds=await studio(reel).importMedia(list,seconds);
+    reel.shuffleClipId=reel.shuffle?clipIds[0]:null;
+    for(const scene of reel.stillScenes) scene.clipId=clipIds[scene.index];
     $('status').textContent='明るさと見どころを確認しています…';
-    await applyLook();
+    await applyLook(reel);
     if(mode!=='shuffle'){
-      await studio().trim();
+      await studio(reel).trim();
       await sleep(450);
-      await waitFor(()=>!studio().busy);
+      await waitFor(()=>studio(reel)?.busy===false);
     }
-    applyTiming();
-    await showLook();
+    applyTiming(reel);
+    await showLook(reel);
+    cancelAnimationFrame(animation);
+    preview?.frame.remove();
+    preview?.photoFrame?.remove();
+    preview=reel;
+    $('crop').hidden=!reel.shuffleClipId && !reel.stillScenes.length;
     $('result').hidden=false;
     $('again').hidden=files.length<2 || (mode==='shuffle' && $('shuffleOrder').value==='time');
     $('again').textContent=mode!=='collage'?'順番を変えて作る':'別の組み合わせで作る';
     $('pick').textContent='素材を選び直す';
-    mirror();
+    animation=requestAnimationFrame(mirror);
   }catch(error){
-    $('status').textContent='作成できませんでした。'+error.message;
-    frame?.remove();
-    clearPhotoEditor();
-  }finally{$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=false}
+    reel.frame?.remove();
+    reel.photoFrame?.remove();
+    if(preview){
+      files=preview.files;
+      variant=preview.variant;
+      setMode(preview.mode);
+      shuffleSettings.forEach((select,index)=>{select.value=preview.shuffleSettings[index];});
+      $('seconds').value=preview.seconds;
+    }
+    $('status').textContent='作成できませんでした。'+error.message+(preview?' 前のプレビューを表示しています。':'');
+  }finally{setBusy(false);}
 }
 $('pick').onclick=()=>$('media').click();
 $('media').onchange=e=>{
-  if(!e.target.files.length) return;
+  if($('pick').disabled || !e.target.files.length) return;
   files=Array.from(e.target.files).sort((a,b)=>a.lastModified-b.lastModified);
   e.target.value='';
   variant=0;
@@ -494,12 +521,12 @@ const clampPosition=value=>Math.min(100,Math.max(0,value));
 let draftPositions, selectedPhoto, cropBusy=false;
 let stillEditor, sceneRequest=0;
 function drawCropScene(){
-  if(shuffle) shuffle.drawScene($('cropCanvas'),Number(cropScene.value),draftPositions);
+  if(preview.shuffle) preview.shuffle.drawScene($('cropCanvas'),Number(cropScene.value),draftPositions);
   else stillEditor?.draw($('cropCanvas'),draftPositions);
 }
 function photoChanged(photo){
   const draft=draftPositions.get(photo)||centered;
-  const saved=photoPositions.get(photo)||centered;
+  const saved=preview.positions.get(photo)||centered;
   return draft.x!==saved.x || draft.y!==saved.y || draft.blur!==saved.blur;
 }
 function updateCropButtons(){
@@ -525,11 +552,12 @@ function updateCropPosition(slot,x,y,blur=draftPositions.get(slot.photo)?.blur||
   if(next.x===previous.x && next.y===previous.y && next.blur===previous.blur) return;
   if(next.x===50 && next.y===50 && !blur) draftPositions.delete(slot.photo);
   else draftPositions.set(slot.photo,next);
-  $('cropApply').disabled=![...new Set([...draftPositions.keys(),...photoPositions.keys()])].some(photoChanged);
+  $('cropApply').disabled=![...new Set([...draftPositions.keys(),...preview.positions.keys()])].some(photoChanged);
   updateCropButtons();
   drawCropScene();
 }
 async function showCropScene(){
+  const {shuffle,stillScenes}=preview;
   const request=++sceneRequest;
   const index=Number(cropScene.value);
   const count=Number(cropScene.max)+1;
@@ -603,6 +631,7 @@ async function showCropScene(){
   if(photo) selectCropPhoto(photo);
 }
 $('crop').onclick=()=>{
+  const {shuffle,shuffleClipId,stillScenes,positions}=preview;
   studio().stop();
   let start;
   if(shuffle){
@@ -615,7 +644,7 @@ $('crop').onclick=()=>{
   }else{
     start=studio().photoScene(stillScenes.map(scene=>scene.clipId));
   }
-  draftPositions=new Map(photoPositions);
+  draftPositions=new Map(positions);
   selectedPhoto=null;
   $('cropApply').disabled=true;
   cropScene.max=(shuffle?shuffle.sceneCount:stillScenes.length)-1;
@@ -646,6 +675,7 @@ $('cropApply').onclick=async()=>{
   cropBusy=true;
   $('cropFields').disabled=$('cropCancel').disabled=true;
   try{
+    const {shuffle,shuffleClipId,stillScenes}=preview;
     sceneRequest++;
     $('cropStatus').textContent='写真の調整を反映しています…';
     const replacements=[];
@@ -654,15 +684,15 @@ $('cropApply').onclick=async()=>{
       replacements.push([shuffleClipId,movie]);
     }else{
       for(const scene of stillScenes){
-        if(!scene.photos.some((_,index)=>photoChanged(scene.first+index))) continue;
-        // A slideshow starts with the original photo. Restore it when all edits are cleared.
-        const image=mode==='slideshow' && !draftPositions.has(scene.first)
-          ? scene.file : await (await prepareStill(scene)).image(draftPositions);
+        if(!scene.photoIds.some(photoChanged)) continue;
+        // Restore the original slideshow photo when its adjustments are cleared.
+        const image=preview.mode==='slideshow' && !draftPositions.has(scene.photoIds[0])
+          ? scene.photos[0] : await (await prepareStill(scene)).image(draftPositions);
         replacements.push([scene.clipId,image]);
       }
     }
     await studio().replaceReelMedia(replacements);
-    photoPositions=draftPositions;
+    preview.positions=draftPositions;
     $('status').textContent='写真の調整を反映し、下書きを保存しました';
     cropSheet.close();
   }catch(error){
@@ -676,8 +706,8 @@ $('play').onclick=()=>studio().play();
 function showEditor(){
   cancelAnimationFrame(animation);
   studio().stop();
-  frame.inert=false;
-  frame.className='open';
+  preview.frame.inert=false;
+  preview.frame.className='open';
   $('back').hidden=false;
 }
 $('edit').onclick=showEditor;
@@ -685,8 +715,8 @@ $('send').onclick=()=>{showEditor();studio().exportMovie()};
 $('back').onclick=()=>{
   if(studio().exporting()) return alert('書き出しを完了または中止してから戻ってください');
   studio().stop();
-  frame.className='';
-  frame.inert=true;
+  preview.frame.className='';
+  preview.frame.inert=true;
   $('back').hidden=true;
   $('status').textContent=studio().duration().toFixed(1)+'秒 ・ 保存状態は編集画面で確認できます';
   mirror();
