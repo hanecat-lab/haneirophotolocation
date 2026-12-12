@@ -63,6 +63,9 @@ dialog #cards,#cards.grouped{display:grid;grid-template-columns:repeat(3,minmax(
 #cropControls{display:flex;gap:8px;align-items:center}
 #cropControls button{width:auto;padding:7px 12px}
 #cropScene{flex:1;min-width:0;accent-color:#1765c8}
+#cropBlur{padding:9px 12px}
+#cropBlur[aria-pressed=true]{background:#1765c8;color:white}
+#cropStage .crop-slot[data-blur=true]{cursor:pointer}
 #cropActions{display:flex;gap:8px}
 #cropStatus{margin:6px 0;min-height:2em;overflow-wrap:anywhere}
 canvas{height:min(42dvh,500px);max-width:100%;border-radius:20px;background:#17314b;display:block;margin:12px auto}
@@ -193,7 +196,7 @@ iframe.open{top:44px;height:calc(100% - 44px)}
 </section>
 <dialog id="cropSheet" aria-label="写真の位置を調整">
 <div class="row">写真の位置を調整<button id="cropCancel">キャンセル</button></div>
-<p id="cropHint">切れている写真を枠の中でドラッグ。同じ写真が出るすべての場面に反映します。</p>
+<p id="cropHint">写真を選び、位置をドラッグするか、ぼかし背景で写真全体を表示します。調整は同じ写真が出るすべての場面に反映します。</p>
 <fieldset id="cropFields" aria-describedby="cropHint">
 <div id="cropStage"><canvas id="cropCanvas" width="720" height="1280" aria-hidden="true"></canvas></div>
 <div id="cropControls">
@@ -201,6 +204,7 @@ iframe.open{top:44px;height:calc(100% - 44px)}
 <input id="cropScene" type="range" min="0" step="1" aria-label="場面">
 <button id="nextScene" aria-label="次の場面">›</button>
 </div>
+<button id="cropBlur" class="secondary" aria-pressed="false" disabled>写真全体を表示＋ぼかし背景</button>
 <div id="cropActions">
 <button id="cropReset" class="secondary">中央に戻す</button>
 <button id="cropApply">反映</button>
@@ -281,12 +285,14 @@ document.addEventListener('click',event=>{
 },true);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let files=[], variant=0, frame, animation;
-let shuffleFrame, shuffle, shuffleClipId;
-let shufflePositions=new Map();
-function clearShuffle(){
-  shuffleFrame?.remove();
-  shuffleFrame=shuffle=shuffleClipId=null;
-  shufflePositions=new Map();
+let photoFrame, shuffle, shuffleClipId;
+let stillScenes=[];
+let photoPositions=new Map();
+function clearPhotoEditor(){
+  photoFrame?.remove();
+  photoFrame=shuffle=shuffleClipId=null;
+  stillScenes=[];
+  photoPositions=new Map();
 }
 
 const studio=()=>frame.contentWindow.reelStudio;
@@ -338,13 +344,18 @@ async function arrangeShuffle(){
     dated.sort((a,b)=>a.time-b.time);
     photos.splice(0,photos.length,...dated.map(item=>item.file));
   }
-  shuffleFrame=openFrame('PuyoCollage');
-  await waitFor(()=>shuffleFrame.contentWindow.prepareReelShuffle);
-  shuffle=await shuffleFrame.contentWindow.prepareReelShuffle(photos,{
+  photoFrame=openFrame('PuyoCollage');
+  await waitFor(()=>photoFrame.contentWindow.prepareReelShuffle);
+  shuffle=await photoFrame.contentWindow.prepareReelShuffle(photos,{
     count,interval:Number($('shuffleInterval').value),motion:$('shuffleMotion').value
   },message=>{ $('status').textContent=message; });
-  const movie=await shuffle.record(shufflePositions,message=>{ $('status').textContent=message; });
+  const movie=await shuffle.record(photoPositions,message=>{ $('status').textContent=message; });
   return [movie,...movies];
+}
+async function prepareStill(scene){
+  if(!photoFrame) photoFrame=openFrame('PuyoCollage');
+  await waitFor(()=>photoFrame.contentWindow.prepareReelStill);
+  return photoFrame.contentWindow.prepareReelStill(scene.photos,variant,scene.first);
 }
 async function arrange(){
   if(mode==='shuffle') return arrangeShuffle();
@@ -354,20 +365,28 @@ async function arrange(){
     return items.slice(offset).concat(items.slice(0,offset));
   }
   // Keep stills and movies together in the original timeline for a slideshow.
-  if(mode==='slideshow') return rotate(files);
+  if(mode==='slideshow'){
+    const list=rotate(files);
+    stillScenes=list.filter(file=>!video(file)).map((file,index)=>({
+      file,photos:[file],first:index+1
+    }));
+    return list;
+  }
   const photos=rotate(files.filter(f=>!video(f))), movies=rotate(files.filter(video));
   if(!photos.length) return movies;
   const groups=Math.ceil(photos.length/4);
-  const puyo=openFrame('PuyoCollage');
   const cards=[];
-  try{
-    await waitFor(()=>puyo.contentWindow.makeReelPhoto);
-    for(let i=0;i<groups;i++){
-      $('status').textContent='写真をまとめています '+(i+1)+' / '+groups;
-      const group=photos.splice(0,Math.ceil(photos.length/(groups-i)));
-      cards.push(await puyo.contentWindow.makeReelPhoto(group,variant));
-    }
-  }finally{puyo.remove()}
+  let first=1;
+  for(let i=0;i<groups;i++){
+    $('status').textContent='写真をまとめています '+(i+1)+' / '+groups;
+    const group=photos.splice(0,Math.ceil(photos.length/(groups-i)));
+    const scene={photos:group,first};
+    const still=await prepareStill(scene);
+    scene.file=await still.image(photoPositions);
+    stillScenes.push(scene);
+    cards.push(scene.file);
+    first+=group.length;
+  }
   const list=[];
   while(cards.length || movies.length){
     if(variant%2 && movies.length) list.push(movies.shift());
@@ -421,7 +440,7 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
 async function generate(){
   cancelAnimationFrame(animation);
   frame?.remove();
-  clearShuffle();
+  clearPhotoEditor();
   $('result').hidden=$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=true;
   try{
     $('status').textContent='準備しています…';
@@ -431,9 +450,10 @@ async function generate(){
     $('status').textContent='動画を読み込んでいます…';
     const count=list.filter(f=>!video(f)).length;
     const seconds=Math.max(1.2,Math.min(4,(15+.5*(list.length-1)-2*(list.length-count))/Math.max(1,count)));
-    const firstClipId=await studio().importMedia(list,seconds);
-    shuffleClipId=shuffle?firstClipId:null;
-    $('crop').hidden=!shuffleClipId;
+    const clipIds=await studio().importMedia(list,seconds);
+    shuffleClipId=shuffle?clipIds[0]:null;
+    for(const scene of stillScenes) scene.clipId=clipIds[list.indexOf(scene.file)];
+    $('crop').hidden=!shuffleClipId && !stillScenes.length;
     $('status').textContent='明るさと見どころを確認しています…';
     await applyLook();
     if(mode!=='shuffle'){
@@ -451,7 +471,7 @@ async function generate(){
   }catch(error){
     $('status').textContent='作成できませんでした。'+error.message;
     frame?.remove();
-    clearShuffle();
+    clearPhotoEditor();
   }finally{$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=false}
 }
 $('pick').onclick=()=>$('media').click();
@@ -469,46 +489,79 @@ $('again').onclick=()=>{
 const cropSheet=$('cropSheet');
 const cropScene=$('cropScene');
 const cropStage=$('cropStage');
-const centered={x:50,y:50};
+const centered={x:50,y:50,blur:false};
 const clampPosition=value=>Math.min(100,Math.max(0,value));
 let draftPositions, selectedPhoto, cropBusy=false;
+let stillEditor, sceneRequest=0;
 function drawCropScene(){
-  shuffle.drawScene($('cropCanvas'),Number(cropScene.value),draftPositions);
+  if(shuffle) shuffle.drawScene($('cropCanvas'),Number(cropScene.value),draftPositions);
+  else stillEditor?.draw($('cropCanvas'),draftPositions);
+}
+function photoChanged(photo){
+  const draft=draftPositions.get(photo)||centered;
+  const saved=photoPositions.get(photo)||centered;
+  return draft.x!==saved.x || draft.y!==saved.y || draft.blur!==saved.blur;
+}
+function updateCropButtons(){
+  const blurred=!!draftPositions.get(selectedPhoto?.photo)?.blur;
+  $('cropBlur').disabled=!selectedPhoto;
+  $('cropBlur').setAttribute('aria-pressed',blurred);
+  $('cropReset').disabled=!selectedPhoto || blurred;
+  if(!selectedPhoto) return;
+  for(const button of cropStage.querySelectorAll('button')){
+    if(Number(button.dataset.photo)===selectedPhoto.photo) button.dataset.blur=blurred;
+  }
 }
 function selectCropPhoto(slot){
   selectedPhoto=slot;
   for(const button of cropStage.querySelectorAll('button'))
     button.setAttribute('aria-pressed',Number(button.dataset.photo)===slot.photo);
-  $('cropReset').disabled=false;
-  $('cropStatus').textContent=slot.overflowX||slot.overflowY ? slot.name : 'この枠には写真全体が収まっています';
+  updateCropButtons();
+  $('cropStatus').textContent=slot.name;
 }
-function updateCropPosition(slot,x,y){
-  const next={x:clampPosition(x),y:clampPosition(y)};
+function updateCropPosition(slot,x,y,blur=draftPositions.get(slot.photo)?.blur||false){
+  const next={x:clampPosition(x),y:clampPosition(y),blur};
   const previous=draftPositions.get(slot.photo)||centered;
-  if(next.x===previous.x && next.y===previous.y) return;
-  if(next.x===50 && next.y===50) draftPositions.delete(slot.photo);
+  if(next.x===previous.x && next.y===previous.y && next.blur===previous.blur) return;
+  if(next.x===50 && next.y===50 && !blur) draftPositions.delete(slot.photo);
   else draftPositions.set(slot.photo,next);
-  $('cropApply').disabled=draftPositions.size===shufflePositions.size &&
-    [...draftPositions].every(([photo,position])=>{
-      const saved=shufflePositions.get(photo);
-      return saved?.x===position.x && saved?.y===position.y;
-    });
+  $('cropApply').disabled=![...new Set([...draftPositions.keys(),...photoPositions.keys()])].some(photoChanged);
+  updateCropButtons();
   drawCropScene();
 }
-function showCropScene(){
+async function showCropScene(){
+  const request=++sceneRequest;
   const index=Number(cropScene.value);
+  const count=Number(cropScene.max)+1;
   $('prevScene').disabled=index===0;
-  $('nextScene').disabled=index===shuffle.sceneCount-1;
-  cropScene.setAttribute('aria-valuetext',`場面 ${index+1} / ${shuffle.sceneCount}`);
-  $('cropStatus').textContent=`場面 ${index+1} / ${shuffle.sceneCount}`;
+  $('nextScene').disabled=index===count-1;
+  cropScene.setAttribute('aria-valuetext',`場面 ${index+1} / ${count}`);
+  $('cropStatus').textContent=`場面 ${index+1} / ${count}`;
   selectedPhoto=null;
-  $('cropReset').disabled=true;
+  updateCropButtons();
   for(const button of cropStage.querySelectorAll('button')) button.remove();
+  if(!shuffle){
+    stillEditor=null;
+    const canvas=$('cropCanvas');
+    canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
+    $('cropStatus').textContent='写真を読み込んでいます…';
+    try{
+      const still=await prepareStill(stillScenes[index]);
+      if(request!==sceneRequest || !cropSheet.open) return;
+      stillEditor=still;
+      $('cropStatus').textContent=`場面 ${index+1} / ${count}`;
+    }catch(error){
+      if(request===sceneRequest) $('cropStatus').textContent=error.message;
+      return;
+    }
+  }
   drawCropScene();
-  for(const slot of shuffle.slots(index)){
+  const slots=shuffle?shuffle.slots(index):stillEditor.slots();
+  for(const slot of slots){
     const button=document.createElement('button');
     button.className='crop-slot';
     button.dataset.photo=slot.photo;
+    button.dataset.blur=!!draftPositions.get(slot.photo)?.blur;
     button.setAttribute('aria-label',slot.name);
     button.setAttribute('aria-pressed','false');
     Object.assign(button.style,{left:slot.left*100+'%',top:slot.top*100+'%',
@@ -518,6 +571,7 @@ function showCropScene(){
     button.onpointerdown=event=>{
       if(event.button!==0 || !event.isPrimary) return;
       selectCropPhoto(slot);
+      if(draftPositions.get(slot.photo)?.blur) return;
       button.setPointerCapture(event.pointerId);
       const size=cropStage.getBoundingClientRect();
       drag={id:event.pointerId,x:event.clientX,y:event.clientY,
@@ -537,7 +591,8 @@ function showCropScene(){
       if(!direction) return;
       event.preventDefault();
       selectCropPhoto(slot);
-      const {x,y}=draftPositions.get(slot.photo)||centered;
+      const {x,y,blur}=draftPositions.get(slot.photo)||centered;
+      if(blur) return;
       updateCropPosition(slot,x+(slot.overflowX?direction[0]:0),y+(slot.overflowY?direction[1]:0));
     };
     cropStage.append(button);
@@ -545,36 +600,65 @@ function showCropScene(){
 }
 $('crop').onclick=()=>{
   studio().stop();
-  const time=studio().shuffleTime(shuffleClipId);
-  if(time===null){
-    $('status').textContent='下書きのシャッフル素材が見つかりません';
-    return;
+  let start;
+  if(shuffle){
+    const time=studio().shuffleTime(shuffleClipId);
+    if(time===null){
+      $('status').textContent='下書きのシャッフル素材が見つかりません';
+      return;
+    }
+    start=shuffle.sceneAt(time);
+  }else{
+    start=studio().photoScene(stillScenes.map(scene=>scene.clipId));
   }
-  draftPositions=new Map(shufflePositions);
+  draftPositions=new Map(photoPositions);
   $('cropApply').disabled=true;
-  cropScene.max=shuffle.sceneCount-1;
-  cropScene.value=shuffle.sceneAt(time);
-  showCropScene();
+  cropScene.max=(shuffle?shuffle.sceneCount:stillScenes.length)-1;
+  cropScene.value=start;
   cropSheet.showModal();
+  showCropScene();
 };
 cropScene.oninput=showCropScene;
 $('prevScene').onclick=()=>{cropScene.stepDown();showCropScene();};
 $('nextScene').onclick=()=>{cropScene.stepUp();showCropScene();};
+$('cropBlur').onclick=()=>{
+  if(!selectedPhoto) return;
+  const {x,y,blur}=draftPositions.get(selectedPhoto.photo)||centered;
+  updateCropPosition(selectedPhoto,x,y,!blur);
+};
 $('cropReset').onclick=()=>{
   if(selectedPhoto) updateCropPosition(selectedPhoto,centered.x,centered.y);
 };
 $('cropCancel').onclick=()=>cropSheet.close();
+cropSheet.onclose=()=>{
+  if(cropSheet.open) return;
+  sceneRequest++;
+  stillEditor=null;
+};
 cropSheet.oncancel=event=>{ if(cropBusy) event.preventDefault(); };
 $('cropApply').onclick=async()=>{
   if($('cropApply').disabled || cropBusy) return;
   cropBusy=true;
   $('cropFields').disabled=$('cropCancel').disabled=true;
   try{
-    $('cropStatus').textContent='写真の位置を反映しています…';
-    const movie=await shuffle.record(draftPositions,message=>{ $('cropStatus').textContent=message; });
-    await studio().replaceShuffle(shuffleClipId,movie);
-    shufflePositions=draftPositions;
-    $('status').textContent='写真の位置を反映し、下書きを保存しました';
+    sceneRequest++;
+    $('cropStatus').textContent='写真の調整を反映しています…';
+    const replacements=[];
+    if(shuffle){
+      const movie=await shuffle.record(draftPositions,message=>{ $('cropStatus').textContent=message; });
+      replacements.push([shuffleClipId,movie]);
+    }else{
+      for(const scene of stillScenes){
+        if(!scene.photos.some((_,index)=>photoChanged(scene.first+index))) continue;
+        // A slideshow starts with the original photo. Restore it when all edits are cleared.
+        const image=mode==='slideshow' && !draftPositions.has(scene.first)
+          ? scene.file : await (await prepareStill(scene)).image(draftPositions);
+        replacements.push([scene.clipId,image]);
+      }
+    }
+    await studio().replaceReelMedia(replacements);
+    photoPositions=draftPositions;
+    $('status').textContent='写真の調整を反映し、下書きを保存しました';
     cropSheet.close();
   }catch(error){
     $('cropStatus').textContent=error.message;
