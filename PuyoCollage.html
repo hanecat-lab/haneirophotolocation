@@ -543,6 +543,16 @@ body.is-shuffle-focus #btnShuffleFocus{background:#fff !important;color:#12312b 
 <div style="display:flex;gap:8px;margin-top:8px"><button id="btnSaveOpenTab" style="flex:1;background:#12312b;color:#fff;border:1.5px solid #fff;border-radius:999px;padding:12px;font-size:14px;font-weight:800">↗ 画像だけ開く（長押しが効かないとき）</button></div>
 <p style="color:rgba(255,255,255,.65);font-size:11px;font-weight:700;text-align:center;margin:8px 0 0">長押し・ダウンロードが効かないときは「画像だけ開く」→ 開いた画像を長押し → 写真に保存。<br>Meta AIアプリの中で開いてると保存できないことがあります。そのときは右上の … → Safariで開く → もう一度 保存。</p>
 </div></div>
+<aside id="importPanel" hidden aria-label="素材の取り込み">
+  <div><span id="importLabel" role="status"></span><progress id="importProgress" value="0" max="1"></progress></div>
+  <button id="importStop" type="button">中止</button>
+</aside>
+<style>
+#importPanel:not([hidden]){position:fixed;z-index:99999;left:50%;bottom:calc(16px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(360px,92vw);box-sizing:border-box;display:flex;gap:14px;align-items:center;background:#fff;color:#1c405a;padding:10px 12px 10px 17px;border:1px solid #a7c6dc77;border-radius:22px;box-shadow:0 6px 26px #10274640;font:600 13px/1.5 system-ui,sans-serif}
+#importPanel div{flex:1}
+#importProgress{display:block;width:100%;height:7px;margin-top:4px;accent-color:#168e98}
+#importStop{width:auto;flex:none;margin:0;padding:6px 14px;min-height:42px;border-radius:16px;color:inherit;background:transparent;border:1px solid #8993a780;font:inherit;cursor:pointer}
+</style>
 <div class="toast" id="toast"></div>
 <input type="file" id="fileInput" accept="image/*,image/jpeg,image/png,image/heic,image/heif" multiple>
 <input type="file" id="cameraInput" accept="image/*" capture="environment">
@@ -1377,7 +1387,13 @@ function toggleReplaceChip(){
   toast(isReplaceChipShown()? '枠の「差し替え」ボタンを表示しました' : '枠の「差し替え」ボタンを非表示にしました');
 }
 function snapshotState(){
-  return JSON.stringify({puyoColumns:state.puyoColumns, bigPuyo:state.bigPuyo, colWeights:state.colWeights, rowWeights:state.rowWeights, cells:state.cells, ratio:state.ratio, displayLimit:state.displayLimit, frame:state.frame, gap:state.gap, radius:state.radius, blur:state.blur, tray:state.tray, selected:state.selected});
+  // Positions and layout are mutable. Photo strings are immutable and can
+  // be shared across undo snapshots without duplicating the entire tray.
+  return {puyoColumns:state.puyoColumns.slice(),bigPuyo:state.bigPuyo,
+    colWeights:state.colWeights.slice(),rowWeights:state.rowWeights.slice(),
+    cells:state.cells.map(c=>({...c})),tray:state.tray.map(t=>({...t})),
+    ratio:state.ratio,displayLimit:state.displayLimit,frame:state.frame,
+    gap:state.gap,radius:state.radius,blur:state.blur,selected:state.selected};
 }
 function pushHistory(label){
   if(_historyPaused) return;
@@ -1395,10 +1411,11 @@ function updateUndoButton(){
   b.textContent=historyStack.length? `↩ ひとつ戻る（${historyStack.length}）` : '↩ ひとつ戻る';
 }
 function undo(){
+  if(photoImport){toast('取り込みを中止してから戻してください');return;}
   if(!historyStack.length){ toast('戻る履歴がありません'); return; }
   const last=historyStack.pop();
   try{
-    const s=JSON.parse(last.snap);
+    const s=last.snap;
     state.puyoColumns=s.puyoColumns; state.bigPuyo=s.bigPuyo; state.colWeights=s.colWeights; state.rowWeights=s.rowWeights; state.cells=s.cells; state.ratio=s.ratio; state.displayLimit=s.displayLimit; state.frame=s.frame; state.gap=s.gap; state.radius=s.radius; state.blur=s.blur; state.tray=s.tray; state.selected=s.selected;
     syncPuyoLayout(); ensureCells();
     // ensureCells で cells が作り直されても、スナップショットの写真を残す
@@ -1738,25 +1755,70 @@ function defaultState(){
   return {layout:'puyo',puyoColumns:[1,2],bigPuyo:true,displayLimit:null,ratio:'9:16',savedLayouts:[null,null,null],showReplaceChip:true,swapDragEnabled:true,slimeLevel:'punipuni',rowWeights:[.5,.5],colWeights:[.5,.5],cells:[{id:'a',photo:tray[0].src,x:50,y:50,zoom:100,rot:0,frosted:false},{id:'b',photo:null,x:50,y:50,zoom:100,rot:0,frosted:false}],frame:28,gap:10,radius:20,blur:22,blurZoom:false,subtitleText:'',subtitleOn:false,subtitlePos:'bottom',subtitleStyle:'movie',subtitleSize:36,film:'none',bgColor:'#ffffff',tray,selected:0,frameCrop:{},photoCrop:{},photoDisplay:{},photoDisplayEnabled:true};
 }
 const reelMode=window.parent!==window && location.search==='?puyoReel';
-function save(){
-  if(reelMode) return;
-  $('#saveState').textContent='保存状態：保存中…';
-  try{localStorage.setItem('puyo-collage-v3',JSON.stringify(state));}catch(e){}
-  // IndexedDB best-effort
+const draftKey='puyo-collage-v3';
+let saveT=null,saveVersion=0,restoreLargeDraft=false;
+function withDraftStore(mode,work,failed){
   try{
     const req=indexedDB.open('puyo-collage-db',1);
-    req.onupgradeneeded=()=>{req.result.createObjectStore('s');};
-    req.onsuccess=()=>{const db=req.result;const tx=db.transaction('s','readwrite');tx.objectStore('s').put(JSON.stringify(state),'current');tx.oncomplete=()=>{$('#saveState').textContent='保存状態：保存済み '+new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'});};};
-    req.onerror=()=>{$('#saveState').textContent='保存状態：保存済み '+new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'});};
-  }catch(e){$('#saveState').textContent='保存状態：保存済み';}
+    req.onupgradeneeded=()=>req.result.createObjectStore('s');
+    req.onerror=failed;
+    req.onsuccess=()=>{
+      const db=req.result;
+      try{
+        const tx=db.transaction('s',mode);
+        tx.onabort=failed;
+        work(tx.objectStore('s'),tx);
+      }catch{failed();}
+      finally{db.close();}
+    };
+  }catch{failed();}
 }
-let saveT=null; function scheduleSave(){clearTimeout(saveT);saveT=setTimeout(save,500);}
+function save(){
+  if(reelMode) return;
+  clearTimeout(saveT);saveT=null;
+  const version=++saveVersion;
+  const status=$('#saveState');
+  status.textContent='保存状態：保存中…';
+  const raw=JSON.stringify(state);
+  let local=false;
+  const storeLocal=()=>{
+    try{localStorage.setItem(draftKey,raw);local=true;}catch{}
+  };
+  // Avoid synchronously copying large photo strings to both stores.
+  if(raw.length<2000000) storeLocal();
+  const finish=ok=>{
+    if(version!==saveVersion) return;
+    if(!ok && !local) storeLocal();
+    if(ok && !local){
+      try{localStorage.setItem(draftKey,'{"indexed":true}');}catch{}
+    }
+    status.textContent=ok||local?'保存状態：保存済み '+new Date().toLocaleTimeString('ja-JP',{hour:'2-digit',minute:'2-digit'}):'保存できませんでした。閉じる前に書き出してください';
+  };
+  withDraftStore('readwrite',(store,tx)=>{
+    if(version!==saveVersion) return;
+    store.put(raw,'current');
+    tx.oncomplete=()=>finish(true);
+  },()=>finish(false));
+}
+function scheduleSave(){
+  clearTimeout(saveT);
+  saveT=setTimeout(save,500);
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden && saveT) save();});
 function load(){
   if(reelMode) return null;
-  try{const raw=localStorage.getItem('puyo-collage-v3');if(raw){const s=JSON.parse(raw);if(s&&s.cells&&s.tray){return s;}}}catch(e){}
+  try{
+    const raw=localStorage.getItem(draftKey);
+    const s=raw && JSON.parse(raw);
+    if(s?.cells && s?.tray) return s;
+    restoreLargeDraft=!!s?.indexed;
+  }catch{restoreLargeDraft=true;}
   return null;
 }
-try{ state=load()||defaultState(); }catch(e){ try{ state=defaultState(); }catch(_){ state=null; } }
+state=load();
+const restoredLocal=!!state;
+if(!state) state=defaultState();
+function normalizeDraft(){
 if(!state || !state.cells || !state.tray){ try{ state=defaultState(); }catch(_){} }
 if(!state.frameCrop||typeof state.frameCrop!=='object') state.frameCrop={};
 if(!state.photoCrop||typeof state.photoCrop!=='object') state.photoCrop={};
@@ -1792,7 +1854,26 @@ try{
     state.cells=_newCells;
   }
 }catch(e){ state.puyoColumns=[1,2]; state.bigPuyo=true; syncPuyoLayout(); }
-if(load()){setTimeout(()=>toast('前回の編集を復元しました'),600);}
+}
+normalizeDraft();
+if(restoredLocal) setTimeout(()=>toast('前回の編集を復元しました'),600);
+if(restoreLargeDraft){
+  const failed=()=>{if(!saveVersion) $('#saveState').textContent='前回の編集を復元できませんでした';};
+  withDraftStore('readonly',store=>{
+    const read=store.get('current');
+    read.onsuccess=()=>{
+      if(saveVersion || saveT || photoImport) return;
+      try{
+        const draft=JSON.parse(read.result);
+        if(!draft?.cells || !draft?.tray) return failed();
+        state=draft;
+        normalizeDraft();
+        renderAll();
+        toast('前回の編集を復元しました');
+      }catch{failed();}
+    };
+  },failed);
+}
 
 function layoutDef(){return LAYOUTS[state.layout];}
 function cellIds(){const d=layoutDef();return [...new Set(d.areas.flat())];}
@@ -2581,7 +2662,7 @@ async function _trayCompressWithDraw(drawFn,origW,origH){
   const src=await _trayBlobToDataUrl(lastBlob);
   return {src:src, sizeKB:lastBlob.size/1024, w:lastW, h:lastH};
 }
-async function compressTrayFile(file,forReel=false){
+async function compressTrayFile(file,forReel=false,onDecoded){
   const origKB=(file&&file.size?file.size:0)/1024;
   // 1) createImageBitmap 経路（EXIFの向きも正しく扱える）
   try{
@@ -2589,6 +2670,7 @@ async function compressTrayFile(file,forReel=false){
       const bmp=await createImageBitmap(file,{imageOrientation:'from-image'});
       try{
         const ow=bmp.width, oh=bmp.height;
+        onDecoded?.(bmp);
         if(forReel){
           try{
             const image=await makeReelBitmap(bmp);
@@ -2610,6 +2692,7 @@ async function compressTrayFile(file,forReel=false){
     const dataUrl=await _trayFileToDataUrl(file);
     const img=await new Promise(res=>{ const im=new Image(); im.onload=()=>res(im); im.onerror=()=>res(null); im.src=dataUrl; });
     if(!img) return null;
+    onDecoded?.(img);
     if(file.type==='image/jpeg' && file.size<=380*1024 && Math.max(img.width,img.height)<=1600){
       return {src:dataUrl, sizeKB:origKB, w:img.width, h:img.height, kept:true};
     }
@@ -2621,46 +2704,72 @@ async function compressTrayFile(file,forReel=false){
     return {src:small, sizeKB:(small.length*3/4)/1024, w:img.width, h:img.height, kept:false};
   }catch(e){ return null; }
 }
+let photoImport=null;
+function showIncomingPhoto(source,job){
+  const cell=$('#canvasInner').children[state.selected];
+  if(!cell || job.cancelled || job.preview) return;
+  // Only the small on-screen preview is temporary. History and drafts always
+  // contain a durable image, even if the user stops between files.
+  const c=document.createElement('canvas');
+  c.width=Math.max(1,Math.round(cell.clientWidth));
+  c.height=Math.max(1,Math.round(cell.clientHeight));
+  c.className='import-preview';
+  c.style.cssText='position:absolute;inset:0;width:100%;height:100%;z-index:4;pointer-events:none';
+  drawCover(c.getContext('2d'),source,0,0,c.width,c.height,50,50,100,0);
+  cell.append(c);
+  job.preview=c;
+}
 async function handleFiles(files){
-  if(!files||!files.length){toast('写真が選ばれませんでした');return;}
-  pushHistory('写真を追加'); _historyPaused=true; try{
+  const batch=Array.from(files||[]);
+  if(!batch.length) return;
+  if(photoImport){toast('写真の取り込み中です');return;}
+  const job=photoImport={cancelled:false,preview:null};
+  const panel=$('#importPanel'), stop=$('#importStop'), meter=$('#importProgress');
+  panel.hidden=false;
+  meter.max=batch.length;meter.value=0;
+  stop.disabled=false;
+  stop.onclick=()=>{ job.cancelled=true;stop.disabled=true;$('#importLabel').textContent='取り込みを停止中…'; };
+  let added=0, totalOrigKB=0, totalNewKB=0, lastUpdate=0;
   try{
-    const sampleSrcs=new Set(state.tray.filter(x=>String(x.id||'').startsWith('sample')).map(x=>x.src));
-    const hadSample=sampleSrcs.size>0;
-    if(hadSample){
-      state.tray=state.tray.filter(x=>!String(x.id||'').startsWith('sample'));
-      state.cells.forEach(c=>{ if(c.photo && sampleSrcs.has(c.photo)){ c.photo=null; c.frosted=false; c.x=50; c.y=50; c.zoom=100; c.rot=0; } });
-    }
-  }catch(e){}
-  toast('写真を読み込んでいます…');
-  let added=0; let totalOrigKB=0, totalNewKB=0;
-  for(const f of files){
-    try{
-      const comp=await compressTrayFile(f);
-      if(!comp||!comp.src){toast('この写真は読み込めませんでした');continue;}
-      const small=comp.src;
-      totalOrigKB+=(f&&f.size?f.size/1024:comp.sizeKB); totalNewKB+=comp.sizeKB;
-      const item={id:'up'+Date.now()+'_'+added,name:f.name||'写真',src:small};
-      state.tray.push(item);added++;
-      // assign first file to selected cell if empty or if coming from sheet
-      if(added===1){assignPhoto(small);}
-    }catch(e){toast('読み込みに失敗しました');}
-  }
-  if(added>0){
-    let msg=added+'枚追加しました';
-    try{
-      if(totalOrigKB>0 && totalNewKB>0 && totalOrigKB>totalNewKB*1.1){
-        const before=(totalOrigKB/1024).toFixed(1), after=(totalNewKB/1024).toFixed(1);
-        msg+=' ・ 圧縮で '+before+'MB → '+after+'MB';
-      } else if(totalNewKB>0){
-        msg+=' ・ 約'+Math.round(totalNewKB/added)+'KB/枚で保存';
+    for(const [index,file] of batch.entries()){
+      $('#importLabel').textContent='写真を取り込み中 '+(index+1)+' / '+batch.length;
+      let comp;
+      try{comp=await compressTrayFile(file,false,added?null:source=>showIncomingPhoto(source,job));}
+      catch{}finally{job.preview?.remove();job.preview=null;}
+      if(job.cancelled) break;
+      meter.value=index+1;
+      if(!comp?.src) continue;
+      if(!added){
+        pushHistory('写真を追加');
+        const samples=new Set(state.tray.filter(t=>String(t.id).startsWith('sample')).map(t=>t.src));
+        state.tray=state.tray.filter(t=>!String(t.id).startsWith('sample'));
+        for(const c of state.cells) if(samples.has(c.photo)) Object.assign(c,{photo:null,frosted:false,x:50,y:50,zoom:100,rot:0});
       }
-    }catch(e){}
-    toast(msg); renderAll();scheduleSave();
+      state.tray.push({id:'up'+Date.now()+'_'+index,name:file.name||'写真',src:comp.src});
+      added++;
+      totalOrigKB+=file.size/1024;
+      totalNewKB+=comp.sizeKB;
+      if(added===1){
+        _historyPaused=true;
+        try{assignPhoto(comp.src);}finally{_historyPaused=false;}
+        lastUpdate=performance.now();
+      }else if(performance.now()-lastUpdate>300){
+        renderTray();
+        lastUpdate=performance.now();
+      }
+      scheduleSave();
+      if(index+1<batch.length) await new Promise(resolve=>setTimeout(resolve,0));
+      if(job.cancelled) break;
+    }
+    if(added>1) renderAll();
+    let msg=job.cancelled?'中止しました。'+added+'枚を追加済み':added+'枚追加しました';
+    if(!job.cancelled && added<batch.length) msg+=' ・ 読み込めなかった写真 '+(batch.length-added)+'枚';
+    else if(!job.cancelled && totalOrigKB>totalNewKB*1.1) msg+=' ・ 圧縮で '+(totalOrigKB/1024).toFixed(1)+'MB → '+(totalNewKB/1024).toFixed(1)+'MB';
+    toast(msg);
+  }finally{
+    panel.hidden=true;stop.onclick=null;photoImport=null;
+    $('#fileInput').value='';$('#cameraInput').value='';
   }
-  }finally{ _historyPaused=false; }
-  // reset inputs so same file can be picked again
-  $('#fileInput').value='';$('#cameraInput').value='';
 }
 function openFilePicker(){const inp=$('#fileInput');inp.click();}
 function openCamera(){const inp=$('#cameraInput');inp.click();}
@@ -2682,6 +2791,7 @@ $('#btnDelete').onclick=()=>{const c=state.cells[state.selected];if(c){c.photo=n
 $('#btnResetPos').onclick=()=>{const c=state.cells[state.selected];if(c){c.x=50;c.y=50;c.zoom=100;c.rot=0;renderAll();scheduleSave();}};
 let _resetArmed=false, _resetTimer=null;
 function doReset(){
+  if(photoImport) photoImport.cancelled=true;
   try{localStorage.removeItem('puyo-collage-v3');}catch(e){}
   try{indexedDB.deleteDatabase('puyo-collage-db');}catch(e){}
   try{historyStack=[];}catch(e){}

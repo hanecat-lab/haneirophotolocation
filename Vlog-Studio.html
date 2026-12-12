@@ -6778,6 +6778,16 @@ html[data-ui-motion="off"] .camera-shell .vlog-undo-toast{animation:none}
 </head>
 <body class="bg-[#0a0a0b] text-white">
 <div id="root"></div>
+<aside id="importPanel" hidden aria-label="素材の取り込み">
+  <div><span id="importLabel" role="status"></span><progress id="importProgress" value="0" max="1"></progress></div>
+  <button id="importStop" type="button">中止</button>
+</aside>
+<style>
+#importPanel:not([hidden]){position:fixed;z-index:99999;left:50%;bottom:calc(16px + env(safe-area-inset-bottom));transform:translateX(-50%);width:min(360px,92vw);box-sizing:border-box;display:flex;gap:14px;align-items:center;background:#21232b;color:#fff;padding:10px 12px 10px 17px;border:1px solid #a7c6dc77;border-radius:22px;box-shadow:0 6px 26px #10274640;font:600 13px/1.5 system-ui,sans-serif}
+#importPanel div{flex:1}
+#importProgress{display:block;width:100%;height:7px;margin-top:4px;accent-color:#cd9cff}
+#importStop{width:auto;flex:none;margin:0;padding:6px 14px;min-height:42px;border-radius:16px;color:inherit;background:transparent;border:1px solid #8993a780;font:inherit;cursor:pointer}
+</style>
 <!-- HuiFont v2.9 / Copyright (C) hui 2004. Original font bytes retained.
 Source: https://www.vector.co.jp/soft/data/writing/se337659.html
 Author terms (2009 supplement): application embedding permitted without prior notice.
@@ -11711,7 +11721,7 @@ function App(){
   const textTouchRef = useRef(false);
   const lastTextHitAtRef = useRef(0);
   const dragTargetRef = useRef(null);
-  const syncScheduledRef = useRef(false);
+  const syncScheduledRef = useRef(null);
   const materialListRef = useRef(null);
   const timelineTextsRef = useRef(null);
   const timelineEditHorizontalRef = useRef(null);
@@ -14211,10 +14221,14 @@ function App(){
 
   const syncCanvasSize = useCallback((force=false)=>{
     if(exportJobRef.current) return;
-    if(!force && syncScheduledRef.current) return;
-    syncScheduledRef.current=true;
+    if(syncScheduledRef.current){
+      if(force) syncScheduledRef.current.force=true;
+      return;
+    }
+    const request=syncScheduledRef.current={force};
     requestAnimationFrame(()=>{ requestAnimationFrame(()=>{
-      syncScheduledRef.current=false; try{ if(drawFrameRef.current) drawFrameRef.current._forceNext = true; }catch{}
+      force=request.force;
+      syncScheduledRef.current=null; try{ if(drawFrameRef.current) drawFrameRef.current._forceNext = true; }catch{}
       if(exportJobRef.current) return;
       const c=canvasRef.current, wrap=previewFrameRef.current || previewWrapRef.current;
       if(!c||!wrap) return;
@@ -14405,7 +14419,6 @@ function App(){
       else{ c.style.width=targetW+'px'; c.style.height=targetH+'px'; }
       setSelectionLayoutTick(v=>v+1);
       drawFrameRef.current(timeRef.current);
-      requestAnimationFrame(()=> drawFrameRef.current(timeRef.current));
     }); });
   },[aspectMode]);
 
@@ -17047,6 +17060,7 @@ function App(){
     return {items,texts};
   };
   const startExport=async(scope='all')=>{
+    if(projectImportBusyRef.current){ alert('取り込みが完了するか、中止してから書き出してください。');return; }
     if(exportJobRef.current) return;
     lastExportScopeRef.current=scope;
     setExportEta('');
@@ -19020,12 +19034,41 @@ function App(){
         onReady();
       }catch{ finish(); }
     });
+    if(projectImportBusyRef.current) return;
+    const arr=Array.from(files);
+    const standalone=!reelPreparingRef.current;
+    const panel=document.getElementById('importPanel'), meter=document.getElementById('importProgress');
+    const label=document.getElementById('importLabel'), stop=document.getElementById('importStop');
+    let stopped=false;
+    if(standalone){
+      panel.hidden=false;meter.max=arr.length||1;meter.value=0;
+      stop.disabled=false;
+      stop.onclick=()=>{stopped=true;stop.disabled=true;label.textContent='現在の素材で停止します…';};
+    }
     projectImportBusyRef.current=true;
-    try{
-    const arr = Array.from(files);
     const newClips=[];
+    const publish=()=>{
+      if(!newClips.length) return;
+      const list=recomputeStarts([...clipsRef.current,...newClips]);
+      newClips.length=0;
+      clipsRef.current=list;
+      setClips(list);
+      const end=Math.max(...list.map(c=>c.timelineStart+c.duration));
+      setDuration(end);
+      durationRef.current=end;
+      if(end>3 && bgmTimelineDurationRef.current<3) setBgmTimelineDuration(end);
+      if(autoVerticalDetect){
+        aspectRef.current=9/16;
+        setAspectMode('9:16');
+        aspectModeRef.current='9:16';
+      }
+      if(standalone) syncCanvasSize(true);
+    };
+    try{
     for(let fileIndex=0;fileIndex<arr.length;fileIndex++){
+      if(stopped) break;
       const file=arr[fileIndex];
+      if(standalone) label.textContent='素材を取り込み中 '+(fileIndex+1)+' / '+arr.length;
       const lowerName = (file.name||'').toLowerCase();
       const ext = lowerName.split('.').pop()||'';
       const imageExts = ['jpg','jpeg','png','gif','webp','heic','heif','bmp','tiff'];
@@ -19038,15 +19081,13 @@ function App(){
       const isVideo = typeIsVideo || (!typeIsImage && extIsVideo) || (!file.type && !extIsImage);
       if(!isImage && !isVideo) continue;
       const id=`${Date.now()}-${Math.random().toString(36).slice(2,9)}-${Math.random().toString(36).slice(2,6)}`;
-      if(projectIdRef.current){
-        setProjectStatus(`素材を保存中 ${fileIndex+1}/${arr.length}`);
-        try{await storeProjectAsset(id,file);projectFailedAssetsRef.current.delete(id);}
-        catch(error){
-          projectFailedAssetsRef.current.set(id,file);
-          setProjectStatus('保存失敗');
-          setProjectError(`「${file.name}」を端末内に保存できませんでした。${vlogStorageMessage(error)}`);
-        }
-      }
+      // At most one disk write and one decoder in flight. Do not publish a
+      // clip until its asset is stored or registered for retry.
+      const saving=projectIdRef.current ? storeProjectAsset(id,file).catch(error=>{
+        projectFailedAssetsRef.current.set(id,file);
+        setProjectStatus('保存失敗');
+        setProjectError(`「${file.name}」を端末内に保存できませんでした。${vlogStorageMessage(error)}`);
+      }) : null;
       const url=URL.createObjectURL(file);
       if(isImage){
         const img=slideImage ? slideImage(file) : new Image();
@@ -19121,44 +19162,17 @@ function App(){
           trimStart:0
         });
       }
-    }
-    const combined=[...clipsRef.current, ...newClips];
-    const recomputed=recomputeStarts(combined);
-    clipsRef.current=recomputed;
-    setClips(recomputed);
-    const maxEnd=recomputed.length ? Math.max(...recomputed.map(c=>c.timelineStart+c.duration)) : 3;
-    setDuration(maxEnd);
-    durationRef.current=maxEnd;
-    if(maxEnd>3 && bgmTimelineDurationRef.current<3){
-      setBgmTimelineDuration(maxEnd);
-    }
-    // 縦画像/縦動画の自動検出 - 縦比率なら9:16に切替
-    if(autoVerticalDetect){
-      let hasVertical = false;
-      for(const nc of newClips){
-        if(nc.type==='photo'){
-          const img = photoRefs.current.get(nc.id);
-          if(img && img.naturalWidth && img.naturalHeight){
-            if(img.naturalHeight > img.naturalWidth) hasVertical = true;
-          }
-        } else {
-          const v = videoRefs.current.get(nc.id);
-          if(v && v.videoWidth && v.videoHeight){
-            if(v.videoHeight > v.videoWidth) hasVertical = true;
-          }
-        }
+      await saving;
+      if(standalone){
+        meter.value=fileIndex+1;
+        if(!clipsRef.current.length && fileIndex+1<arr.length) publish();
       }
-      // 標準9:16: 縦横問わず9:16で表示
-      aspectRef.current = 9/16;
-      setAspectMode('9:16');
-      aspectModeRef.current = '9:16';
     }
-    if(!reelPreparingRef.current){
-      setTimeout(()=>{ syncCanvasSize(true); drawFrameRef.current(0); },60);
-      // 2回目の強制再描画で縦画像の表示を確実に
-      setTimeout(()=>{ syncCanvasSize(true); drawFrameRef.current(0); },300);
+    publish();
+    }finally{
+      projectImportBusyRef.current=false;
+      if(standalone){ panel.hidden=true;stop.onclick=null; }
     }
-    }finally{projectImportBusyRef.current=false;}
   },[syncCanvasSize, autoVerticalDetect]);
 
   const formatCameraTime=(seconds)=>{
@@ -20315,7 +20329,11 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       setProjectPending(null);setProjectMissing([]);setProjectGate(false);
       setProjectUnreadableId(null);
       // PuyoReel explicitly releases the save guard once its first frame is ready.
-      if(!reelPreparingRef.current) setTimeout(()=>{projectRestoringRef.current=false;},180);
+      if(!reelPreparingRef.current) setTimeout(()=>{
+        if(projectIdRef.current!==id) return;
+        projectRestoringRef.current=false;
+        if(clipsRef.current.length) scheduleProjectSave();
+      },180);
     }catch(error){
       projectRestoringRef.current=false;
       setProjectError(error?.message||'新規作成に失敗しました。');
