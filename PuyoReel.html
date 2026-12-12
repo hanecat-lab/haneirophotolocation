@@ -365,7 +365,7 @@ iframe.open{top:44px;height:calc(100% - 44px)}
 <span><span id="motionLabel">常にアニメーションを表示</span>
 <small id="motionHint">端末で動きを減らす設定が有効でも表示します。</small></span>
 </label>
-<p id="storageNote">作るたびに、このブラウザのVlog-Studioに素材と作品を保存します。不要な案は作業一覧から削除できます。</p>
+<p id="storageNote">作品はこのブラウザのVlog-Studioに保存します。シャッフルは書き出しやVlog-Studioでの編集に進んだときに保存します。不要な案は作業一覧から削除できます。</p>
 </div>
 </details>
 </footer>
@@ -535,7 +535,8 @@ for(const button of $('modes').children){
   };
 }
 $('shuffleSettings').onchange=()=>{
-  if(files.length) generate();
+  if(preview?.shuffle) refreshShufflePreview();
+  else if(files.length) generate();
 };
 function playShuffleMotionSample(){
   cancelAnimationFrame(shuffleSampleFrame);
@@ -572,29 +573,37 @@ shuffleMotionSheet.onclose=()=>{
   cancelAnimationFrame(shuffleSampleFrame);
   sampledShuffle=null;
 };
-$('applyShuffleMotion').onclick=async()=>{
+$('applyShuffleMotion').onclick=()=>{
   if($('pick').disabled) return;
   const motion=shuffleMotion.value;
   if(motion===appliedShuffleMotion) return;
   const label=shuffleMotion.selectedOptions[0].textContent;
   const nextShuffle=sampledShuffle;
   shuffleMotionSheet.close();
-  setBusy(true);
   try{
-    if(studio().shuffleTime(preview.shuffleClipId)===null) throw Error('下書きのシャッフル素材が見つかりません');
-    const movie=await nextShuffle.record(preview.positions,message=>{ $('status').textContent=message; });
-    await studio().replaceReelMedia([[preview.shuffleClipId,movie]]);
+    updateLiveShuffle(preview,nextShuffle,preview.positions);
     preview.shuffle=nextShuffle;
     appliedShuffleMotion=motion;
     $('currentShuffleMotion').textContent=label;
-    $('status').textContent='トランジションを反映し、下書きを保存しました';
+    $('status').textContent='トランジションをプレビューに反映しました';
   }catch(error){
     $('status').textContent='トランジションを変更できませんでした。'+error.message;
-  }finally{setBusy(false);}
+  }
 };
-async function arrangeShuffle(reel){
+function drawShuffle(reel,shuffle,positions){
+  const canvas=reel.liveCanvas;
+  return time=>{
+    shuffle.draw(canvas,time,positions);
+    return canvas;
+  };
+}
+function updateLiveShuffle(reel,shuffle,positions,duration){
+  studio(reel).setLiveShuffle(reel.shuffleClipId,drawShuffle(reel,shuffle,positions),duration);
+  reel.shuffleDirty=true;
+  reel.recordedShuffle=null;
+}
+async function shuffleSelection(reel){
   const photos=reel.files.filter(file=>!video(file));
-  const movies=reel.files.filter(video);
   const count=Number($('shuffleCount').value);
   if(photos.length<count) throw Error('写真を'+count+'枚以上選ぶか、表示枚数を減らしてください');
   if($('shuffleOrder').value==='random'){
@@ -608,15 +617,47 @@ async function arrangeShuffle(reel){
     dated.sort((a,b)=>a.time-b.time);
     photos.splice(0,photos.length,...dated.map(item=>item.file));
   }
-  reel.photoFrame=openFrame('PuyoCollage');
-  await waitFor(()=>reel.photoFrame.contentWindow.prepareReelShuffle);
-  reel.shuffle=await reel.photoFrame.contentWindow.prepareReelShuffle(photos,{
+  const options={
     count,interval:Number($('shuffleInterval').value),motion:appliedShuffleMotion,
     photoIds:photos.map(file=>reel.photoIds.get(file))
-  },message=>{ $('status').textContent=message; });
+  };
+  return {photos,options};
+}
+async function refreshShufflePreview(){
+  if($('pick').disabled) return;
+  const reel=preview;
+  setBusy(true);
+  try{
+    studio().stop();
+    const {photos,options}=await shuffleSelection(reel);
+    const shuffle=await reel.shuffle.reconfigure(photos,options);
+    updateLiveShuffle(reel,shuffle,reel.positions,shuffle.duration===reel.shuffle.duration?undefined:shuffle.duration);
+    reel.shuffle=shuffle;
+    reel.shufflePhotos=photos;
+    reel.shuffleSettings=shuffleSettings.map(select=>select.value);
+    reel.variant=variant;
+    $('again').hidden=$('shuffleOrder').value==='time';
+    $('status').textContent='シャッフルをプレビューに反映しました';
+  }catch(error){
+    shuffleSettings.forEach((select,index)=>{select.value=reel.shuffleSettings[index];});
+    variant=reel.variant;
+    $('status').textContent='シャッフルを変更できませんでした。'+error.message;
+  }finally{setBusy(false);}
+}
+async function arrangeShuffle(reel){
+  const {photos,options}=await shuffleSelection(reel);
+  reel.photoFrame=openFrame('PuyoCollage');
+  await waitFor(()=>reel.photoFrame.contentWindow.prepareReelShuffle);
+  reel.shuffle=await reel.photoFrame.contentWindow.prepareReelShuffle(photos,options,message=>{ $('status').textContent=message; });
   reel.shufflePhotos=photos;
-  const movie=await reel.shuffle.record(reel.positions,message=>{ $('status').textContent=message; });
-  return [movie,...movies];
+  reel.liveCanvas=document.createElement('canvas');
+  reel.liveCanvas.width=540;
+  reel.liveCanvas.height=960;
+  reel.shuffleDirty=true;
+  const posterCanvas=drawShuffle(reel,reel.shuffle,reel.positions)(0);
+  const poster=await new Promise(resolve=>posterCanvas.toBlob(resolve,'image/jpeg',0.8));
+  if(!poster) throw Error('プレビューを作成できませんでした');
+  return [new File([poster],'puyo-shuffle-preview.jpg',{type:'image/jpeg'}),...reel.files.filter(video)];
 }
 async function prepareStill(scene,reel=preview){
   reel.photoFrame ??= openFrame('PuyoCollage');
@@ -698,6 +739,10 @@ async function showLook(reel=preview){
   const name=studio(reel).applyFilter($('filter').value);
   await new Promise(requestAnimationFrame);
   studio(reel).preview();
+  if(reel.shuffleDirty){
+    $('status').textContent=name+' ・ '+studio(reel).duration().toFixed(1)+'秒 ・ プレビュー';
+    return;
+  }
   const saved=await studio(reel).save();
   $('status').textContent=name+' ・ '+studio(reel).duration().toFixed(1)+'秒 ・ '+(saved?'端末に下書き保存済み':'下書き保存を確認できません。閉じる前に書き出してください');
 }
@@ -743,7 +788,9 @@ async function generate(){
     $('status').textContent='素材を取り込んでいます…';
     const count=list.filter(f=>!video(f)).length;
     const seconds=Math.max(1.2,Math.min(4,(15+.5*(list.length-1)-2*(list.length-count))/Math.max(1,count)));
-    const clipIds=await studio(reel).importMedia(list,seconds);
+    const clipIds=reel.shuffle
+      ? await studio(reel).importMedia(list,reel.shuffle.duration,drawShuffle(reel,reel.shuffle,reel.positions))
+      : await studio(reel).importMedia(list,seconds);
     reel.shuffleClipId=reel.shuffle?clipIds[0]:null;
     for(const scene of reel.stillScenes) scene.clipId=clipIds[scene.index];
     $('status').textContent='明るさと見どころを確認しています…';
@@ -821,7 +868,8 @@ $('media').onchange=e=>{
 };
 $('again').onclick=()=>{
   variant++;
-  generate();
+  if(preview?.shuffle) refreshShufflePreview();
+  else generate();
 };
 const cropSheet=$('cropSheet');
 const cropStage=$('cropStage');
@@ -1051,13 +1099,12 @@ $('cropApply').onclick=async()=>{
   cropBusy=true;
   $('cropFields').disabled=$('cropCancel').disabled=true;
   try{
-    const {shuffle,shuffleClipId,stillScenes}=preview;
+    const {shuffle,stillScenes}=preview;
     sceneRequest++;
     $('cropStatus').textContent='写真の調整を反映しています…';
     const replacements=[];
     if(shuffle){
-      const movie=await shuffle.record(draftPositions,message=>{ $('cropStatus').textContent=message; });
-      replacements.push([shuffleClipId,movie]);
+      updateLiveShuffle(preview,shuffle,draftPositions);
     }else{
       for(const scene of stillScenes){
         if(!scene.photoIds.some(photoChanged)) continue;
@@ -1067,9 +1114,9 @@ $('cropApply').onclick=async()=>{
         replacements.push([scene.clipId,image]);
       }
     }
-    await studio().replaceReelMedia(replacements);
+    if(replacements.length) await studio().replaceReelMedia(replacements);
     preview.positions=draftPositions;
-    $('status').textContent='写真の調整を反映し、下書きを保存しました';
+    $('status').textContent=shuffle?'写真の調整をプレビューに反映しました':'写真の調整を反映し、下書きを保存しました';
     cropSheet.close();
   }catch(error){
     $('cropStatus').textContent=error.message;
@@ -1086,8 +1133,26 @@ function showEditor(){
   preview.frame.className='open';
   $('back').hidden=false;
 }
-$('edit').onclick=showEditor;
-$('send').onclick=()=>{showEditor();studio().exportMovie()};
+async function handOffReel(exporting){
+  if(preview.shuffleDirty){
+    if($('pick').disabled) return;
+    setBusy(true);
+    try{
+      studio().stop();
+      preview.recordedShuffle ??= await preview.shuffle.record(preview.positions,message=>{ $('status').textContent=message; });
+      await studio().finishLiveShuffle(preview.recordedShuffle);
+      preview.recordedShuffle=null;
+      preview.shuffleDirty=false;
+    }catch(error){
+      $('status').textContent='シャッフル動画を作成できませんでした。'+error.message;
+      return;
+    }finally{setBusy(false);}
+  }
+  showEditor();
+  if(exporting) studio().exportMovie();
+}
+$('edit').onclick=()=>handOffReel(false);
+$('send').onclick=()=>handOffReel(true);
 $('back').onclick=()=>{
   if(studio().exporting()) return alert('書き出しを完了または中止してから戻ってください');
   studio().stop();

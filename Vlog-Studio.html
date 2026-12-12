@@ -8265,7 +8265,8 @@ const listVlogProjects=()=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
 const readVlogProject=id=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
   tx.objectStore('projects').get(id).onsuccess=e=>set(e.target.result);
 });
-const createVlogProject=(id,name,snapshot=null)=>vlogDbTask(['projects'],'readwrite',(tx)=>{
+const createVlogProject=(id,name,snapshot=null,assets=[])=>vlogDbTask(assets.length?['projects','assets']:['projects'],'readwrite',(tx)=>{
+  for(const asset of assets) tx.objectStore('assets').put(asset);
   tx.objectStore('projects').add({id,name,revision:0,snapshot,previousSnapshot:null,updatedAt:Date.now()});
 });
 const deleteVlogProject=id=>vlogDbTask(['projects'],'readwrite',(tx)=>{tx.objectStore('projects').delete(id);});
@@ -11668,6 +11669,7 @@ function App(){
   const previewFrameRef = useRef(null);
   const videoRefs = useRef(new Map());
   const photoRefs = useRef(new Map());
+  const reelLiveShuffleRef = useRef(null);
   const bgmAudioRef = useRef(null);
   const bgmAuditionRef = useRef(false);
   const bgmPlaybackSessionRef = useRef(0);
@@ -13583,8 +13585,10 @@ function App(){
         };
         ctx.globalAlpha=drawAlpha;
         if(isPhoto){
-          const img=photoRefs.current.get(clip.id);
-          if(!img || !img.complete || !img.naturalWidth || img.naturalWidth<2){ try{ outputCtx.fillStyle=paperColor; outputCtx.fillRect(0,0,cw,ch); }catch{} return true; }
+          const live=reelLiveShuffleRef.current;
+          const drawLive=live?.id===clip.id && !exportClips;
+          const img=drawLive ? live.draw((clip.trimStart||0)+lTime*vlogClipSourceRate(clip)) : photoRefs.current.get(clip.id);
+          if(!img || (!drawLive && (!img.complete || !img.naturalWidth || img.naturalWidth<2))){ try{ outputCtx.fillStyle=paperColor; outputCtx.fillRect(0,0,cw,ch); }catch{} return true; }
           let zoom = clip._photoZoom||1.0;
           const pan = clip._photoPan||'center';
           const progress = lTime / Math.max(0.1, clip.duration);
@@ -20024,7 +20028,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   };
   const saveCurrentProject=async(snapshotOverride)=>{
     clearTimeout(projectSaveTimerRef.current);
-    if(!projectIdRef.current || projectRestoringRef.current) return false;
+    if(!projectIdRef.current || projectRestoringRef.current || (reelLiveShuffleRef.current && !snapshotOverride)) return false;
     const id=projectIdRef.current;
     const snapshot=snapshotOverride??projectSnapshot();
     const ids=projectAssetIds(snapshot);
@@ -20074,7 +20078,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   const projectSavedVersionRef=useRef(0);
   projectSaveNowRef.current=saveCurrentProject;
   const scheduleProjectSave=()=>{
-    if(!projectIdRef.current || projectRestoringRef.current) return;
+    if(!projectIdRef.current || projectRestoringRef.current || reelLiveShuffleRef.current) return;
     projectDirtyVersionRef.current++;
     clearTimeout(projectSaveTimerRef.current);
     setProjectStatus('保存待ち');
@@ -20147,6 +20151,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     return candidates;
   };
   const resetProjectEditor=()=>{
+    reelLiveShuffleRef.current=null;
     handleStop();
     stopQuickPeekVideo();
     stopQuickPeekAudition();
@@ -22751,7 +22756,13 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         const c=list[idx];
         setAnalyzeProgress(Math.round((idx/list.length)*90));
         const shots=[];
-        if(c.type==='photo'){
+        const live=reelLiveShuffleRef.current;
+        if(live?.id===c.id){
+          for(const f of [0.2,0.5,0.8]){
+            const s=omakaseSampleLuma(live.draw(c.duration*f));
+            if(s) shots.push(s);
+          }
+        }else if(c.type==='photo'){
           const img=photoRefs.current.get(c.id);
           const s=img && omakaseSampleLuma(img);
           if(s) shots.push(s);
@@ -24708,20 +24719,103 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   useEffect(()=>{
     if(!reelMode) return;
     window.reelStudio={
-      async importMedia(files,seconds){
-        await createNewVlogProject('ぷよリール '+new Date().toLocaleString('ja-JP'));
-        if(!projectIdRef.current) throw Error('端末の保存領域を確認してください');
+      async importMedia(files,seconds,liveDraw){
+        if(liveDraw) setProjectGate(false);
+        else{
+          await createNewVlogProject('ぷよリール '+new Date().toLocaleString('ja-JP'));
+          if(!projectIdRef.current) throw Error('端末の保存領域を確認してください');
+        }
         photoDurationRef.current=seconds;
         await handleVideoUpload(files);
         const list=clipsRef.current;
         if(list.length!==files.length || list.some(c=>c.type==='video'
           ? !videoRefs.current.get(c.id)?.videoWidth : !photoRefs.current.get(c.id)?.naturalWidth))
           throw Error('読み込めない素材があります。形式を確認してください');
+        if(liveDraw){
+          reelLiveShuffleRef.current={
+            id:list[0].id,draw:liveDraw,files:new Map(list.map((clip,index)=>[clip.id,files[index]]))
+          };
+        }
         return list.map(clip=>clip.id);
+      },
+      setLiveShuffle(clipId,draw,duration){
+        const clip=clipsRef.current.find(c=>c.id===clipId);
+        if(!clip || clip._motion || clip._splitScreen) throw Error('シャッフル素材が見つかりません');
+        reelLiveShuffleRef.current={...reelLiveShuffleRef.current,id:clipId,draw};
+        clearTimeout(projectSaveTimerRef.current);
+        if(clip.type==='video' || duration!==undefined){
+          const updated={...clip,type:'photo'};
+          if(duration!==undefined) Object.assign(updated,{duration,trimStart:0,_sourceDuration:duration});
+          const list=recomputeStarts(clipsRef.current.map(c=>c.id===clipId?updated:c));
+          const end=Math.max(...list.map(c=>c.timelineStart+c.duration));
+          durationRef.current=end;
+          setDuration(end);
+          clipsRef.current=list;
+          setClips(list);
+        }
+        seekEditorTime(Math.min(timeRef.current,Math.max(0,durationRef.current-0.01)));
+        drawFrameRef.current._forceNext=true;
+      },
+      async finishLiveShuffle(file){
+        const live=reelLiveShuffleRef.current;
+        const clip=clipsRef.current.find(c=>c.id===live?.id);
+        if(!clip) throw Error('シャッフル素材が見つかりません');
+        const url=URL.createObjectURL(file);
+        const assetId=`reel-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        let saved=false,media;
+        try{
+          media=await loadMotionVideo(url,'auto');
+          if(!media?.videoWidth) throw Error('シャッフル動画を読み込めませんでした');
+          const source={assetId,url,type:'video',name:file.name,_sourceDuration:clip._sourceDuration||clip.duration};
+          const replace=c=>c.id===clip.id&&c.assetId===clip.assetId?{...c,...source}:c;
+          const next=clipsRef.current.map(replace);
+          if(projectIdRef.current){
+            await storeProjectAsset(assetId,file);
+            saved=await projectSaveNowRef.current(projectSnapshot(next));
+            if(!saved) throw Error('下書きを保存できませんでした');
+            editHistoryRef.current=editHistoryRef.current.map(entry=>({...entry,clips:entry.clips.map(replace)}));
+          }else{
+            const assets=next.map(c=>{
+              const blob=c.id===clip.id?file:live.files?.get(c.id);
+              if(!blob) throw Error('元の素材が見つかりません');
+              return {id:c.assetId,name:blob.name,type:blob.type,size:blob.size,lastModified:blob.lastModified||0,blob};
+            });
+            const id=`project-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            const title='ぷよリール '+new Date().toLocaleString('ja-JP');
+            const snapshot=projectSnapshot(next);
+            snapshot.assets=assets.map(({blob,...meta})=>meta);
+            await createVlogProject(id,title,snapshot,assets);
+            saved=true;
+            projectAssetMetaRef.current=new Map(snapshot.assets.map(meta=>[meta.id,meta]));
+            projectIdRef.current=id;
+            projectRevisionRef.current=0;
+            setProjectName(title);
+            setProjectStatus('保存済み');
+            editHistoryRef.current=[];
+            setEditHistoryCount(0);
+          }
+          const previous=videoRefs.current.get(clip.id);
+          previous?.removeAttribute('src');
+          previous?.load();
+          videoRefs.current.set(clip.id,media);
+          reelLiveShuffleRef.current=null;
+          URL.revokeObjectURL(clip.url);
+          clipsRef.current=next;
+          setClips(next);
+          seekEditorTime(timeRef.current);
+          drawFrameRef.current._forceNext=true;
+        }finally{
+          if(!saved){
+            media?.removeAttribute('src');
+            media?.load();
+            URL.revokeObjectURL(url);
+            if(projectAssetMetaRef.current.delete(assetId)) cleanupVlogAssetIds([assetId]).catch(()=>{});
+          }
+        }
       },
       shuffleTime(clipId){
         const clip=clipsRef.current.find(c=>c.id===clipId);
-        if(!clip || clip.type!=='video' || clip._motion || clip._splitScreen) return null;
+        if(!clip || (clip.type!=='video' && reelLiveShuffleRef.current?.id!==clipId) || clip._motion || clip._splitScreen) return null;
         if(timeRef.current<clip.timelineStart || timeRef.current>=clip.timelineStart+clip.duration) return 0;
         return (clip.trimStart||0)+(timeRef.current-clip.timelineStart)*vlogClipSourceRate(clip);
       },
