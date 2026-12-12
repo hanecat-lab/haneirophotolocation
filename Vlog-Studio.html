@@ -11670,6 +11670,8 @@ function App(){
   const videoRefs = useRef(new Map());
   const photoRefs = useRef(new Map());
   const reelLiveShuffleRef = useRef(null);
+  const reelPreparingRef = useRef(false);
+  const reelCutsRef = useRef(new Map());
   const bgmAudioRef = useRef(null);
   const bgmAuditionRef = useRef(false);
   const bgmPlaybackSessionRef = useRef(0);
@@ -13388,6 +13390,9 @@ function App(){
 
   
   const drawFrame = useCallback((t,exportClips=null,exportTexts=null)=>{
+    // The embedded editor receives many layout/clip/filter updates before
+    // PuyoReel can display a frame. Composite once after those updates settle.
+    if(reelPreparingRef.current && !exportClips) return;
     try{
       if(!exportClips){
         const now=performance.now();
@@ -18983,7 +18988,7 @@ function App(){
     return ()=>{ cancelAnimationFrame(frame); clearInterval(timer); };
   },[mode,clips.length]);
 
-    const handleVideoUpload = useCallback(async (files)=>{
+    const handleVideoUpload = useCallback(async (files,slideImage=null)=>{
     const prepareFirstFrame=(video)=>new Promise(resolve=>{
       const target=Math.min(0.1,Math.max(0,(video.duration||1)-0.05));
       let done=false,frameRequest=null,settleTimer=null;
@@ -19044,11 +19049,18 @@ function App(){
       }
       const url=URL.createObjectURL(file);
       if(isImage){
-        const img=new Image();
-        img.src=url;
-        await new Promise(res=>{
-          let done=false; const fin=()=>{ if(!done){ done=true; res(); } };
-          img.onload=fin; img.onerror=fin; setTimeout(fin,2000);
+        const img=slideImage ? slideImage(file) : new Image();
+        if(!slideImage) img.src=url;
+        if(!img.complete) await new Promise(res=>{
+          const finish=()=>{
+            clearTimeout(timer);
+            img.removeEventListener('load',finish);
+            img.removeEventListener('error',finish);
+            res();
+          };
+          const timer=setTimeout(finish,2000);
+          img.addEventListener('load',finish);
+          img.addEventListener('error',finish);
         });
         photoRefs.current.set(id, img);
         // 1枚でも複数枚でも、追加する写真の長さを使用
@@ -19141,9 +19153,11 @@ function App(){
       setAspectMode('9:16');
       aspectModeRef.current = '9:16';
     }
-    setTimeout(()=>{ syncCanvasSize(true); drawFrameRef.current(0); },60);
-    // 2回目の強制再描画で縦画像の表示を確実に
-    setTimeout(()=>{ syncCanvasSize(true); drawFrameRef.current(0); },300);
+    if(!reelPreparingRef.current){
+      setTimeout(()=>{ syncCanvasSize(true); drawFrameRef.current(0); },60);
+      // 2回目の強制再描画で縦画像の表示を確実に
+      setTimeout(()=>{ syncCanvasSize(true); drawFrameRef.current(0); },300);
+    }
     }finally{projectImportBusyRef.current=false;}
   },[syncCanvasSize, autoVerticalDetect]);
 
@@ -20152,6 +20166,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   };
   const resetProjectEditor=()=>{
     reelLiveShuffleRef.current=null;
+    reelCutsRef.current.clear();
     handleStop();
     stopQuickPeekVideo();
     stopQuickPeekAudition();
@@ -20299,7 +20314,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       setProjectName(title);setProjectLastSaved(null);setProjectStatus('新規');
       setProjectPending(null);setProjectMissing([]);setProjectGate(false);
       setProjectUnreadableId(null);
-      setTimeout(()=>{projectRestoringRef.current=false;},180);
+      // PuyoReel explicitly releases the save guard once its first frame is ready.
+      if(!reelPreparingRef.current) setTimeout(()=>{projectRestoringRef.current=false;},180);
     }catch(error){
       projectRestoringRef.current=false;
       setProjectError(error?.message||'新規作成に失敗しました。');
@@ -22329,8 +22345,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     recordEdit(before,{allowIdentityChange:true,label});
     setShowTemplateModal(false);
     setPendingTemplateId(null);
-    setTimeout(()=> drawFrameRef.current(timeRef.current), 50);
-    setTimeout(()=> drawFrameRef.current(timeRef.current), 200);
+    if(!reelPreparingRef.current){
+      setTimeout(()=> drawFrameRef.current(timeRef.current), 50);
+      setTimeout(()=> drawFrameRef.current(timeRef.current), 200);
+    }
     if(tpl.motion){
       console.log('Motion preset', tpl.motion);
     }
@@ -22740,21 +22758,23 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   };
 
   // おまかせ（雰囲気）: 素材の明るさから物語を選び、色・つなぎを付ける。長さと自分の文字は変えない。
-  const handleOmakaseLook = useCallback(async (selectedId,keepFirstBoundary=false)=>{
+  const handleOmakaseLook = useCallback(async (selectedId,keepFirstBoundary=false,quick=false)=>{
     if(clipsRef.current.length===0){ alert('動画か写真を追加してください'); return; }
     if(isAnalyzing || isFiveShotAnalyzing || analysisBusyRef.current) return;
     analysisBusyRef.current=true;
     handleStop();
-    setIsAnalyzing(true);
-    setAnalyzeProgress(0);
-    setAnalyzeText('素材の明るさを見ています...');
+    if(!quick){
+      setIsAnalyzing(true);
+      setAnalyzeProgress(0);
+      setAnalyzeText('素材の明るさを見ています...');
+    }
     try{
       const selected=STORY_TEMPLATES.find(t=>t.id===selectedId);
       const list=selected ? [] : clipsRef.current;
       let brightCount=0, darkCount=0, vividCount=0;
       for(let idx=0; idx<list.length; idx++){
         const c=list[idx];
-        setAnalyzeProgress(Math.round((idx/list.length)*90));
+        if(!quick) setAnalyzeProgress(Math.round((idx/list.length)*90));
         const shots=[];
         const live=reelLiveShuffleRef.current;
         if(live?.id===c.id){
@@ -22768,7 +22788,11 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           if(s) shots.push(s);
         } else {
           const v=videoRefs.current.get(c.id);
-          if(v){
+          if(quick){
+            // Use an already decoded frame without seeking through the movie.
+            const s=v?.readyState>=2 && omakaseSampleLuma(v);
+            if(s) shots.push(s);
+          }else if(v){
             for(const f of [0.2,0.5,0.8]){
               await seekVideo(v,(c.trimStart||0)+c.duration*vlogClipSourceRate(c)*f);
               const s=omakaseSampleLuma(v);
@@ -22789,7 +22813,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         : darkCount>brightCount ? pick('night_cafe','travel_bookmark')
         : 'photo_film';
       const tpl=selected || STORY_TEMPLATES.find(t=>t.id===templateId) || STORY_TEMPLATES[0];
-      setAnalyzeProgress(100);
+      if(!quick) setAnalyzeProgress(100);
       const label=`雰囲気「${tpl.shortName||tpl.name}」を付けました`;
       // 写真の長さは変えないので photoDuration は渡さない。
       if(reelMode && tpl.filter==='none'){
@@ -22819,20 +22843,22 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       console.error('おまかせ（雰囲気）エラー', e);
       setAnalyzeText('おまかせでエラーが発生しました');
     }finally{
-      setTimeout(()=> setIsAnalyzing(false), 400);
+      if(!quick) setTimeout(()=> setIsAnalyzing(false), 400);
       analysisBusyRef.current=false;
     }
   },[isAnalyzing, isFiveShotAnalyzing, seekVideo, syncCanvasSize, handleStop, handleApplyTemplate]);
 
   // おまかせ（長さ）: 合計が targetSec になるよう各動画のよい部分を切り出し、間にフェードを付ける。自分の文字は変えない。
-  const handleOmakaseLength = useCallback(async (targetSec)=>{
+  const handleOmakaseLength = useCallback(async (targetSec,reelCuts=null)=>{
     if(clipsRef.current.length===0){ alert('動画か写真を追加してください'); return; }
     if(isAnalyzing || isFiveShotAnalyzing || analysisBusyRef.current) return;
     analysisBusyRef.current=true;
     handleStop();
-    setIsAnalyzing(true);
-    setAnalyzeProgress(0);
-    setAnalyzeText(`${targetSec}秒にまとめています...`);
+    if(!reelCuts){
+      setIsAnalyzing(true);
+      setAnalyzeProgress(0);
+      setAnalyzeText(`${targetSec}秒にまとめています...`);
+    }
     try{
       const before=editSnapshot(true);
       const fadeSec=0.5;
@@ -22854,14 +22880,18 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         for(let idx=0; idx<cuttable.length; idx++){
           const c=cuttable[idx];
           const len=plan.get(c.id);
-          setAnalyzeText(`${targetSec}秒にまとめています ${idx+1}/${cuttable.length}`);
-          setAnalyzeProgress(Math.round((idx/cuttable.length)*90));
-          if(len>=c.duration-0.05) continue;
+          if(!reelCuts){
+            setAnalyzeText(`${targetSec}秒にまとめています ${idx+1}/${cuttable.length}`);
+            setAnalyzeProgress(Math.round((idx/cuttable.length)*90));
+          }
+          if(len>=c.duration-(reelCuts?0.1:0.05)) continue;
           const v=videoRefs.current.get(c.id);
           const start=c.trimStart||0;
           let bestStart=start;
           // いいとこ3秒と同じ判定を len 秒の窓で使う。読めないときは頭から使う。
-          try{
+          if(reelCuts){
+            reelCuts.set(c.id,{source:c,length:len});
+          }else try{
             const result=v ? await analyzeGood3SecClip(v,c,()=>{},len) : null;
             const candidate=result?.candidates?.[0];
             if(candidate) bestStart=Math.min(candidate.start, start+c.duration-len);
@@ -22880,18 +22910,20 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       timeRef.current=0;
       setCurrentTime(0);
       lastFrameHasVideoRef.current=false;
-      setAnalyzeProgress(100);
+      if(!reelCuts) setAnalyzeProgress(100);
       const label = cutCount
         ? `${Math.round(maxEnd)}秒にまとめました（${cutCount}本を短く）`
         : `つなぎを付けました（もともと${Math.round(maxEnd)}秒）`;
       recordEdit(before,{allowIdentityChange:true,label});
+      if(reelCuts) return;
       setAnalyzeText(`${label}${unreadable?`（映像を読めない ${unreadable}件は頭から使用）`:''}`);
       omakaseRestoreVideos(list);
     }catch(e){
       console.error('おまかせ（長さ）エラー', e);
+      if(reelCuts) throw e;
       setAnalyzeText('おまかせでエラーが発生しました');
     }finally{
-      setTimeout(()=> setIsAnalyzing(false), 400);
+      if(!reelCuts) setTimeout(()=> setIsAnalyzing(false), 400);
       analysisBusyRef.current=false;
     }
   },[isAnalyzing, isFiveShotAnalyzing, analyzeGood3SecClip, syncCanvasSize, handleStop]);
@@ -24718,15 +24750,25 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   // Only the same-origin PuyoReel frame uses this adapter. Keep callbacks current.
   useEffect(()=>{
     if(!reelMode) return;
+    // Do not overwrite a range edited in the full studio.
+    const canChooseVideoRange=()=>{
+      const cuts=reelCutsRef.current;
+      return cuts.size>0 && [...cuts.values()].every(({source,length,applied})=>{
+        const clip=clipsRef.current.find(c=>c.id===source.id);
+        return clip && clip.assetId===source.assetId && !omakaseKeepsLength(clip)
+          && clip.duration===length && (clip.trimStart||0)===(applied??source.trimStart??0);
+      });
+    };
     window.reelStudio={
-      async importMedia(files,seconds,liveDraw){
+      async importMedia(files,seconds,liveDraw,slideImage){
+        reelPreparingRef.current=true;
         if(liveDraw) setProjectGate(false);
         else{
           await createNewVlogProject('ぷよリール '+new Date().toLocaleString('ja-JP'));
           if(!projectIdRef.current) throw Error('端末の保存領域を確認してください');
         }
         photoDurationRef.current=seconds;
-        await handleVideoUpload(files);
+        await handleVideoUpload(files,slideImage);
         const list=clipsRef.current;
         if(list.length!==files.length || list.some(c=>c.type==='video'
           ? !videoRefs.current.get(c.id)?.videoWidth : !photoRefs.current.get(c.id)?.naturalWidth))
@@ -24895,7 +24937,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         return file.lastModified-date.getTimezoneOffset()*60000;
       },
       busy:isAnalyzing,
-      look:handleOmakaseLook,
+      look:(id,keepFirstBoundary)=>handleOmakaseLook(id,keepFirstBoundary,true),
       applyFilter(id){
         const template=STORY_TEMPLATES.find(t=>t.id===activeTemplateIdRef.current);
         const filter=FILTERS.find(f=>f.id===(id || template?.filter || 'none'));
@@ -24910,7 +24952,57 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           recordEdit(before,{label:'フィルター変更'});
         return template?.shortName || 'カスタム';
       },
-      trim:()=>handleOmakaseLength(15),
+      async trim(ranges,preferred){
+        const cuts=reelCutsRef.current;
+        await handleOmakaseLength(15,cuts);
+        // Only restore highlights when every requested window is cached.
+        // A new length needs an explicit request before scanning again.
+        if(!cuts.size) return preferred;
+        for(const [id,cut] of cuts) cut.ranges=ranges.get(id) || new Map();
+        if(preferred==='highlights' && [...cuts.values()].every(c=>c.ranges.has(c.length))){
+          await this.setVideoRange(true);
+          return 'highlights';
+        }
+        return 'start';
+      },
+      canChooseVideoRange,
+      async setVideoRange(highlights,onProgress){
+        if(!canChooseVideoRange()) throw Error('編集済みの動画はVlog-Studioで調整してください');
+        handleStop(false);
+        const cuts=reelCutsRef.current;
+        const starts=new Map();
+        const preparing=reelPreparingRef.current;
+        reelPreparingRef.current=true;
+        try{
+          for(const [id,cut] of cuts){
+            const {source,length,ranges}=cut;
+            const start=source.trimStart||0;
+            if(highlights && !ranges.has(length)){
+              onProgress(starts.size+1,cuts.size);
+              const result=await analyzeGood3SecClip(videoRefs.current.get(id),source,()=>{},length);
+              const candidate=result.candidates[0];
+              if(!candidate) throw Error('見どころを取得できませんでした。元の範囲を維持します。');
+              ranges.set(length,Math.max(start,Math.min(candidate.start,start+source.duration-length)));
+            }
+            starts.set(id,highlights ? ranges.get(length) : start);
+          }
+          const before=editSnapshot(true);
+          const next=clipsRef.current.map(c=>starts.has(c.id)?{...c,trimStart:starts.get(c.id)}:c);
+          for(const [id,start] of starts) cuts.get(id).applied=start;
+          clipsRef.current=next;
+          setClips(next);
+          recordEdit(before,{label:highlights?'見どころを自動抽出':'動画の冒頭から使用'});
+        }finally{
+          reelPreparingRef.current=preparing;
+          if(preparing){
+            const first=clipsRef.current[0];
+            if(cuts.has(first.id)) await seekVideo(videoRefs.current.get(first.id),first.trimStart);
+          }else{
+            drawFrameRef.current._forceNext=true;
+            seekEditorTime(0);
+          }
+        }
+      },
       setSlideSeconds(seconds){
         const list=clipsRef.current;
         if(!list.some(c=>c.type==='photo')) return;
@@ -24932,7 +25024,17 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         bulkPhotoDurationRef.current=seconds;
         setBulkPhotoDuration(seconds);
       },
-      preview:()=>{syncCanvasSize(true);drawFrameRef.current(0);},
+      async preview(){
+        if(reelPreparingRef.current){
+          // syncCanvasSize applies its layout in the second animation frame.
+          syncCanvasSize(true);
+          await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+          reelPreparingRef.current=false;
+          projectRestoringRef.current=false;
+        }
+        drawFrameRef.current._forceNext=true;
+        drawFrameRef.current(0);
+      },
       canvas:()=>canvasRef.current,
       duration:()=>durationRef.current,
       playing:()=>playingRef.current,

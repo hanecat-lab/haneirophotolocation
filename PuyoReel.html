@@ -144,6 +144,8 @@ button:disabled,fieldset:disabled{opacity:.55;cursor:wait}
 }
 .setting{border-bottom:1px solid #fff9;padding-bottom:14px;margin-bottom:10px}
 select{min-width:0;max-width:74%;font-size:15px}
+#videoRangeSetting{flex-wrap:wrap}
+#videoRange{max-width:100%;padding:10px;font-size:14px}
 fieldset{padding:0;border:0;margin:0;min-width:0}
 .row button{width:auto;margin:0;padding:8px 13px;font-size:13px;color:#1351a1}
 #currentShuffleMotion{display:block;font-weight:500}
@@ -265,6 +267,11 @@ iframe.open{top:44px;height:calc(100% - 44px)}
 <button id="crop" class="secondary" hidden aria-haspopup="dialog">写真の位置を調整</button>
 <button id="again" class="secondary">別の組み合わせで作る</button>
 </div>
+<label id="videoRangeSetting" class="setting" hidden>動画の範囲
+<select id="videoRange">
+<option value="start">冒頭から</option>
+<option value="highlights">見どころを自動抽出</option>
+</select></label>
 <fieldset id="shuffleSettings" aria-label="シャッフルの設定" hidden>
 <label class="setting">同時に表示する枚数
 <select id="shuffleCount">
@@ -494,7 +501,7 @@ document.addEventListener('click',event=>{
     .map(transform=>({transform})),{duration:460,easing:'ease-out'});
 },true);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-let files=[], variant=0, preview, animation;
+let files=[], variant=0, preview, animation, pendingEditor;
 const shuffleSettings=[...$('shuffleSettings').querySelectorAll('select')];
 const shuffleMotion=$('shuffleMotion');
 const shuffleMotionSheet=$('shuffleMotionSheet');
@@ -503,6 +510,23 @@ let sampledShuffle, shuffleSampleFrame;
 $('currentShuffleMotion').textContent=shuffleMotion.selectedOptions[0].textContent;
 
 const studio=(reel=preview)=>reel?.frame?.contentWindow?.reelStudio;
+const photoTimes=new WeakMap();
+const videoHighlights=new WeakMap();
+// Full-resolution slides belong to the picker, not an editor frame that
+// disappears on the next mode change. The studio still saves the source File.
+const slidePhotos=new WeakMap();
+function slideImage(file){
+  if(slidePhotos.has(file)) return slidePhotos.get(file);
+  const image=new Image();
+  const url=URL.createObjectURL(file);
+  image.onload=image.onerror=()=>{
+    URL.revokeObjectURL(url);
+    image.onload=image.onerror=null;
+    if(image.naturalWidth) slidePhotos.set(file,image);
+  };
+  image.src=url;
+  return image;
+}
 const video=f=>f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp|avi|mkv)$/i.test(f.name);
 async function waitFor(test){
   for(let i=0;i<600;i++){
@@ -615,7 +639,13 @@ async function shuffleSelection(reel,fitCount=false){
     }
   }else{
     const dated=[];
-    for(const file of photos) dated.push({file,time:await studio(reel).photoTime(file)});
+    for(const file of photos){
+      if(!photoTimes.has(file)){
+        if(!studio(reel)) await waitFor(()=>studio(reel));
+        photoTimes.set(file,await studio(reel).photoTime(file));
+      }
+      dated.push({file,time:photoTimes.get(file)});
+    }
     dated.sort((a,b)=>a.time-b.time);
     photos.splice(0,photos.length,...dated.map(item=>item.file));
   }
@@ -647,9 +677,9 @@ async function refreshShufflePreview(){
   }finally{setBusy(false);}
 }
 async function arrangeShuffle(reel){
+  reel.photoFrame ??= openFrame('PuyoCollage');
   const {photos,options}=await shuffleSelection(reel,true);
   reel.shuffleSettings[0]=String(options.count);
-  reel.photoFrame=openFrame('PuyoCollage');
   await waitFor(()=>reel.photoFrame.contentWindow.prepareReelShuffle);
   reel.shuffle=await reel.photoFrame.contentWindow.prepareReelShuffle(photos,options,message=>{ $('status').textContent=message; });
   reel.shufflePhotos=photos;
@@ -699,6 +729,7 @@ async function arrange(reel){
     const scene={photos:group,photoIds:group.map(file=>reel.photoIds.get(file))};
     const still=await prepareStill(scene,reel);
     for(const id of scene.photoIds) {
+      if(reel.thumbnails.has(id)) continue;
       const thumbnail=still.thumbnail?.(id);
       if(thumbnail) reel.thumbnails.set(id,thumbnail);
     }
@@ -730,8 +761,6 @@ function mirror(now=0){
 }
 async function applyLook(reel=preview){
   const name=await studio(reel).look($('look').value,reel.mode==='shuffle');
-  await sleep(450);
-  await waitFor(()=>studio(reel)?.busy===false);
   if(!name) throw Error('雰囲気を適用できませんでした');
   return name;
 }
@@ -741,17 +770,43 @@ function applyTiming(reel=preview){
 async function showLook(reel=preview){
   const name=studio(reel).applyFilter($('filter').value);
   await new Promise(requestAnimationFrame);
-  studio(reel).preview();
+  await studio(reel).preview();
   if(reel.shuffleDirty){
     $('status').textContent=name+' ・ '+studio(reel).duration().toFixed(1)+'秒 ・ プレビュー';
     return;
   }
-  const saved=await studio(reel).save();
-  $('status').textContent=name+' ・ '+studio(reel).duration().toFixed(1)+'秒 ・ '+(saved?'端末に下書き保存済み':'下書き保存を確認できません。閉じる前に書き出してください');
+  saveDraft(reel,name);
+}
+function saveDraft(reel,name){
+  const label=name+' ・ '+studio(reel).duration().toFixed(1)+'秒 ・ ';
+  const message=label+'下書き保存中…';
+  $('status').textContent=message;
+  const saving=studio(reel).save().catch(()=>false);
+  reel.saving=saving;
+  saving.then(saved=>{
+    if(reel.saving===saving && $('status').textContent===message){
+      $('status').textContent=label+(saved?'端末に下書き保存済み':'下書き保存を確認できません。閉じる前に書き出してください');
+    }
+  });
 }
 function setBusy(busy){
+  $('videoRange').disabled=busy;
   $('previewPlayer').inert=$('result').inert=$('pick').disabled=$('shuffleSettings').disabled=$('seconds').disabled=$('modes').disabled=$('choices').disabled=$('look').disabled=busy;
 }
+$('videoRange').onchange=async()=>{
+  const value=$('videoRange').value;
+  setBusy(true);
+  try{
+    await studio().setVideoRange(value==='highlights',(index,total)=>{
+      $('status').textContent='動画の見どころを探しています '+index+' / '+total;
+    });
+    preview.videoRange=value;
+    saveDraft(preview,value==='highlights'?'見どころを反映しました':'動画を冒頭に戻しました');
+  }catch(error){
+    $('videoRange').value=preview.videoRange;
+    $('status').textContent=error.message;
+  }finally{setBusy(false);}
+};
 $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
   if(event.target===$('seconds') && !$('seconds').value && files.some(f=>!video(f))) return generate();
   if($('result').hidden) return;
@@ -774,44 +829,56 @@ async function generate(){
   // File objects stay the same when a mode or shuffle setting reorders the selection.
   const sameFiles=preview?.files===files;
   const reel={
-    files,mode,variant,stillScenes:[],thumbnails:new Map(),
+    files,mode,variant,stillScenes:[],frame:pendingEditor,
+    videoRange:sameFiles ? preview.videoRange : 'start',
+    photoFrame:sameFiles ? preview.photoFrame : null,
+    thumbnails:sameFiles ? preview.thumbnails : new Map(),
     photoIds:sameFiles ? preview.photoIds : new Map(files.map((file,index)=>[file,index+1])),
     positions:sameFiles ? preview.positions : new Map(),
     shuffleSettings:shuffleSettings.map(select=>select.value),
     seconds:$('seconds').value
   };
+  pendingEditor=null;
   setBusy(true);
   try{
-    studio()?.stop();
+    studio()?.stop(false);
     if(reel.mode==='shuffle' && reel.files.filter(file=>!video(file)).length<2){
       throw Error('シャッフルには写真を2枚以上選んでください');
     }
     $('status').textContent='準備しています…';
     if(!sameFiles) setImportAnimation(true);
-    reel.frame=openFrame('Vlog-Studio');
-    await waitFor(()=>studio(reel));
+    reel.frame ??= openFrame('Vlog-Studio');
+    // Start preparing the photos while the editor and its modules load.
     const list=await arrange(reel);
+    await waitFor(()=>studio(reel));
     $('status').textContent='素材を取り込んでいます…';
     const count=list.filter(f=>!video(f)).length;
     const seconds=Math.max(1.2,Math.min(4,(15+.5*(list.length-1)-2*(list.length-count))/Math.max(1,count)));
     const clipIds=reel.shuffle
       ? await studio(reel).importMedia(list,reel.shuffle.duration,drawShuffle(reel,reel.shuffle,reel.positions))
-      : await studio(reel).importMedia(list,seconds);
+      : await studio(reel).importMedia(list,seconds,null,mode==='slideshow'?slideImage:null);
     reel.shuffleClipId=reel.shuffle?clipIds[0]:null;
     for(const scene of reel.stillScenes) scene.clipId=clipIds[scene.index];
-    $('status').textContent='明るさと見どころを確認しています…';
+    $('status').textContent='プレビューを仕上げています…';
     await applyLook(reel);
     if(mode!=='shuffle'){
-      await studio(reel).trim();
-      await sleep(450);
-      await waitFor(()=>studio(reel)?.busy===false);
+      const ranges=new Map();
+      list.forEach((file,index)=>{
+        if(!video(file)) return;
+        if(!videoHighlights.has(file)) videoHighlights.set(file,new Map());
+        ranges.set(clipIds[index],videoHighlights.get(file));
+      });
+      reel.videoRange=await studio(reel).trim(ranges,reel.videoRange);
     }
     applyTiming(reel);
+    if(preview?.saving) await preview.saving;
     await showLook(reel);
     cancelAnimationFrame(animation);
     preview?.frame.remove();
-    preview?.photoFrame?.remove();
+    if(!sameFiles) preview?.photoFrame?.remove();
     preview=reel;
+    $('videoRangeSetting').hidden=!studio().canChooseVideoRange();
+    $('videoRange').value=reel.videoRange;
     $('crop').hidden=!reel.shuffleClipId && !reel.stillScenes.length;
     $('welcome').hidden=true;
     $('previewPlayer').hidden=false;
@@ -821,10 +888,11 @@ async function generate(){
     $('again').hidden=files.length<2 || (mode==='shuffle' && $('shuffleOrder').value==='time');
     $('again').textContent=mode!=='collage'?'順番を変えて作る':'別の組み合わせで作る';
     $('pick').textContent='素材を選び直す';
+    lastDraw=-Infinity;
     animation=requestAnimationFrame(mirror);
   }catch(error){
     reel.frame?.remove();
-    reel.photoFrame?.remove();
+    if(reel.photoFrame!==preview?.photoFrame) reel.photoFrame?.remove();
     if(preview){
       files=preview.files;
       variant=preview.variant;
@@ -865,7 +933,12 @@ function jiggleWelcome(){
 $('jellyDemo').onpointerdown=jiggleWelcome;
 $('pick').onclick=()=>{
   jiggleWelcome();
+  if(!preview && !navigator.connection?.saveData) pendingEditor ??= openFrame('Vlog-Studio');
   $('media').click();
+};
+$('media').oncancel=()=>{
+  pendingEditor?.remove();
+  pendingEditor=null;
 };
 $('media').onchange=e=>{
   if($('pick').disabled || !e.target.files.length) return;
@@ -1166,6 +1239,7 @@ $('back').onclick=()=>{
   studio().stop();
   preview.frame.className='';
   preview.frame.inert=true;
+  $('videoRangeSetting').hidden=!studio().canChooseVideoRange();
   $('back').hidden=true;
   $('status').textContent=studio().duration().toFixed(1)+'秒 ・ 保存状態は編集画面で確認できます';
   mirror();

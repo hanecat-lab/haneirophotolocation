@@ -2581,7 +2581,7 @@ async function _trayCompressWithDraw(drawFn,origW,origH){
   const src=await _trayBlobToDataUrl(lastBlob);
   return {src:src, sizeKB:lastBlob.size/1024, w:lastW, h:lastH};
 }
-async function compressTrayFile(file){
+async function compressTrayFile(file,forReel=false){
   const origKB=(file&&file.size?file.size:0)/1024;
   // 1) createImageBitmap 経路（EXIFの向きも正しく扱える）
   try{
@@ -2589,6 +2589,12 @@ async function compressTrayFile(file){
       const bmp=await createImageBitmap(file,{imageOrientation:'from-image'});
       try{
         const ow=bmp.width, oh=bmp.height;
+        if(forReel){
+          try{
+            const image=await makeReelBitmap(bmp);
+            if(image) return {image};
+          }catch{} // Reuse the decoded source for the compressed fallback.
+        }
         // 元がJPEGで既に小さければ再圧縮しない
         if(file.type==='image/jpeg' && file.size<=380*1024 && Math.max(ow,oh)<=1600){
           const origUrl=await _trayFileToDataUrl(file);
@@ -3978,6 +3984,39 @@ async function shuffleMovieExportMP4(){
   }
 }
 let _shuffleFocusPrevScroll = 0;
+// One embedded frame lives for one selection. Share the pending decode too,
+// e.g. when a crop dialog is closed and reopened before the photo is ready.
+const reelPhotos=new WeakMap();
+let reelBitmapPixels=0;
+async function makeReelBitmap(source){
+  // Bound non-evictable storage. For larger selections the existing compressed
+  // format lets the browser discard decoded pixels under memory pressure.
+  const scale=Math.min(1,1600/Math.max(source.width,source.height));
+  const w=Math.max(1,Math.round(source.width*scale));
+  const h=Math.max(1,Math.round(source.height*scale));
+  if(reelBitmapPixels+w*h>16*1024*1024) return null;
+  const canvas=document.createElement('canvas');
+  canvas.width=w;canvas.height=h;
+  reelBitmapPixels+=w*h;
+  try{
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='#fff';
+    ctx.fillRect(0,0,w,h);
+    ctx.imageSmoothingQuality='high';
+    ctx.drawImage(source,0,0,w,h);
+    return await createImageBitmap(canvas);
+  }catch(error){
+    reelBitmapPixels-=w*h;
+    throw error;
+  }finally{canvas.width=canvas.height=0;}
+}
+async function readReelPhoto(file){
+  const photo=await compressTrayFile(file,true);
+  if(photo?.image) return photo.image;
+  const image=photo && await loadImage(photo.src);
+  if(!image) throw Error(file.name+' を読み込めませんでした');
+  return image;
+}
 async function buildReelPhotoPlan(files,columns,photoIds,onProgress,cachedImages){
   const layout=puyoAreas(columns);
   const images=new Map();
@@ -3987,9 +4026,9 @@ async function buildReelPhotoPlan(files,columns,photoIds,onProgress,cachedImages
     let image=cachedImages?.get(id);
     if(!image){
       onProgress?.('写真を読み込んでいます '+(index+1)+' / '+files.length);
-      const photo=await compressTrayFile(file);
-      image=photo && await loadImage(photo.src);
-      if(!image) throw Error(file.name+' を読み込めませんでした');
+      if(!reelPhotos.has(file)) reelPhotos.set(file,readReelPhoto(file));
+      try{image=await reelPhotos.get(file);}
+      catch(error){reelPhotos.delete(file);throw error;}
     }
     images.set(id,image);
     names.set(photoIds[index],file.name);
