@@ -11736,6 +11736,17 @@ function App(){
   const modeRef = useRef('normal');
   const durationRef = useRef(3);
   const drawFrameRef = useRef(()=>{});
+  const editFrameRef=useRef(0);
+  const requestEditFrame=useCallback(()=>{
+    if(editFrameRef.current || playingRef.current || exportJobRef.current) return;
+    editFrameRef.current=requestAnimationFrame(()=>{
+      editFrameRef.current=0;
+      if(playingRef.current || exportJobRef.current) return;
+      drawFrameRef.current._forceNext=true;
+      drawFrameRef.current(timeRef.current);
+    });
+  },[]);
+  useEffect(()=>()=>cancelAnimationFrame(editFrameRef.current),[]);
   const lightFrameCanvasRef = useRef(null);
   const transitionFilterCanvasesRef=useRef([]);
   const lightCompareHeldRef = useRef(false);
@@ -13361,7 +13372,7 @@ function App(){
   useEffect(()=>{ modeRef.current = mode; },[mode]);
   useEffect(()=>{ durationRef.current = duration; },[duration]);
   useEffect(()=>{ timelineZoomRef.current = timelineZoom; },[timelineZoom]);
-  useEffect(()=>{ activeFilterRef.current = activeFilter; drawFrameRef.current(timeRef.current); },[activeFilter]);
+  useEffect(()=>{ activeFilterRef.current = activeFilter; requestEditFrame(); },[activeFilter,requestEditFrame]);
   useEffect(()=>{ bgmOffsetRef.current = bgmOffset; },[bgmOffset]);
   useEffect(()=>{ photoDurationRef.current = photoDuration; },[photoDuration]);
   useEffect(()=>{ bulkPhotoDurationRef.current = bulkPhotoDuration; },[bulkPhotoDuration]);
@@ -21728,6 +21739,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   },[seekVideo]);
 
   // いいとこ3秒専用: 画面に提示された時刻を確認してから画素を読む。
+  // Keep only small, successful results. Replacing a media element releases
+  // all its entries, and changes to trims, speed or marks have distinct keys.
+  const analysisCacheRef=useRef(new WeakMap());
   const analyzeGood3SecClip = useCallback(async (video, clip, onProgress, windowSec=3)=>{
     const sourceStart=clip.trimStart||0;
     const cutRate=clip._cutGroupId?(clip._playbackRate||1):1;
@@ -21737,6 +21751,13 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     if(!Number.isFinite(span) || span<=0) return {status:'error',reason:'動画の再生範囲を確認できません',candidates:[],attempted:0,valid:0,verified:0};
     if(span<=windowSec+0.1) return {status:'short',reason:`${windowSec}秒以下のため現在の長さを維持`,candidates:[],attempted:0,valid:0,verified:0};
     if(video.error || !(video.currentSrc || video.src)) return {status:'error',reason:'動画を読み込めません',candidates:[],attempted:0,valid:0,verified:0};
+    const results=analysisCacheRef.current.get(video)||new Map();
+    const key=JSON.stringify([video.src,video.currentSrc,sourceStart,span,cutRate,windowSec,
+      (clip._finderMarks||[]).map(mark=>mark.sourceTime)]);
+    if(results.has(key)){
+      const saved=results.get(key);
+      return {...saved,candidates:saved.candidates.map(c=>({...c}))};
+    }
     const canvas=document.createElement('canvas');
     canvas.width=32; canvas.height=32;
     const ctx=canvas.getContext('2d',{willReadFrequently:true});
@@ -21946,9 +21967,15 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         if(chosen.every(c=>Math.abs(c.start-candidate.start)>0.8)) chosen.push(candidate);
         if(chosen.length>=2) break;
       }
-      return {...stats,status:stats.verified===0?'limited':'ready',
+      const result={...stats,status:stats.verified===0?'limited':'ready',
         reason:stats.verified===0?'フレーム時刻を確認できない端末です。候補を試写してください':'取得したフレームから候補を選びました',
         candidates:chosen.map(c=>({start:sourceStart+c.start*cutRate,reason:c.reason,marked:c.marked,frames:c.frames,avg:c.avg,contrast:c.contrast}))};
+      if(stats.valid===stats.attempted){
+        if(results.size>=6) results.delete(results.keys().next().value);
+        results.set(key,{...result,candidates:result.candidates.map(c=>({...c}))});
+        analysisCacheRef.current.set(video,results);
+      }
+      return result;
     }finally{
       try{ video.pause(); video.muted=previousMuted; }catch{}
     }
@@ -22363,10 +22390,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     recordEdit(before,{allowIdentityChange:true,label});
     setShowTemplateModal(false);
     setPendingTemplateId(null);
-    if(!reelPreparingRef.current){
-      setTimeout(()=> drawFrameRef.current(timeRef.current), 50);
-      setTimeout(()=> drawFrameRef.current(timeRef.current), 200);
-    }
+    if(!reelPreparingRef.current) requestEditFrame();
     if(tpl.motion){
       console.log('Motion preset', tpl.motion);
     }
@@ -22743,6 +22767,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   },[fiveShotMode, fiveShotType, handleFiveShotFilter, handleFiveShotSmart, handleStop, cleanupClipAudioResources, syncCanvasSize]);
 
   // おまかせ: 1こま分の明るさとコントラストを読む（読めなければ null）。
+  const lumaCacheRef=useRef(new WeakMap());
   const omakaseSampleLuma = (media)=>{
     try{
       const canvas=document.createElement('canvas');
@@ -22802,8 +22827,14 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           }
         }else if(c.type==='photo'){
           const img=photoRefs.current.get(c.id);
-          const s=img && omakaseSampleLuma(img);
-          if(s) shots.push(s);
+          if(img?.naturalWidth){
+            const prior=lumaCacheRef.current.get(img);
+            const sample=prior?.src===img.src ? prior.sample : omakaseSampleLuma(img);
+            if(sample){
+              lumaCacheRef.current.set(img,{src:img.src,sample});
+              shots.push(sample);
+            }
+          }
         } else {
           const v=videoRefs.current.get(c.id);
           if(quick){
@@ -22811,10 +22842,20 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             const s=v?.readyState>=2 && omakaseSampleLuma(v);
             if(s) shots.push(s);
           }else if(v){
-            for(const f of [0.2,0.5,0.8]){
-              await seekVideo(v,(c.trimStart||0)+c.duration*vlogClipSourceRate(c)*f);
-              const s=omakaseSampleLuma(v);
-              if(s) shots.push(s);
+            const start=c.trimStart||0, span=c.duration*vlogClipSourceRate(c);
+            const key=JSON.stringify([v.src,v.currentSrc,start,span]);
+            const prior=lumaCacheRef.current.get(v);
+            if(prior?.key===key) shots.push(...prior.shots);
+            else{
+              const fractions=span<1?[0.5]:[0.2,0.5,0.8];
+              for(const fraction of fractions){
+                const target=start+span*fraction;
+                if(v.seeking || v.readyState<2 || Math.abs(v.currentTime-target)>0.02) await seekVideo(v,target);
+                if(v.seeking || v.readyState<2 || Math.abs(v.currentTime-target)>0.1) continue;
+                const sample=omakaseSampleLuma(v);
+                if(sample) shots.push(sample);
+              }
+              if(shots.length===fractions.length) lumaCacheRef.current.set(v,{key,shots});
             }
           }
         }
@@ -26602,7 +26643,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             const v=parseInt(e.target.value);
             setFilterIntensity(v);
             filterIntensityRef.current=v;
-            setTimeout(()=> drawFrameRef.current(timeRef.current),10);
+            requestEditFrame();
           },
           className:'flex-1 accent-violet-500'
         }),
