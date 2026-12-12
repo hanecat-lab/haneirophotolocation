@@ -24717,7 +24717,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         if(list.length!==files.length || list.some(c=>c.type==='video'
           ? !videoRefs.current.get(c.id)?.videoWidth : !photoRefs.current.get(c.id)?.naturalWidth))
           throw Error('読み込めない素材があります。形式を確認してください');
-        return list[0]?.id;
+        return list.map(clip=>clip.id);
       },
       shuffleTime(clipId){
         const clip=clipsRef.current.find(c=>c.id===clipId);
@@ -24725,41 +24725,68 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         if(timeRef.current<clip.timelineStart || timeRef.current>=clip.timelineStart+clip.duration) return 0;
         return (clip.trimStart||0)+(timeRef.current-clip.timelineStart)*vlogClipSourceRate(clip);
       },
-      async replaceShuffle(clipId,file){
-        const clip=clipsRef.current.find(c=>c.id===clipId);
-        if(!clip || clip.type!=='video' || clip._motion || clip._splitScreen)
-          throw Error('下書きのシャッフル素材が見つかりません');
+      photoScene(clipIds){
+        const index=clipIds.findIndex(id=>clipsRef.current.some(clip=>clip.id===id &&
+          timeRef.current>=clip.timelineStart && timeRef.current<clip.timelineStart+clip.duration));
+        return Math.max(0,index);
+      },
+      async replaceReelMedia(replacements){
         if(projectFailedAssetsRef.current.size>0) throw Error('先にVlog-Studioで下書きを保存してください');
-        const assetId=`shuffle-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-        const url=URL.createObjectURL(file);
-        let video;
+        const updates=new Map();
         let saved=false;
         try{
-          video=await loadMotionVideo(url,'auto');
-          if(!video?.videoWidth) throw Error('調整後の動画を読み込めませんでした');
-          await storeProjectAsset(assetId,file);
-          const source={assetId,url,name:file.name};
-          const replace=clips=>clips.map(c=>c.id===clipId&&c.assetId===clip.assetId?{...c,...source}:c);
+          for(const [clipId,file] of replacements){
+            const clip=clipsRef.current.find(c=>c.id===clipId);
+            if(!clip || clip._motion || clip._splitScreen)
+              throw Error('下書きの調整対象が見つかりません');
+            const assetId=`reel-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            const url=URL.createObjectURL(file);
+            const update={clip,source:{assetId,url,name:file.name}};
+            updates.set(clipId,update);
+            if(clip.type==='video'){
+              update.media=await loadMotionVideo(url,'auto');
+              if(!update.media?.videoWidth) throw Error('調整後の動画を読み込めませんでした');
+            }else{
+              const image=new Image();
+              image.src=url;
+              await image.decode();
+              update.media=image;
+            }
+            await storeProjectAsset(assetId,file);
+          }
+          const replace=clips=>clips.map(clip=>{
+            const update=updates.get(clip.id);
+            return update && update.clip.assetId===clip.assetId ? {...clip,...update.source} : clip;
+          });
           const next=replace(clipsRef.current);
           saved=await projectSaveNowRef.current(projectSnapshot(next));
           if(!saved) throw Error('調整後の下書きを保存できませんでした');
-          const previous=videoRefs.current.get(clipId);
-          videoRefs.current.set(clipId,video);
+          for(const [id,{clip,media}] of updates){
+            if(clip.type==='video'){
+              const previous=videoRefs.current.get(id);
+              videoRefs.current.set(id,media);
+              previous?.removeAttribute('src');
+              previous?.load();
+            }else photoRefs.current.set(id,media);
+            URL.revokeObjectURL(clip.url);
+          }
           clipsRef.current=next;
           setClips(next);
-          // Position adjustment changes the source without changing the clip identity.
           editHistoryRef.current=editHistoryRef.current.map(entry=>({...entry,clips:replace(entry.clips)}));
           seekEditorTime(timeRef.current);
-          previous?.removeAttribute('src');
-          previous?.load();
-          URL.revokeObjectURL(clip.url);
         }finally{
           if(!saved){
-            video?.removeAttribute('src');
-            video?.load();
-            URL.revokeObjectURL(url);
-            projectAssetMetaRef.current.delete(assetId);
-            cleanupVlogAssetIds([assetId]).catch(()=>{});
+            const discarded=[];
+            for(const {clip,media,source} of updates.values()){
+              if(clip.type==='video'){
+                media?.removeAttribute('src');
+                media?.load();
+              }
+              URL.revokeObjectURL(source.url);
+              projectAssetMetaRef.current.delete(source.assetId);
+              discarded.push(source.assetId);
+            }
+            cleanupVlogAssetIds(discarded).catch(()=>{});
           }
         }
       },

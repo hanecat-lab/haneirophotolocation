@@ -2742,31 +2742,13 @@ $('#btnAddColumn').onclick=()=>{squish($('#btnAddColumn')); addPuyoColumn();}; $
 // EXPORT 1080x1920 - no vertical seam: overlap +2px, white fill first
 function roundRectPath(x,ctx,yy,w,h,r){ctx.beginPath();ctx.moveTo(x+r,yy);ctx.arcTo(x+w,yy,x+w,yy+h,r);ctx.arcTo(x+w,yy+h,x,yy+h,r);ctx.arcTo(x,yy+h,x,yy,r);ctx.arcTo(x,yy,x+w,yy,r);ctx.closePath();}
 // Render in an isolated frame without touching the user's collage draft.
-if(reelMode) window.makeReelPhoto=async(files,variant)=>{
-  const columns=[[1],[1],[2],[1,2],[2,2],[2,3]][files.length].slice();
-  if(variant%2) columns.reverse();
-  state.puyoColumns=columns;
-  state.bigPuyo=false;
-  state.cells=[];
-  state.tray=[];
-  state.frame=files.length===1?0:18;
-  state.gap=12;
-  state.radius=files.length===1?0:22;
-  syncPuyoLayout();
-  ensureCells();
-  for(const [i,file] of files.entries()){
-    const photo=await compressTrayFile(file);
-    if(!photo?.src) throw Error(file.name+' を読み込めませんでした');
-    state.cells[i].photo=photo.src;
-  }
-  const file=await exportCollage(true);
-  if(!file) throw Error('コラージュを作成できませんでした');
-  return file;
-};
-$('#btnExport').onclick=()=>exportCollage(false);
-async function exportCollage(forReel){
+if(reelMode){
+  window.prepareReelStill=prepareReelStill;
+  window.makeReelPhoto=async(files,variant)=>(await prepareReelStill(files,variant,1)).image(new Map());
+}
+$('#btnExport').onclick=async()=>{
 
-  const _btn=$('#btnExport'); if(!forReel && _btn && _btn._busy) return; if(_btn) _btn._busy=true;
+  const _btn=$('#btnExport'); if(_btn && _btn._busy) return; if(_btn) _btn._busy=true;
   toast('書き出しています…');
   const _rsE=ratioSize(); const W=_rsE.W,H=_rsE.H;const c=document.createElement('canvas');c.width=W;c.height=H;const ctx=c.getContext('2d');
   ctx.fillStyle=state.bgColor||'#fff';ctx.fillRect(0,0,W,H);
@@ -2830,7 +2812,6 @@ async function exportCollage(forReel){
     const blob=await new Promise(res=>c.toBlob(res,'image/jpeg',.88));
     if(!blob) throw new Error('blob null');
     const file=new File([blob],'puyo-collage-'+W+'x'+H+'.jpg',{type:'image/jpeg'});
-    if(forReel) return file;
     const kb=Math.round(blob.size/1024);
     // v98: 長押し用は data: URL にする。blob: URL は Meta AIアプリ内ブラウザ / WKWebView の長押しで「写真に保存」が出ないことがある。data: URL なら出る。
     let _dataUrl='';
@@ -3568,6 +3549,30 @@ function shuffleMovieAssignmentAt(plan,t){
   }
   return{cells:_cells,active:_active,p:_p};
 }
+function shuffleMovieDrawBlurredPhoto(ctx,image,x,y,w,h,backdrops){
+  let background=backdrops.get(image);
+  if(!background){
+    // Cache a low-resolution copy. Smoothing on enlargement gives the same soft
+    // background in the editor and recording, including without Canvas filters.
+    const scale=Math.min(9/Math.min(image.width,image.height),64/Math.max(image.width,image.height),1);
+    background=document.createElement('canvas');
+    background.width=Math.max(1,Math.round(image.width*scale));
+    background.height=Math.max(1,Math.round(image.height*scale));
+    const buffer=background.getContext('2d');
+    buffer.imageSmoothingQuality='high';
+    buffer.drawImage(image,0,0,background.width,background.height);
+    backdrops.set(image,background);
+  }
+  ctx.save();
+  ctx.imageSmoothingEnabled=true;
+  ctx.imageSmoothingQuality='high';
+  drawCover(ctx,background,x,y,w,h,50,50,110,0);
+  ctx.restore();
+
+  const scale=Math.min(w/image.width,h/image.height);
+  const width=image.width*scale,height=image.height*scale;
+  ctx.drawImage(image,x+(w-width)/2,y+(h-height)/2,width,height);
+}
 function shuffleMovieDrawPhoto(ctx,cell,x,y,w,h,plan,W){
   if(!cell||!cell.photo||w<=0||h<=0) return;
   const _img=plan.images.get(cell.photo);
@@ -3584,7 +3589,11 @@ function shuffleMovieDrawPhoto(ctx,cell,x,y,w,h,plan,W){
     }else{
       if(_filmCanvas!=='none') ctx.filter=_filmCanvas;
       const position=plan.reelPositions?.get(cell.photo);
-      drawCover(ctx,_img,x-1,y-1,w+2,h+2,position?.x??cell.x,position?.y??cell.y,cell.zoom,cell.rot);
+      if(position?.blur){
+        shuffleMovieDrawBlurredPhoto(ctx,_img,x-1,y-1,w+2,h+2,plan.reelBackdrops);
+      }else{
+        drawCover(ctx,_img,x-1,y-1,w+2,h+2,position?.x??cell.x,position?.y??cell.y,cell.zoom,cell.rot);
+      }
       ctx.filter='none';
     }
   }catch(e){ try{ctx.filter='none';}catch(_){} }
@@ -3967,24 +3976,67 @@ async function shuffleMovieExportMP4(){
   }
 }
 let _shuffleFocusPrevScroll = 0;
-// Use the same cell renderer as the editor with a plan timed by PuyoReel.
-if(reelMode) window.prepareReelShuffle=async(files,{count,interval,motion},onProgress)=>{
-  const columns=[[1,1],[1,2],[2,2],[2,3],[3,3]][count-2];
+async function buildReelPhotoPlan(files,columns,firstPhotoId,onProgress){
   const layout=puyoAreas(columns);
   const images=new Map();
+  const names=new Map();
   for(const [index,file] of files.entries()){
-    onProgress('写真を読み込んでいます '+(index+1)+' / '+files.length);
+    onProgress?.('写真を読み込んでいます '+(index+1)+' / '+files.length);
     const photo=await compressTrayFile(file);
     const image=photo && await loadImage(photo.src);
     if(!image) throw Error(file.name+' を読み込めませんでした');
-    images.set(index+1,image);
+    images.set(firstPhotoId+index,image);
+    names.set(firstPhotoId+index,file.name);
   }
   const cells=[...new Set(layout.areas.flat())].map((id,index)=>({
-    id,photo:index+1,x:50,y:50,zoom:100,rot:0
+    id,photo:firstPhotoId+index,x:50,y:50,zoom:100,rot:0
   }));
+  return {layout,cells,images,names,changes:[],frame:files.length===1?0:18,gap:12,
+    radius:files.length===1?0:22,reelBackdrops:new Map(),
+    colWeights:Array(layout.cols).fill(1/layout.cols),
+    rowWeights:Array(layout.rows).fill(1/layout.rows)};
+}
+function reelPhotoSlots(plan,width,height,time){
+  const rects=shuffleMovieRects(plan,width,height);
+  const {cells}=shuffleMovieAssignmentAt(plan,time);
+  return cells.map((cell,index)=>{
+    const rect=rects[index];
+    const image=plan.images.get(cell.photo);
+    // Use the same edge overlap and cover calculation as the renderer.
+    const box=coverLayout(rect.w+2,rect.h+2,image.width,image.height,50,50,100,0);
+    return {photo:cell.photo,name:plan.names.get(cell.photo),
+      left:rect.x/width,top:rect.y/height,width:rect.w/width,height:rect.h/height,
+      overflowX:Math.max(0,box.dw-rect.w-2)/width,overflowY:Math.max(0,box.dh-rect.h-2)/height};
+  });
+}
+function drawReelPhotoScene(plan,canvas,time,positions){
+  shuffleMovieDrawFrame(canvas.getContext('2d'),canvas.width,canvas.height,{...plan,reelPositions:positions},time);
+}
+async function prepareReelStill(files,variant,firstPhotoId){
+  const columns=[[1],[1],[2],[1,2],[2,2],[2,3]][files.length].slice();
+  if(variant%2) columns.reverse();
+  const plan=await buildReelPhotoPlan(files,columns,firstPhotoId);
+  return {
+    slots:()=>reelPhotoSlots(plan,720,1280,0),
+    draw:(canvas,positions)=>drawReelPhotoScene(plan,canvas,0,positions),
+    async image(positions){
+      const canvas=document.createElement('canvas');
+      canvas.width=1080;
+      canvas.height=1920;
+      drawReelPhotoScene(plan,canvas,0,positions);
+      const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',0.88));
+      if(!blob) throw Error('コラージュ画像を作成できませんでした');
+      return new File([blob],'puyo-collage-1080x1920.jpg',{type:'image/jpeg'});
+    }
+  };
+}
+// Use the same cell renderer as the editor with a plan timed by PuyoReel.
+if(reelMode) window.prepareReelShuffle=async(files,{count,interval,motion},onProgress)=>{
+  const columns=[[1,1],[1,2],[2,2],[2,3],[3,3]][count-2];
+  const plan=await buildReelPhotoPlan(files,columns,1,onProgress);
+  const {changes}=plan;
   const intervals=Math.max(Math.ceil(15/interval),files.length-count+1);
   const len=intervals*interval;
-  const changes=[];
   const motions=['puyo','slideH','flip'];
   for(let step=0;step<intervals-1;step++){
     const i=step%count;
@@ -3998,11 +4050,6 @@ if(reelMode) window.prepareReelShuffle=async(files,{count,interval,motion},onPro
       changes.push({type:'tray',i,newPhoto,newX:50,newY:50,newZoom:100,newRot:0,start,dur,trans});
     }
   }
-  const plan={layout,cells,changes,images,frame:18,gap:12,radius:22,
-    colWeights:Array(layout.cols).fill(1/layout.cols),
-    rowWeights:Array(layout.rows).fill(1/layout.rows)};
-  const width=720, height=1280;
-  const rects=shuffleMovieRects(plan,width,height);
   const sceneTime=index=>index===0?0:changes[index-1].start+changes[index-1].dur+0.0001;
   return {
     sceneCount:intervals,
@@ -4011,21 +4058,8 @@ if(reelMode) window.prepareReelShuffle=async(files,{count,interval,motion},onPro
       const active=changes[index-1];
       return Math.min(intervals-1,index-(active && time<active.start+active.dur/2 ? 1 : 0));
     },
-    slots(index){
-      const {cells}=shuffleMovieAssignmentAt(plan,sceneTime(index));
-      return cells.map((cell,index)=>{
-        const rect=rects[index];
-        const image=images.get(cell.photo);
-        // Use the same edge overlap and cover calculation as the movie renderer.
-        const box=coverLayout(rect.w+2,rect.h+2,image.width,image.height,50,50,100,0);
-        return {photo:cell.photo,name:files[cell.photo-1].name,
-          left:rect.x/width,top:rect.y/height,width:rect.w/width,height:rect.h/height,
-          overflowX:Math.max(0,box.dw-rect.w-2)/width,overflowY:Math.max(0,box.dh-rect.h-2)/height};
-      });
-    },
-    drawScene(canvas,index,positions){
-      shuffleMovieDrawFrame(canvas.getContext('2d'),width,height,{...plan,reelPositions:positions},sceneTime(index));
-    },
+    slots:index=>reelPhotoSlots(plan,720,1280,sceneTime(index)),
+    drawScene:(canvas,index,positions)=>drawReelPhotoScene(plan,canvas,sceneTime(index),positions),
     record:(positions,onProgress)=>recordReelShuffle({...plan,reelPositions:positions},len,onProgress)
   };
 };
