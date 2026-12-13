@@ -3787,12 +3787,18 @@ function shuffleMovieRects(plan,W,H){
     return{x:_x,y:_y,w:_w,h:_h};
   });
 }
+function changedSlots(change){
+  if(change.batch) return change.batch.map(item=>item.i);
+  return change.type==='swap'?[change.i,change.j]:[change.i];
+}
 function shuffleMovieAssignmentAt(plan,t){
   const _cells=plan.cells.map(c=>({...c}));
   let _active=null,_p=0;
   for(const _s of plan.changes){
     if(t>=_s.start+_s.dur){
-      if(_s.type==='swap'){
+      if(_s.batch){
+        for(const {i,newPhoto} of _s.batch) _cells[i].photo=newPhoto;
+      }else if(_s.type==='swap'){
         const _tmp={..._cells[_s.i]};_cells[_s.i]={..._cells[_s.j]};_cells[_s.j]=_tmp;
       }else if(_s.type==='tray'){
         _cells[_s.i]={..._cells[_s.i],photo:_s.newPhoto,x:_s.newX,y:_s.newY,zoom:_s.newZoom,rot:_s.newRot};
@@ -3924,9 +3930,9 @@ function shuffleMovieDrawChainBursts(ctx,W,H,plan,t,rects){
     const _tau=t-_tm;
     if(_tau<0||_tau>_life) continue;
     const _pre=shuffleMovieAssignmentAt(plan,_ch.start).cells;
-    const _idxs=_ch.type==='swap'?[_ch.i,_ch.j]:[_ch.i];
+    const _idxs=changedSlots(_ch);
     const _chainN=_k+1;
-    const _n=Math.min(36,8+5*_k);
+    const _n=Math.min(_ch.batch?Math.ceil(36/_idxs.length):36,8+5*_k);
     const _power=1+Math.min(1.2,0.15*(_chainN-1));
     _idxs.forEach((ci,ii)=>{
       const _r=rects[ci];const _cell=_pre[ci];
@@ -3972,7 +3978,7 @@ function shuffleMovieDrawFrame(ctx,W,H,plan,t){
   const _radiusEff=Math.max(0,plan.radius*W/1080);
   const _as=shuffleMovieAssignmentAt(plan,t);
   const _active=_as.active;
-  const _activeSet=_active?(_active.type==='swap'?new Set([_active.i,_active.j]):new Set([_active.i])):new Set();
+  const _activeSet=new Set(_active?changedSlots(_active):[]);
   for(let _idx=0;_idx<plan.cells.length;_idx++){
     const _r=_rects[_idx];if(!_r||_r.w<=0||_r.h<=0) continue;
     const _cell=_as.cells[_idx];
@@ -4035,11 +4041,12 @@ function shuffleMovieDrawFrame(ctx,W,H,plan,t){
         shuffleMovieDrawPuyo(ctx,_p<0.5?_preI:_postI,_ri,_p,plan,W,_radiusEff);
         shuffleMovieDrawPuyo(ctx,_p<0.5?_preJ:_postJ,_rj,_p,plan,W,_radiusEff);
       }
-    }else if(_active.type==='tray'){
-      const _i=_active.i;
+    }else for(const change of _active.batch||[_active]){
+      const _i=change.i;
       const _ri=_rects[_i];
       const _pre=_as.cells[_i];
-      const _post={..._pre,photo:_active.newPhoto,x:_active.newX,y:_active.newY,zoom:_active.newZoom,rot:_active.newRot};
+      const _post=_active.batch?{..._pre,photo:change.newPhoto}:
+        {..._pre,photo:change.newPhoto,x:change.newX,y:change.newY,zoom:change.newZoom,rot:change.newRot};
       if(_tr==='fade'||_tr==='zoom'){
         drawReelDissolve(ctx,_pre,_post,_ri,_p,plan,W,_radiusEff,_tr==='zoom');
       }else if(_tr==='flip'){
@@ -4396,30 +4403,62 @@ async function prepareReelStill(files,variant,photoIds,style={}){
     }
   };
 }
+// The layout's first occurrence of each cell is in reading order. Draw random
+// slots without replacement and keep the seed so a resumed reel has the same cuts.
+function reelSlotPicker(count,random,seed){
+  let cursor=0;
+  const slots=Array.from({length:count},(_,i)=>i);
+  return (size,advance)=>{
+    if(!random){
+      const indices=Array.from({length:size},(_,i)=>(cursor+i)%count);
+      cursor=(cursor+advance)%count;
+      return indices;
+    }
+    for(let i=0;i<size;i++){
+      seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+      const j=i+Math.floor(seed/4294967296*(count-i));
+      [slots[i],slots[j]]=[slots[j],slots[i]];
+    }
+    return slots.slice(0,size);
+  };
+}
 // Use the same cell renderer as the editor with a plan timed by PuyoReel.
-async function prepareReelShuffle(files,{count,interval,motion,style={},photoIds=files.map((_,index)=>index+1)},onProgress,cachedImages){
+async function prepareReelShuffle(files,{count,interval,motion,style={},photoIds=files.map((_,index)=>index+1),
+    slotOrder='sequential',batchSize=1,slotSeed=Math.floor(Math.random()*4294967296)},onProgress,cachedImages){
+  if(!Number.isFinite(interval) || interval<.15) interval=1;
   const columns=style.columns || [[1,1],[1,2],[2,2],[2,3],[3,3],[2,2,3],[3,2,3],[3,3,3],[3,3,4],[4,3,4],[4,4,4]][count-2];
   const plan=await buildReelPhotoPlan(files,columns,photoIds,onProgress,cachedImages,style);
   const {changes}=plan;
-  const intervals=Math.max(Math.ceil(15/interval),files.length-count+1);
+  const visible=photoIds.slice(0,count),waiting=photoIds.slice(count);
+  const size=Math.min(count,3,Math.max(waiting.length?1:2,batchSize));
+  const pickSlots=reelSlotPicker(count,slotOrder==='random',slotSeed);
+  const intervals=Math.max(Math.ceil(15/interval),Math.ceil(waiting.length/size)+1);
   const len=intervals*interval;
+  const dur=Math.min(({mochi:.54,melt:.82,pop:.32})[style.bounce]||.38,interval*.8);
   for(let step=0;step<intervals-1;step++){
-    const i=step%count;
-    const start=(step+1)*interval;
-    const dur=Math.min(({mochi:.54,melt:.82,pop:.32})[style.bounce]||.38,interval*.8);
-    if(files.length===count){
-      changes.push({type:'swap',i,j:(i+1)%count,start,dur});
+    // A one-photo step with no spares still advances by one after swapping a pair.
+    const targets=pickSlots(size,Math.min(batchSize,size));
+    const outgoing=targets.map(i=>visible[i]);
+    // Consume unseen photos first. Fill any remaining slots from the outgoing
+    // set, rotating it when there are no spare photos at all.
+    let incoming;
+    if(waiting.length){
+      waiting.push(...outgoing);
+      incoming=waiting.splice(0,size);
     }else{
-      const newPhoto=photoIds[(count+step)%files.length];
-      changes.push({type:'tray',i,newPhoto,newX:50,newY:50,newZoom:100,newRot:0,start,dur});
+      incoming=outgoing.slice(1).concat(outgoing[0]);
     }
+    const batch=targets.map((i,k)=>({i,newPhoto:incoming[k]}));
+    for(const {i,newPhoto} of batch) visible[i]=newPhoto;
+    changes.push({batch,start:(step+1)*interval,dur});
   }
   const sceneTime=index=>index===0?0:changes[index-1].start+changes[index-1].dur+0.0001;
   const scenes={
     duration:len,
+    slotSeed,batchSize:size,
     reconfigure:(files,options)=>prepareReelShuffle(files,options,undefined,plan.images),
     sceneCount:intervals,
-    firstScene:photoId=>Math.max(0,photoIds.indexOf(photoId)-count+1),
+    firstScene:photoId=>Math.max(0,Math.ceil((photoIds.indexOf(photoId)-count+1)/size)),
     thumbnail:photoId=>reelPhotoThumbnail(plan,photoId),
     sceneAt(time){
       const index=Math.floor(Math.max(0,time)/interval);
@@ -4436,17 +4475,12 @@ async function prepareReelShuffle(files,{count,interval,motion,style={},photoIds
         ...change,trans:motion==='auto'?SHUFFLE_MOVIE_TRANS_LIST[index%SHUFFLE_MOVIE_TRANS_LIST.length]:motion
       }))
     };
-    const sampleInterval=1.2;
+    const draw=(canvas,time,positions)=>drawReelPhotoScene(renderPlan,canvas,time,positions);
     const sampleCount=motion==='auto'?SHUFFLE_MOVIE_TRANS_LIST.length:1;
-    const sampleChanges=renderPlan.changes.slice(0,sampleCount).map((change,index)=>({
-      ...change,start:.2+index*sampleInterval
-    }));
-    const samplePlan={...renderPlan,changes:sampleChanges};
     return {
       ...scenes,withMotion,
-      draw:(canvas,time,positions)=>drawReelPhotoScene(renderPlan,canvas,time,positions),
-      sampleDuration:sampleChanges.length*sampleInterval,
-      drawSample:(canvas,time,positions)=>drawReelPhotoScene(samplePlan,canvas,time,positions),
+      draw,drawSample:draw,
+      sampleDuration:Math.min(len,Math.max(1.5,sampleCount*interval+dur+.15)),
       record:(positions,onProgress)=>recordReelShuffle({...renderPlan,reelPositions:positions},len,onProgress)
     };
   }
