@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<script src="lib/puyo-reel-moods.js"></script>
 <title>Vlog Studio v17.3 - ひかりよみシアター</title>
 <script>
 // 外部リダイレクト検出スクリプト (cently:rd:site / 1ucnmlitxt9uz.js / redirectionChainSiteScript.js) のエラー完全抑制
@@ -13520,7 +13521,7 @@ function App(){
       (nextClip && isVlogMaterialOnlyGrade(nextClip,activeFilterRef.current)) || inTransition && nextClip &&
       getClipPreviewFilter(activeClip,activeFilterRef.current,filterIntensityRef.current)!==
         getClipPreviewFilter(nextClip,activeFilterRef.current,filterIntensityRef.current);
-    const drawSingleClip = (clip, lTime, alpha=1, offsetX=0, offsetY=0, scale=1)=>{
+    const drawSingleClipBase = (clip, lTime, alpha=1, offsetX=0, offsetY=0, scale=1)=>{
       if(!clip) return false;
       if(clip._splitScreen){
         const getMedia=child=>child.type==='photo'?photoRefs.current.get(child.id):videoRefs.current.get(child.id);
@@ -13840,7 +13841,13 @@ function App(){
         try{ ctx.globalAlpha=1; ctx.filter='none'; }catch{}
       }
     };
-    
+    const drawSingleClip=(clip,lTime,...args)=>{
+      if(!clip?._reelMood) return drawSingleClipBase(clip,lTime,...args);
+      return PuyoReelMoods.frame(c.getContext('2d'),cw,ch,
+        clip._reelMood,
+        lTime,clip.duration,()=>drawSingleClipBase(clip,lTime,...args));
+    };
+
     try{
       ctx.filter='none';
       ctx.globalAlpha=1;
@@ -13869,7 +13876,10 @@ function App(){
       const fromLocal = localTime;
       
       const bounce=fromClip._transitionToNext?.reelBounce;
-      if(transitionType==='fade' && bounce){
+      if(transitionType==='fade' && ['slime','popMood'].includes(bounce)){
+        PuyoReelMoods.transition(ctx,cw,ch,prog,bounce,
+          ()=>drawSingleClip(fromClip,fromLocal,1),a=>drawSingleClip(toClip,toLocal,a));
+      }else if(transitionType==='fade' && bounce){
         const pulse=Math.sin(Math.PI*prog);
         const amount=bounce==='melt' ? .68 : bounce==='mochi' ? -.24 : .44;
         const lift=bounce==='pop'?-ch*.22*Math.abs(Math.sin(2*Math.PI*prog))*pulse:0;
@@ -25104,10 +25114,30 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         return file.lastModified-date.getTimezoneOffset()*60000;
       },
       busy:isAnalyzing,
-      look:(id,keepFirstBoundary)=>handleOmakaseLook(id,keepFirstBoundary,true),
+      async look(id,keepFirstBoundary,options={}){
+        if(!id){
+          await handleOmakaseLook('',keepFirstBoundary,true);
+          id=activeTemplateIdRef.current;
+        }
+        const mood=PuyoReelMoods.resolve(id);
+        if(!mood) throw Error('雰囲気が見つかりません');
+        const before=editSnapshot(true);
+        activeTemplateIdRef.current=mood.id;setActiveTemplateId(mood.id);
+        const settings={id:mood.id,layout:options.layout||'collage',animate:options.animate!==false};
+        const list=clipsRef.current.map(c=>({...c,_reelMood:settings}));
+        const timed=recomputeStarts(list.map((c,i)=>({...c,_transitionToNext:
+          keepFirstBoundary && i===0 ? {type:'none',duration:0} : PuyoReelMoods.boundary(settings,c,list[i+1],i)})));
+        clipsRef.current=timed;setClips(timed);
+        const leaks={};timed.forEach(c=>{if(c._transitionToNext.type==='lightleak') leaks[c.id]=true;});
+        lightLeaksRef.current=leaks;setLightLeaks(leaks);
+        const end=Math.max(0,...timed.map(c=>c.timelineStart+c.duration));
+        durationRef.current=end;setDuration(end);
+        recordEdit(before,{allowIdentityChange:true,label:'雰囲気：'+mood.name});
+        return mood.name;
+      },
       currentLook:()=>activeTemplateIdRef.current,
       applyFilter(id){
-        const template=STORY_TEMPLATES.find(t=>t.id===activeTemplateIdRef.current);
+        const template=PuyoReelMoods.resolve(activeTemplateIdRef.current) || STORY_TEMPLATES.find(t=>t.id===activeTemplateIdRef.current);
         const filter=FILTERS.find(f=>f.id===(id || template?.filter || 'none'));
         if(!filter) throw Error('フィルターを適用できませんでした');
         const intensity=id ? 100 : (template?.filterIntensity ?? 100);
@@ -25118,7 +25148,12 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         setFilterIntensity(intensity);
         if(before.presetSettings?.activeFilter!==filter.id || before.presetSettings?.filterIntensity!==intensity)
           recordEdit(before,{label:'フィルター変更'});
-        return template?.shortName || 'カスタム';
+        return template?.shortName || template?.name || 'カスタム';
+      },
+      filterSample(canvas,id,moodId){
+        const mood=PuyoReelMoods.resolve(moodId);
+        const filter=FILTERS.find(f=>f.id===(id||mood?.filter||'none'));
+        if(filter) applyVlogCanvasFilter(canvas,getClipPreviewFilter({type:'photo'},filter.id,id?100:(mood?.filterIntensity??100)));
       },
       async trim(ranges,preferred){
         const cuts=reelCutsRef.current;
@@ -25173,31 +25208,36 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       },
       setSlideSeconds(seconds,transition="auto",bounce="soft"){
         const list=clipsRef.current;
-        if(!list.some(c=>c.type==='photo')) return;
-        // Keep manual timings as cuts unless a preset specifies a transition.
-        const timed=recomputeStarts(list.map((clip,i)=>{
-          if(clip.type!=='photo' && list[i+1]?.type!=='photo') return clip;
-          const type=transition==='auto'||!list[i+1]?'none':transition;
+        if(!list.some(c=>c.type==='photo' || c._reelMood)) return;
+        const resized=list.map(c=>{
+          if(!seconds || c.type!=='photo') return c;
+          const next={...c,duration:seconds};
+          if(seconds===.15) next._reelShortPhoto=true;else delete next._reelShortPhoto;
+          return next;
+        });
+        const timed=recomputeStarts(resized.map((clip,i)=>{
+          if(clip._reelMood){
+            const boundary=PuyoReelMoods.boundary(clip._reelMood,clip,resized[i+1],i);
+            // The first live shuffle clip must meet its following movie as a cut.
+            if(reelLiveShuffleRef.current?.id===clip.id) return {...clip,_transitionToNext:{type:'none',duration:0}};
+            return {...clip,_transitionToNext:boundary};
+          }
+          if(clip.type!=='photo' && resized[i+1]?.type!=='photo') return clip;
+          const type=transition==='auto'||!resized[i+1]?'none':transition;
           const boundary=type==='jelly'
             ? {type:'fade',reelBounce:bounce,duration:bounce==='melt' ? .85 : .54}
             : {type,duration:type==='none'?0:type==='page' ? .7 : .45};
-          const next={...clip,_transitionToNext:boundary};
-          if(seconds && clip.type==='photo'){
-            next.duration=seconds;
-            if(seconds===0.15) next._reelShortPhoto=true;
-            else delete next._reelShortPhoto;
-          }
-          return next;
+          return {...clip,_transitionToNext:boundary};
         }));
         const leaks={...lightLeaksRef.current};
-        for(const clip of timed) if(clip._transitionToNext?.type==='none') delete leaks[clip.id];
-        lightLeaksRef.current=leaks;
-        setLightLeaks(leaks);
-        clipsRef.current=timed;
-        setClips(timed);
+        for(const clip of timed){
+          if(clip._reelMood || clip._transitionToNext?.type==='none') delete leaks[clip.id];
+          if(clip._reelMood && clip._transitionToNext?.type==='lightleak') leaks[clip.id]=true;
+        }
+        lightLeaksRef.current=leaks;setLightLeaks(leaks);
+        clipsRef.current=timed;setClips(timed);
         const end=Math.max(...timed.map(c=>c.timelineStart+c.duration));
-        durationRef.current=end;
-        setDuration(end);
+        durationRef.current=end;setDuration(end);
         if(seconds){bulkPhotoDurationRef.current=seconds;setBulkPhotoDuration(seconds);}
       },
       async preview(){
