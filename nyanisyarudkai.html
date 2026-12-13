@@ -21394,10 +21394,42 @@ const REDCAT_SAPO={wallZone:.5,wallLook:.2,wallTurn:3,wallTurnBare:1.5,bareCapSh
 // wallSlow・wallStop(にゃんサポだけ)：壁とのすき間がこれ(m)を切ったら横の速さを弱め、wallStop で止める
 // gachiAngle：ガチ峠のコーナーの中だけ、寄る速さの上限を進む向きの角度でも決める(速い時ほど速く寄れる。m/秒だけだとねころん坂のきついコーナーでインに届かずかすめられない)。10°はかすめ成立の実例(289km/h)の角度
 const REDCAT_LANE={held:4,rampAfter:.3,wallSlow:.8,wallStop:.2,gachiAngle:10*Math.PI/180};
+// REDCAT高速追跡だけ：方向キーを押しながら肉球を押すと、その向きへ dist(m) を time 秒で横へ移る。移り終えてから cool 秒は次を受け付けない。
+// edge：移った先が壁からこれ(m)より近くなるなら出さない(小さく振動して知らせる)。ghost：残像の残る秒数。押した肉球は離すまでドリフトに使わない
+const REDCAT_SLIDE={dist:3.6,time:.25,cool:.5,edge:1.2,ghost:.3,buzz:20};
+const redcatSlide={t:-1,dir:0,cool:0,held:false,latch:false,ghosts:[]};
+function resetRedcatSlide(){const S=redcatSlide;S.t=-1;S.dir=0;S.cool=0;S.held=false;S.latch=false;for(const g of S.ghosts)scene.remove(g.obj);S.ghosts.length=0;}
+function redcatSlideGhost(){
+  const rig=redcat.rig,model=rig?.children[0];if(!model)return;
+  const S=redcatSlide;S.ghostMat??=new THREE.MeshBasicMaterial({color:'#ff3b3b',transparent:true,opacity:.35,depthWrite:false});
+  const obj=new THREE.Group(),copy=model.clone(),mat=S.ghostMat.clone();copy.traverse(n=>{if(n.isMesh)n.material=mat;});
+  rig.updateWorldMatrix(true,false);obj.matrixAutoUpdate=false;obj.matrix.copy(rig.matrixWorld);obj.add(copy);scene.add(obj);S.ghosts.push({obj,mat,age:0});
+}
+// 戻り値 d：この1コマで横へずらす量(m)。steer：false の間は方向キーを操舵へ渡さない。paw：false の間は肉球をドリフトへ渡さない
+function redcatSlideStep(dt,digital,analog,braking,held,free){
+  const S=redcatSlide,C=REDCAT_SLIDE,press=held&&!S.held;S.held=held;if(!held)S.latch=false;
+  for(let i=S.ghosts.length-1;i>=0;i--){const g=S.ghosts[i];g.age+=dt;g.mat.opacity=.35*Math.max(0,1-g.age/C.ghost);if(g.age>=C.ghost){scene.remove(g.obj);g.mat.dispose();S.ghosts.splice(i,1);}}
+  if(!chaseRedOn()||!free){if(S.t>=0){S.t=-1;S.cool=C.cool;}return{d:0,steer:true,paw:!S.latch};}
+  S.cool=Math.max(0,S.cool-dt);let d=0;
+  if(S.t>=0){
+    const e=x=>x*x*(3-2*x),t0=S.t;S.t=Math.min(1,S.t+dt/C.time);d=(e(S.t)-e(t0))*C.dist*S.dir;
+    if(t0<.5&&S.t>=.5)redcatSlideGhost();
+    if(S.t>=1){S.t=-1;S.cool=C.cool;}
+  }else if(press&&!braking&&S.cool<=0){
+    const dir=Math.sign(digital)||(Math.abs(analog)>.5?Math.sign(analog):0);
+    if(dir){
+      S.latch=true;const w=roadWallsAt(s),to=lateral+dir*C.dist;
+      if(dir<0?to>=w.left+C.edge:to<=w.right-C.edge){S.t=0;S.dir=dir;redcatSlideGhost();playSfx('redcatGraze');if(navigator.vibrate)navigator.vibrate(C.buzz);}
+      else if(navigator.vibrate)navigator.vibrate([8,40,8]);
+    }
+  }
+  return{d,steer:S.t<0,paw:!S.latch};
+}
 function redcatSapoActive(){return redcatDrivingActive()&&driveMode==='nyanSapo';}
 function specialCatScope(model){return model==='redcat'||model==='suberi'||model==='slime'?model:null;}
 function resetRedcatSteerInput(){redcat.skimIntent=null;redcat.steerSign=0;redcat.steerHeld=0;redcat.turnRate=0;redcat.steerHeading=redcat.velocityHeading;redcat.laneBlend=0;redcat.counterAge=Infinity;redcat.counterDirection=0;redcat.lastInputDirection=0;redcat.inputIdle=Infinity;redcat.steerBlend=0;redcat.pawHandoffActive=false;redcat.cornerSteering=false;redcat.cornerFreeRoll=false;redcat.cornerPeakBend=0;redcat.cornerExitPhase=false;redcat.cornerQuiet=0;redcat.cornerTrim=false;redcat.cornerTrimDirection=0;redcat.cornerTrimHeld=0;redcat.laneInput=0;redcat.exitAlignWeight=0;redcat.exitAlignAllowance=0;redcat.exitRoadActive=false;redcat.exitTravelActive=false;redcat.cornerReturnAge=Infinity;redcat.unwindAge=Infinity;redcat.unwindRate=0;redcat.curvatureMean=0;redcat.pawEase=1;}
 function resetRedcatDrive(){
+  resetRedcatSlide();
   resetRedcatContactWaterFeedback();
   Object.assign(redcatHover,{lastSpeed:null,phase:0,pitch:0,lean:0,surge:0,lightHeading:null});
   if(redcatHover.wake)redcatHover.wake.visible=false;
@@ -27867,7 +27899,10 @@ function tick(dt,renderDt=dt){
   const cushionHop=suberiActive()&&roadHop.t>=0&&roadHop.hop?.cushion;
   if(skyPoyoRebounding()){outwardVelocity=0;const impulse=suberiActive()?suberiBounce.v:skyRun.impulse;if(!cushionHop&&eff*impulse<0)lineRate*=.15;}
   if(redcatDriving){
-    stepRedcatSteering(dt,keyboardSteer()+steerBtnInput,isBraking,input.drift||input.driftPressed,redcatFree,joyActive?joyVec.x:0);
+    // REDCAT高速追跡の肉球スライド(方向キー＋肉球で横へ3.6m)。動いている間は方向キー、押した肉球は離すまで操舵へ渡さない
+    const rcSteer=keyboardSteer()+steerBtnInput,rcHeld=input.drift||input.driftPressed,rcSlide=redcatSlideStep(dt,rcSteer,joyActive?joyVec.x:0,isBraking,rcHeld,redcatFree);
+    stepRedcatSteering(dt,rcSlide.steer?rcSteer:0,isBraking,rcSlide.paw&&rcHeld,redcatFree,rcSlide.steer&&joyActive?joyVec.x:0);
+    if(rcSlide.d)lateral+=rcSlide.d;
     // C114: 湾岸777の横風(REDCATは横位置を直接ずらす)
     if(currentKey==='bay777'&&redcatFree)lateral+=fBay777Wind()*dt;
   }else if(lineMode){
