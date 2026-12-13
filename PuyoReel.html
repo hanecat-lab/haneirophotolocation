@@ -529,9 +529,12 @@ html:has(#fullPreview[open]){overflow:hidden;overscroll-behavior:none}
 <button id="editShuffleMotion" aria-haspopup="dialog">動きを試す・変更</button>
 </div>
 </fieldset>
-<label id="timing" class="setting" hidden>写真1枚の長さ
+<label id="timing" class="setting" hidden>
+<span><span id="timingLabel">1画面の表示時間</span><small id="timingHint" hidden><br>高速時はカット切替</small></span>
 <select id="seconds">
 <option value="">おまかせ</option>
+<option value="0.15">0.15秒</option>
+<option value="0.3">0.3秒</option>
 <option value="0.5">0.5秒</option>
 <option value="1">1秒</option>
 <option value="1.5">1.5秒</option>
@@ -865,11 +868,13 @@ function openFrame(name){
   return el;
 }
 let mode='collage';
+const durationLabels={collage:'1画面の表示時間',slideshow:'写真1枚の長さ',shuffle:'入れ替え間隔'};
 function setMode(next){
   mode=next;
   syncDesignBar();
   $('shuffleSettings').hidden=mode!=='shuffle';
-  $('timing').hidden=mode!=='slideshow';
+  $('timingLabel').textContent=durationLabels[mode];
+  $('timing').hidden=mode==='shuffle';
   for(const item of $('modes').children) item.setAttribute('aria-pressed',item.id===mode);
 }
 for(const button of $('modes').children){
@@ -1036,17 +1041,36 @@ async function prepareStill(scene,reel=preview){
 function slideHasFrame(reel){
   return (reel.style.id!=='auto'||reel.style.edited) && !!(reel.style.frame||reel.style.radius);
 }
-async function arrange(reel,previousOrder){
-  const {files,mode,variant}=reel;
-  if(mode==='shuffle') return arrangeShuffle(reel,previousOrder);
-  function rotate(items){
-    if(!items.length) return items;
-    const offset=variant%items.length;
-    return items.slice(offset).concat(items.slice(0,offset));
+// Keep the source array and its crop IDs stable. Each edit records the exact
+// permutation so changing a setting or opening a draft never rolls it again.
+function shuffledOrder(items){
+  const next=items.slice();
+  for(let i=next.length-1;i>0;i--){
+    const j=Math.floor(Math.random()*(i+1));
+    [next[i],next[j]]=[next[j],next[i]];
   }
+  if(next.length>1 && next.every((id,i)=>id===items[i])) [next[0],next[1]]=[next[1],next[0]];
+  return next;
+}
+function nextSourceOrder(reel){
+  const order=reel.sourceOrder||reel.files.map((_,i)=>i);
+  if(reel.mode!=='collage') return shuffledOrder(order);
+  // Collage interleaves finished cards and movies. Shuffle each queue separately
+  // so moving just a video cannot leave the photo combinations unchanged.
+  const photos=shuffledOrder(order.filter(i=>!video(reel.files[i])));
+  const movies=shuffledOrder(order.filter(i=>video(reel.files[i])));
+  return (reel.variant+1)%2 ? movies.concat(photos) : photos.concat(movies);
+}
+function orderedFiles(reel){
+  return reel.sourceOrder ? reel.sourceOrder.map(i=>reel.files[i]) : reel.files;
+}
+async function arrange(reel,previousOrder){
+  const {mode,variant}=reel;
+  if(mode==='shuffle') return arrangeShuffle(reel,previousOrder);
+  const files=orderedFiles(reel);
   // Keep stills and movies together in the original timeline for a slideshow.
   if(mode==='slideshow'){
-    const list=rotate(files).slice();
+    const list=files.slice();
     for(const [index,file] of list.entries()){
       if(video(file)) continue;
       const photoId=reel.photoIds.get(file);
@@ -1058,7 +1082,7 @@ async function arrange(reel,previousOrder){
     }
     return list;
   }
-  const photos=rotate(files.filter(f=>!video(f))), movies=rotate(files.filter(video));
+  const photos=files.filter(f=>!video(f)), movies=files.filter(video);
   if(!photos.length) return movies;
   const requested=layoutColumns(reel.style,reel.grid);
   const capacity=requested?totalCells(requested):4;
@@ -1149,11 +1173,15 @@ async function applyLook(reel=preview,resolvedLook){
   if(!name) throw Error('雰囲気を適用できませんでした');
   return name;
 }
+const quickCut=seconds=>mode!=='shuffle' && [0.15,0.3].includes(Number(seconds));
 function applyTiming(reel=preview){
   if(reel.mode==='shuffle') return;
   const {transition,bounce}=reel.style;
-  if(transition!=='auto' || (reel.mode==='slideshow' && $('seconds').value)){
-    studio(reel).setSlideSeconds(Number($('seconds').value),transition,bounce);
+  const seconds=Number($('seconds').value);
+  $('timingHint').hidden=!quickCut(seconds);
+  if(transition!=='auto' || seconds){
+    // Overlapping short stills would advance the next scene before its chosen time.
+    studio(reel).setSlideSeconds(seconds,quickCut(seconds)?'none':transition,bounce);
   }
 }
 async function showLook(reel=preview){
@@ -1218,12 +1246,10 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
     setBusy(false);
   }
 };
-async function generate(editedFiles=null,snapshot=null){
+async function generate(editedFiles=null,snapshot=null,newOrder=null){
   if($('pick').disabled) return;
   if(editedFiles){
     files=editedFiles;
-    // The slideshow selection is already presented in playback order.
-    if(mode==='slideshow') variant=0;
   }
   const sameFiles=preview?.files===files;
   const keepSelection=sameFiles || !!editedFiles;
@@ -1244,6 +1270,7 @@ async function generate(editedFiles=null,snapshot=null){
   }
   const reel={
     files,mode,variant,style:design,grid:gridKey,stillScenes:[],frame:pendingEditor,
+    sourceOrder:snapshot ? snapshot.sourceOrder : newOrder || (sameFiles && preview.mode===mode ? preview.sourceOrder : null),
     videoRange:snapshot?.videoRange || (keepSelection ? preview.videoRange : 'start'),
     photoFrame:keepSelection ? preview.photoFrame : null,
     photoIds,nextId,positions,thumbnails,
@@ -1274,7 +1301,8 @@ async function generate(editedFiles=null,snapshot=null){
     reel.shuffleClipId=reel.shuffle?clipIds[0]:null;
     for(const scene of reel.stillScenes) scene.clipId=clipIds[scene.index];
     $('status').textContent='プレビューを仕上げています…';
-    await applyLook(reel,snapshot?.resolvedLook);
+    const keepLook=sameFiles && mode===preview.mode && design.id===preview.style.id && $('look').value===currentEdit?.look;
+    await applyLook(reel,snapshot?.resolvedLook || (keepLook ? currentEdit.resolvedLook : undefined));
     if(mode!=='shuffle'){
       const ranges=new Map();
       list.forEach((file,index)=>{
@@ -1293,6 +1321,7 @@ async function generate(editedFiles=null,snapshot=null){
     preview=reel;
     $('mediaCount').textContent=mediaSummary(files)+'  ›';
     $('videoRangeSetting').hidden=!studio().canChooseVideoRange();
+    $('timing').hidden=mode==='shuffle' || !reel.stillScenes.length;
     $('videoRange').value=reel.videoRange;
     $('crop').hidden=!reel.shuffleClipId && !reel.stillScenes.length;
     $('welcome').hidden=true;
@@ -1484,7 +1513,7 @@ $('media').onchange=e=>{
 $('again').onclick=()=>{
   variant++;
   if(preview?.shuffle) refreshShufflePreview(true);
-  else generate();
+  else generate(null,null,nextSourceOrder(preview));
 };
 const mediaSheet=$('mediaSheet');
 const mediaGrid=$('mediaGrid');
@@ -1562,8 +1591,7 @@ function appendMedia(files,added){
 }
 $('manageMedia').onclick=()=>{
   studio().stop(false);
-  const offset=mode==='slideshow' ? variant%files.length : 0;
-  appendMedia(files.slice(offset).concat(files.slice(0,offset)),false);
+  appendMedia(orderedFiles(preview),false);
   mediaSheet.showModal();
   mediaSheet.scrollTop=0;
 };
@@ -2079,7 +2107,7 @@ function updateDesignSample(play=false){
   for(const b of $('styleList').children) b.setAttribute('aria-pressed',b.dataset.style===draft.id);
   for(const b of $('gridList').children) b.setAttribute('aria-pressed',b.dataset.grid===draftGrid);
   $('styleName').textContent=draft.name+(draft.edited?' ＊':'');
-  const effect=optionName('styleTransition',draft[transitionKey()]);
+  const effect=quickCut(draft.seconds)?'短い間隔のためカットで切替':optionName('styleTransition',draft[transitionKey()]);
   $('styleNote').textContent=effect+' ・ '+(draft[styleTimeKey()]?draft[styleTimeKey()]+'秒':'長さ自動');
   $('favoriteStyle').textContent=favorites.has(draft.id)?'★ お気に入り':'☆ お気に入り';
   $('favoriteStyle').setAttribute('aria-pressed',favorites.has(draft.id));
@@ -2110,7 +2138,7 @@ function openDesign(gridOnly){
   category='おすすめ';
   $('styleFilter').replaceChildren(...Array.from($('filter').options,o=>o.cloneNode(true)));
   $('styleTime').replaceChildren(...Array.from($(mode==='shuffle'?'shuffleInterval':'seconds').options,o=>o.cloneNode(true)));
-  $('durationLabel').firstChild.textContent=mode==='shuffle'?'入れ替え間隔':'表示時間';
+  $('durationLabel').firstChild.textContent=durationLabels[mode];
   $('styleTransition').replaceChildren(...(mode==='shuffle'?Array.from(shuffleMotion.options,o=>o.cloneNode(true)):
     Object.entries(sceneTransitions).map(([k,v])=>new Option(v,k))));
   $('gridSection').hidden=mode==='slideshow';
@@ -2332,6 +2360,7 @@ async function sampleDesign(play,out=$('styleSample')){
     if(token!==sampleToken) return;
     const time=play?Math.min(sampleSeconds,(now-start)/1000):0;
     if(drawMotion) drawMotion(time);
+    else if(quickCut(style.seconds)) ctx.drawImage(Math.floor(time/Number(style.seconds))%2?b:a,0,0);
     else{
       const p=Math.min(1,Math.max(0,(time%1.5-.36)/.74)),pulse=Math.sin(Math.PI*p);
       const from=time<1.5?a:b,to=time<1.5?b:a,w=out.width,h=out.height;
@@ -2442,6 +2471,7 @@ function takeReelSnapshot(){
     if(ranges?.size) highlights.push([i,[...ranges]]);
   });
   return {...reelSettings(),files:sources,variant:preview.variant,positions,highlights,
+    sourceOrder:preview.sourceOrder,
     shuffleOrder:preview.shufflePhotos?.map(f=>indexes.get(f))||[],slotSeed:preview.slotSeed,
     videoRange:preview.videoRange,resolvedLook:studio().currentLook?.()};
 }
@@ -2507,6 +2537,13 @@ async function restoreReel(target,action){
     loadSettings(target);
     files=target.files;
     variant=target.variant;
+    // Upgrade older drafts that only stored a rotation count.
+    if(action==='resume' && mode!=='shuffle' && variant && !('sourceOrder' in target)){
+      const ids=files.map((_,i)=>i);
+      const legacy=list=>list.map((_,i)=>list[(i+variant)%list.length]);
+      target.sourceOrder=mode==='slideshow'?legacy(ids):
+        legacy(ids.filter(i=>!video(files[i]))).concat(legacy(ids.filter(i=>video(files[i]))));
+    }
     for(const [i,ranges] of target.highlights||[]){
       // The live studio holds this same Map. Preserve its cache on undo and redo.
       if(!videoHighlights.has(files[i])) videoHighlights.set(files[i],new Map(ranges));

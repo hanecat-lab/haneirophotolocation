@@ -9252,7 +9252,7 @@ function vlogCutPlan(clips,texts,clipId,start,end,makeId=()=>`cut-${Date.now()}-
   if(!outgoing) delete back._transitionToNext;
   let cursor=0;
   let next=[...clips.slice(0,index),front,back,...clips.slice(index+1)].map((c,i,arr)=>{
-    const safeDuration=Math.max(0.3,Number(c.duration)||0.3),item={...c,duration:safeDuration,timelineStart:cursor};
+    const safeDuration=vlogSafeClipDuration(c),item={...c,duration:safeDuration,timelineStart:cursor};
     const overlap=i<arr.length-1 && c._transitionToNext&&c._transitionToNext.type!=='none'?(c._transitionToNext.duration||0.5):0;
     cursor+=overlap>0?Math.max(0.1,safeDuration-overlap):safeDuration;
     return item;
@@ -9366,10 +9366,17 @@ function recomputeTextsForTransition(oldClips, newClips, oldTexts){
   });
 }
 
+// Preserve PuyoReel's shortest stills through saves, restores and timeline edits.
+// All ordinary Studio clips and all videos retain the existing 0.3s minimum.
+function vlogSafeClipDuration(clip){
+  const value=Number(clip?.duration);
+  if(clip?.type==='photo' && clip._reelShortPhoto && value===0.15) return value;
+  return Number.isFinite(value) ? Math.max(0.3,value) : 0.3;
+}
 function materialTimelineEnd(items){
   let start=0,end=0;
   items.forEach((clip,i)=>{
-    const length=Math.max(0.3,clip.duration||0.3);
+    const length=vlogSafeClipDuration(clip);
     end=start+length;
     const transition=clip._transitionToNext;
     start+=i<items.length-1 && transition && transition.type!=='none'
@@ -17192,7 +17199,8 @@ function App(){
     }else job.stats.wakeLock='unavailable';
     // 1コマずつ書き出す方式は実時間に依存しないので、画面が隠れたら止めずに待ち、戻ったら続きから再開する。
     // 実時間で録る方式（古い端末向け）は待てないので、今までどおり止める。
-    const exportUsesFrameEngine=EXPORT_FRAME_ENGINE && typeof VideoEncoder==='function' && typeof VideoFrame==='function';
+    let exportUsesFrameEngine=EXPORT_FRAME_ENGINE && typeof VideoEncoder==='function' && typeof VideoFrame==='function';
+    job.frameEngine=exportUsesFrameEngine;
     const onExportVisibility=()=>{
       if(job.cancelled || exportJobRef.current!==job) return;
       if(exportUsesFrameEngine){
@@ -17426,7 +17434,26 @@ function App(){
       // 30fpsを要求し続けるより、24fpsを一定に保つ方を優先する。
       const exportFps=exportProfile.fps||30;
       job.stats.exportFps=exportFps;
-      if(EXPORT_FRAME_ENGINE && typeof VideoEncoder==='function' && typeof VideoFrame==='function'){
+      const needsAudio=hasAudioInput || !!(bgm?.currentSrc || bgm?.src) || mediaItems.some(c=>c.type!=='photo');
+      // Real-time capture can miss an entire 150ms still on a busy device.
+      // Opt short reels into the existing frame encoder only if all required
+      // codecs and modules are available, otherwise keep real-time capture.
+      if(!exportUsesFrameEngine && reelMode && items.some(c=>c.type==='photo' && c.duration<=0.3)
+          && typeof VideoEncoder==='function' && typeof VideoFrame==='function'){
+        try{
+          const avc=await VideoEncoder.isConfigSupported({codec:'avc1.42001f',width:canvas.width,height:canvas.height,
+            bitrate:exportProfile.videoBitrate,framerate:exportFps,avc:{format:'avc'}});
+          const audioOK=!needsAudio || (typeof AudioEncoder==='function' && typeof AudioData==='function'
+            && (window.OfflineAudioContext || window.webkitOfflineAudioContext)
+            && (await AudioEncoder.isConfigSupported({codec:'mp4a.40.2',sampleRate:48000,numberOfChannels:2,
+              bitrate:exportProfile.audioBitrate||128000})).supported);
+          if(avc.supported && audioOK){
+            await Promise.all([import('https://esm.sh/mp4-muxer@5.1.3'),import('https://esm.sh/mp4box@0.5.2')]);
+            job.frameEngine=exportUsesFrameEngine=true;
+          }
+        }catch{}
+      }
+      if(exportUsesFrameEngine){
         // なめらか書き出し: 1コマずつ素材の位置を合わせて描き、時刻付きでエンコードする（実時間の録画を使わない）。
         job.stats.engine='frame';
         await vlogLoadSnapshotImages(items);
@@ -17460,7 +17487,6 @@ function App(){
         const Offline=window.OfflineAudioContext||window.webkitOfflineAudioContext;
         const canAudio=typeof AudioEncoder==='function' && typeof AudioData==='function' && !!Offline;
         // 写真だけでBGMもない作品には無音のAACトラックを生成しない。
-        const needsAudio=reelMode || hasAudioInput || !!(bgm?.currentSrc || bgm?.src) || mediaItems.some(c=>c.type!=='photo');
         if(needsAudio && !canAudio) recordExportEvent('frame-audio-unavailable',null,{});
         if(needsAudio && canAudio){
           // 動画ファイルの音: mp4box で取り出して AudioDecoder でデコードする（iPhone の decodeAudioData は .mov を読めない）。
@@ -19786,13 +19812,13 @@ function App(){
     catch{ setCameraError('削除できませんでした。'); }
   };
 
-const vlogSafeClipDuration=c=>{ const rawDur=Number(c?.duration); return Math.max(0.3, Number.isFinite(rawDur) && rawDur>0 ? rawDur : 0.3); };
 // つながりの長さは、前後の素材の短いほうの1/3まで（どの素材も前後のつながりを除いて1/3は映る）。
 // 選んだ長さは requested に残し、素材を長く戻したら自動で戻す。
 const vlogFitTransition=(trans,from,to)=>{
   if(!trans || trans.type==='none' || !to) return trans;
   const requested=Number(trans.requested ?? trans.duration) || 0.5;
-  const cap=Math.max(0.1, Math.floor(Math.min(vlogSafeClipDuration(from),vlogSafeClipDuration(to))/3*10)/10);
+  const shorter=Math.min(vlogSafeClipDuration(from),vlogSafeClipDuration(to));
+  const cap=shorter<0.3 ? 0.05 : Math.max(0.1,Math.floor(shorter/3*10)/10);
   const duration=Math.min(requested,cap);
   return (trans.duration===duration && trans.requested===requested) ? trans : {...trans,duration,requested};
 };
@@ -25155,8 +25181,13 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           const boundary=type==='jelly'
             ? {type:'fade',reelBounce:bounce,duration:bounce==='melt' ? .85 : .54}
             : {type,duration:type==='none'?0:type==='page' ? .7 : .45};
-          return {...clip,duration:seconds && clip.type==='photo'?seconds:clip.duration,
-            _transitionToNext:boundary};
+          const next={...clip,_transitionToNext:boundary};
+          if(seconds && clip.type==='photo'){
+            next.duration=seconds;
+            if(seconds===0.15) next._reelShortPhoto=true;
+            else delete next._reelShortPhoto;
+          }
+          return next;
         }));
         const leaks={...lightLeaksRef.current};
         for(const clip of timed) if(clip._transitionToNext?.type==='none') delete leaks[clip.id];
@@ -25599,14 +25630,14 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           React.createElement('div', {className:'text-sm text-white/70 mb-3'}, exportStatus==='preparing'?'素材を準備しています':exportStatus==='verifying'?'完成した動画を確認しています':`書き出し中 ${exportProgress}%${exportEta?`（${exportEta}）`:''}`),
           exportMessage && React.createElement('div',{className:'text-xs text-white/60 mb-2','aria-live':'polite'},exportMessage),
           React.createElement('div',{className:'text-sm font-bold text-amber-100 mb-3'},
-            EXPORT_FRAME_ENGINE && typeof VideoEncoder==='function' && typeof VideoFrame==='function'
+            exportJobRef.current?.frameEngine
               ? 'なめらか書き出し中です。動画の長さの1〜2倍ほど時間がかかります。書き出し中は音が鳴りませんが、完成後にこの画面で試聴できます。画面を開いたままにしてください（自動消灯を防止します。端末が許可した場合）。'
               : '書き出し中はこの画面を開いたままにしてください。画面の自動消灯を防止します（端末が許可した場合）。'),
           React.createElement('div',{role:'note','data-paper-preserve':true,
             style:{fontSize:'13px',fontWeight:700,lineHeight:1.5,padding:'8px 12px',marginBottom:'12px',borderRadius:'12px',background:'#FBEFC9',color:'#6B4A00',border:'1px solid #D9B85C'}},
             vlogIsMobileDevice()
               ? '⚠ スマホでは、アプリを切り替えたり画面を消したりすると書き出しが止まります。終わるまでこの画面を開いたままにしてください'
-              : EXPORT_FRAME_ENGINE && typeof VideoEncoder==='function' && typeof VideoFrame==='function'
+              : exportJobRef.current?.frameEngine
               ? '⚠ タブやアプリを切り替えると一時停止します。この画面に戻ると続きから再開します'
               : '⚠ 書き出しが終わるまで、タブやアプリを切り替えないでください（切り替えると止まります）'),
           React.createElement('progress', {value:exportProgress, max:100, className:'w-full h-2 mb-5', 'aria-label':'書き出しの進行状況'}),
