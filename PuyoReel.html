@@ -157,6 +157,14 @@ select{min-width:0;max-width:74%;font-size:15px}
 fieldset{padding:0;border:0;margin:0;min-width:0}
 .row button{width:auto;margin:0;padding:8px 13px;font-size:13px;color:#1351a1}
 #currentShuffleMotion{display:block;font-weight:500}
+.shuffle-choice{display:flex;gap:4px;flex-shrink:0}
+.shuffle-choice label{position:relative;display:grid;place-items:center;min-height:44px;min-width:44px;padding:0 9px;
+  border-radius:16px;background:#ffffff96;color:#154b88;font-size:13px;cursor:pointer}
+.shuffle-choice input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+.shuffle-choice label:has(:checked){background:linear-gradient(140deg,#167cd2,#2458be);color:white}
+.shuffle-choice label:has(:focus-visible){outline:3px solid #194bc2;outline-offset:2px}
+#shuffleHint{font-size:12px;margin:-3px 0 12px;text-align:left}
+@media(max-width:365px){#shuffleSettings .setting{font-size:14px}.shuffle-choice label{padding:0 6px}}
 #editShuffleMotion{width:auto;margin:0;padding:8px 13px;min-height:44px;font-size:13px}
 #shuffleMotionSheet .setting{margin:8px 0;padding-bottom:8px}
 #shuffleMotionCanvas{height:min(37dvh,340px);width:auto}
@@ -445,6 +453,8 @@ iframe.open{top:44px;height:calc(100% - 44px)}
 </select></label>
 <label class="setting">入れ替え間隔
 <select id="shuffleInterval">
+<option value="0.15">0.15秒</option>
+<option value="0.3">0.3秒</option>
 <option value="0.5">0.5秒</option>
 <option value="1" selected>1秒</option>
 <option value="1.5">1.5秒</option>
@@ -456,6 +466,24 @@ iframe.open{top:44px;height:calc(100% - 44px)}
 <option value="time">時系列順</option>
 <option value="random">ランダム</option>
 </select></label>
+<form id="shuffleChoices" autocomplete="off">
+<div class="setting">
+<span id="slotLabel">枠の順番</span>
+<div class="shuffle-choice" role="radiogroup" aria-labelledby="slotLabel">
+<label><input type="radio" name="slotOrder" value="sequential" checked>順番</label>
+<label><input type="radio" name="slotOrder" value="random">ランダム</label>
+</div>
+</div>
+<div class="setting">
+<span id="batchLabel">1回に変わる枚数</span>
+<div class="shuffle-choice" role="radiogroup" aria-labelledby="batchLabel" aria-describedby="shuffleHint">
+<label><input type="radio" name="batchSize" value="1" checked>1枚</label>
+<label><input type="radio" name="batchSize" value="2">2枚</label>
+<label><input type="radio" name="batchSize" value="3">3枚</label>
+</div>
+</div>
+<small id="shuffleHint" role="status" hidden></small>
+</form>
 <div class="setting">
 <span>トランジション<small id="currentShuffleMotion"></small></span>
 <button id="editShuffleMotion" aria-haspopup="dialog">動きを試す・変更</button>
@@ -728,7 +756,24 @@ document.addEventListener('click',event=>{
 },true);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 let files=[], variant=0, preview, animation, pendingEditor;
-const shuffleSettings=[...$('shuffleSettings').querySelectorAll('select')];
+const {slotOrder,batchSize}=$('shuffleChoices').elements;
+const shuffleSettings=[$('shuffleCount'),$('shuffleInterval'),$('shuffleOrder'),slotOrder,batchSize];
+function loadShuffleSettings(values){
+  // Older drafts only stored the three selects.
+  shuffleSettings.forEach((control,i)=>{control.value=values[i]??(control===slotOrder?'sequential':'1');});
+}
+function syncShuffleChoices(){
+  if(!preview?.shuffle) return;
+  const actual=preview.shuffle.batchSize;
+  const requested=Number(batchSize.value);
+  $('shuffleHint').hidden=actual===requested;
+  $('shuffleHint').textContent=actual===requested?'':actual>requested
+    ?'写真がすべて表示されているため、2枠の写真を交換します。'
+    :'表示枠に合わせて、今回は'+actual+'枚ずつ入れ替えます。';
+  const fixedPhotos=$('shuffleOrder').value==='time';
+  $('again').hidden=fixedPhotos && slotOrder.value!=='random';
+  $('again').textContent=fixedPhotos?'枠順を変える':'順番を変える';
+}
 const shuffleMotion=$('shuffleMotion');
 const shuffleMotionSheet=$('shuffleMotionSheet');
 let appliedShuffleMotion=shuffleMotion.value;
@@ -856,15 +901,14 @@ function updateLiveShuffle(reel,shuffle,positions,duration){
   reel.shuffleDirty=true;
   reel.recordedShuffle=null;
 }
-async function shuffleSelection(reel,fitCount=false,previousOrder=null){
+async function shuffleSelection(reel,previousOrder=null,reroll=false){
   const photos=reel.files.filter(file=>!video(file));
   const requestedCount=reel.grid==='auto'?Number($('shuffleCount').value):totalCells(grids[reel.grid][1]);
-  const count=fitCount || reel.grid!=='auto' ? Math.min(requestedCount,photos.length) : requestedCount;
-  if(photos.length<count) throw Error('写真を'+count+'枚以上選ぶか、表示枚数を減らしてください');
+  const count=Math.min(requestedCount,photos.length);
   if(previousOrder?.length===photos.length){
     photos.splice(0,photos.length,...previousOrder.map(i=>reel.files[i]));
   }else if($('shuffleOrder').value==='random'){
-    if(fitCount && preview?.shuffle && preview.photoFrame===reel.photoFrame){
+    if(!reroll && preview?.shuffle && preview.photoFrame===reel.photoFrame && preview.shuffleSettings[2]==='random'){
       // Editing the selection should not reroll the retained photos.
       const remaining=new Set(photos);
       const kept=preview.shufflePhotos.filter(file=>remaining.delete(file));
@@ -889,38 +933,42 @@ async function shuffleSelection(reel,fitCount=false,previousOrder=null){
   }
   const options={
     style:reelStyle(reel,count),count,interval:Number($('shuffleInterval').value),motion:appliedShuffleMotion,
+    slotOrder:slotOrder.value,batchSize:Number(batchSize.value),slotSeed:reroll?undefined:reel.slotSeed,
     photoIds:photos.map(file=>reel.photoIds.get(file))
   };
   return {photos,options};
 }
-async function refreshShufflePreview(){
+async function refreshShufflePreview(reroll=false){
   if($('pick').disabled) return;
   const reel=preview;
   setBusy(true);
   try{
     studio().stop();
-    const {photos,options}=await shuffleSelection(reel);
+    const {photos,options}=await shuffleSelection(reel,null,reroll);
     const shuffle=await reel.shuffle.reconfigure(photos,options);
     updateLiveShuffle(reel,shuffle,reel.positions,shuffle.duration===reel.shuffle.duration?undefined:shuffle.duration);
     reel.shuffle=shuffle;
+    reel.slotSeed=shuffle.slotSeed;
     reel.shufflePhotos=photos;
+    $('shuffleCount').value=String(options.count);
     reel.shuffleSettings=shuffleSettings.map(select=>select.value);
     reel.variant=variant;
-    $('again').hidden=$('shuffleOrder').value==='time';
+    syncShuffleChoices();
     $('status').textContent='シャッフルをプレビューに反映しました';
     recordEdit('shuffle');
   }catch(error){
-    shuffleSettings.forEach((select,index)=>{select.value=reel.shuffleSettings[index];});
+    loadShuffleSettings(reel.shuffleSettings);
     variant=reel.variant;
     $('status').textContent='シャッフルを変更できませんでした。'+error.message;
   }finally{setBusy(false);}
 }
 async function arrangeShuffle(reel,previousOrder){
   reel.photoFrame ??= openFrame('PuyoCollage');
-  const {photos,options}=await shuffleSelection(reel,true,previousOrder);
+  const {photos,options}=await shuffleSelection(reel,previousOrder);
   reel.shuffleSettings[0]=String(options.count);
   await waitFor(()=>reel.photoFrame.contentWindow.prepareReelShuffle);
   reel.shuffle=await reel.photoFrame.contentWindow.prepareReelShuffle(photos,options,message=>{ $('status').textContent=message; });
+  reel.slotSeed=reel.shuffle.slotSeed;
   reel.shufflePhotos=photos;
   reel.liveCanvas=document.createElement('canvas');
   reel.liveCanvas.width=540;
@@ -1107,6 +1155,7 @@ async function generate(editedFiles=null,snapshot=null){
     photoFrame:keepSelection ? preview.photoFrame : null,
     photoIds,nextId,positions,thumbnails,
     shuffleSettings:shuffleSettings.map(select=>select.value),
+    slotSeed:snapshot?.slotSeed??(keepSelection?preview.slotSeed:undefined),
     seconds:$('seconds').value
   };
   if(snapshot) reel.positions=snapshotPositions(snapshot,reel);
@@ -1159,8 +1208,9 @@ async function generate(editedFiles=null,snapshot=null){
     $('result').hidden=false;
     if(reel.shuffle) $('shuffleCount').value=reel.shuffleSettings[0];
     syncDesignBar();
-    $('again').hidden=files.length<2 || (mode==='shuffle' && $('shuffleOrder').value==='time');
+    $('again').hidden=files.length<2;
     $('again').textContent=mode!=='collage'?'順番を変える':'別の組み合わせ';
+    syncShuffleChoices();
     $('pick').textContent='素材を選び直す';
     lastDraw=-Infinity;
     animation=requestAnimationFrame(mirror);
@@ -1172,7 +1222,7 @@ async function generate(editedFiles=null,snapshot=null){
       files=preview.files;
       variant=preview.variant;
       setMode(preview.mode);
-      shuffleSettings.forEach((select,index)=>{select.value=preview.shuffleSettings[index];});
+      loadShuffleSettings(preview.shuffleSettings);
       $('seconds').value=preview.seconds;
     }
     $('status').textContent='作成できませんでした。'+error.message+(preview?' 前のプレビューを表示しています。':'');
@@ -1340,7 +1390,7 @@ $('media').onchange=e=>{
 };
 $('again').onclick=()=>{
   variant++;
-  if(preview?.shuffle) refreshShufflePreview();
+  if(preview?.shuffle) refreshShufflePreview(true);
   else generate();
 };
 const mediaSheet=$('mediaSheet');
@@ -1863,6 +1913,8 @@ function setDesignValues(style,key){
   $('seconds').value=style.seconds;
   $('shuffleInterval').value=style.interval;
   $('shuffleOrder').value=style.order||'time';
+  slotOrder.value=style.slotOrder||'sequential';
+  batchSize.value=String(style.batchSize||1);
   const cols=layoutColumns(style,key);
   $('shuffleCount').value=String(Math.max(2,key==='auto' && style.count || (cols?totalCells(cols):3)));
   shuffleMotion.value=appliedShuffleMotion=style.motion;
@@ -1945,6 +1997,7 @@ function updateDesignSample(play=false){
 }
 function currentDesignDraft(){
   const value={...design,look:$('look').value,filter:$('filter').value,seconds:$('seconds').value,
+    slotOrder:slotOrder.value,batchSize:Number(batchSize.value),
     interval:$('shuffleInterval').value,order:$('shuffleOrder').value,motion:appliedShuffleMotion};
   if(mode==='shuffle' && gridKey==='auto') value.count=Number($('shuffleCount').value);
   return value;
@@ -2150,7 +2203,7 @@ async function sampleDesign(play,out=$('styleSample')){
     return;
   }
   paintStyle(a,style,cols,0);paintStyle(b,style,cols,1);
-  let drawMotion=null;
+  let drawMotion=null,sampleSeconds=3;
   if(photos.length){
     try{
       preview.photoFrame??=openFrame('PuyoCollage');
@@ -2161,8 +2214,11 @@ async function sampleDesign(play,out=$('styleSample')){
       const ids=photos.map(file=>preview.photoIds.get(file));
       const positions=samplePositions(preview,style);
       if(mode==='shuffle'){
-        const motion=await engine.prepareReelShuffle(photos,{count:n,interval:1,motion:style.motion,style:options,photoIds:ids});
-        drawMotion=t=>motion.drawSample(out,t%motion.sampleDuration,positions);
+        const motion=await engine.prepareReelShuffle(photos,{count:n,interval:Number(style.interval),motion:style.motion,
+          style:options,photoIds:ids,slotOrder:style.slotOrder,batchSize:style.batchSize,slotSeed:preview.slotSeed});
+        // Include a complete first transition even with a three-second interval.
+        sampleSeconds=Math.max(3,(Number(style.interval)||1)+1);
+        drawMotion=t=>motion.drawSample(out,t,positions);
       }else{
         const still=await engine.prepareReelStill(photos.slice(0,n),0,ids.slice(0,n),options);
         still.draw(a,positions);
@@ -2176,7 +2232,7 @@ async function sampleDesign(play,out=$('styleSample')){
   const start=performance.now();
   const tick=now=>{
     if(token!==sampleToken) return;
-    const time=play?Math.min(3,(now-start)/1000):0;
+    const time=play?Math.min(sampleSeconds,(now-start)/1000):0;
     if(drawMotion) drawMotion(time);
     else{
       const p=Math.min(1,Math.max(0,(time%1.5-.36)/.74)),pulse=Math.sin(Math.PI*p);
@@ -2200,17 +2256,18 @@ async function sampleDesign(play,out=$('styleSample')){
       }
       ctx.restore();
     }
-    if(play && time<3) sampleFrame=requestAnimationFrame(tick);
+    if(play && time<sampleSeconds) sampleFrame=requestAnimationFrame(tick);
   };
   tick(start);
 }
 // A live shuffle can adopt a different grid without rebuilding the studio.
 async function applyShuffleDesign(snapshot=null){
   const reel={...preview,style:design,grid:gridKey,variant,
+    slotSeed:snapshot?.slotSeed??preview.slotSeed,
     positions:snapshot?snapshotPositions(snapshot,preview):samplePositions(preview,design)};
   setBusy(true);
   try{
-    const {photos,options}=await shuffleSelection(reel,true,snapshot?.shuffleOrder);
+    const {photos,options}=await shuffleSelection(reel,snapshot?.shuffleOrder);
     const shuffle=await reel.shuffle.reconfigure(photos,options);
     await applyLook(reel,snapshot?.resolvedLook);
     updateLiveShuffle(reel,shuffle,reel.positions,shuffle.duration);
@@ -2218,9 +2275,9 @@ async function applyShuffleDesign(snapshot=null){
     reel.shufflePhotos=photos;
     $('shuffleCount').value=String(options.count);
     reel.shuffleSettings=shuffleSettings.map(select=>select.value);
-    $('again').hidden=$('shuffleOrder').value==='time';
     await showLook(reel);
     preview=reel;
+    syncShuffleChoices();
     recordEdit('layout');
     return true;
   }catch(error){
@@ -2255,7 +2312,7 @@ function loadSettings(settings){
   setDesignValues(settings.style,settings.grid);
   for(const key of ['look','filter','seconds']) $(key).value=settings[key];
   markFilter();
-  shuffleSettings.forEach((select,i)=>{select.value=settings.shuffle[i];});
+  loadShuffleSettings(settings.shuffle);
   shuffleMotion.value=appliedShuffleMotion=settings.motion;
   $('currentShuffleMotion').textContent=shuffleMotion.selectedOptions[0].textContent;
 }
@@ -2287,7 +2344,7 @@ function takeReelSnapshot(){
     if(ranges?.size) highlights.push([i,[...ranges]]);
   });
   return {...reelSettings(),files:sources,variant:preview.variant,positions,highlights,
-    shuffleOrder:preview.shufflePhotos?.map(f=>indexes.get(f))||[],
+    shuffleOrder:preview.shufflePhotos?.map(f=>indexes.get(f))||[],slotSeed:preview.slotSeed,
     videoRange:preview.videoRange,resolvedLook:studio().currentLook?.()};
 }
 function snapshotPositions(snapshot,reel){
@@ -2417,7 +2474,7 @@ $('rememberSettings').onchange=()=>{
 const recent=lastDesign.settings;
 if($('rememberSettings').checked && recent && recent.style?.id===design.id &&
    ['collage','shuffle','slideshow'].includes(recent.mode) && Object.hasOwn(grids,recent.grid) &&
-   recent.shuffle?.length===shuffleSettings.length){
+   [3,shuffleSettings.length].includes(recent.shuffle?.length)){
   loadSettings(recent);
 }else setDesignValues(design,gridKey);
 
