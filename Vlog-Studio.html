@@ -8297,21 +8297,61 @@ const vlogDbTask=async(stores,mode,run)=>{
       : tx.error||new Error('保存を中断しました。'));
   });
 };
+// ぷよリールの試作（reelDraft）は一時枠なので、作業一覧には出さない。
 const listVlogProjects=()=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
-  tx.objectStore('projects').getAll().onsuccess=e=>set(e.target.result.sort((a,b)=>b.updatedAt-a.updatedAt));
+  tx.objectStore('projects').getAll().onsuccess=e=>set(e.target.result.filter(r=>!r.reelDraft).sort((a,b)=>b.updatedAt-a.updatedAt));
 });
 const readVlogProject=id=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
   tx.objectStore('projects').get(id).onsuccess=e=>set(e.target.result);
 });
-const createVlogProject=(id,name,snapshot=null,assets=[])=>vlogDbTask(assets.length?['projects','assets']:['projects'],'readwrite',(tx)=>{
+const createVlogProject=(id,name,snapshot=null,assets=[],extra={})=>vlogDbTask(assets.length?['projects','assets']:['projects'],'readwrite',(tx)=>{
   for(const asset of assets) tx.objectStore('assets').put(asset);
-  tx.objectStore('projects').add({id,name,revision:0,snapshot,previousSnapshot:null,updatedAt:Date.now()});
+  tx.objectStore('projects').add({...extra,id,name,revision:0,snapshot,previousSnapshot:null,updatedAt:Date.now()});
 });
 const deleteVlogProject=id=>vlogDbTask(['projects'],'readwrite',(tx)=>{tx.objectStore('projects').delete(id);});
 // 名前だけを変える。版（revision）は変えないので、保存の衝突判定には影響しない。
 const renameVlogProject=(id,name)=>vlogDbTask(['projects'],'readwrite',(tx)=>{
   const store=tx.objectStore('projects');
   store.get(id).onsuccess=e=>{ const old=e.target.result; if(old) store.put({...old,name}); };
+});
+// ぷよリールの試作を作品にする（作業一覧に出す）。版は変えない。
+const keepVlogReelDraft=id=>vlogDbTask(['projects'],'readwrite',(tx,set)=>{
+  const store=tx.objectStore('projects');
+  store.get(id).onsuccess=e=>{
+    const old=e.target.result;
+    if(!old) return;
+    const {reelDraft,...kept}=old;
+    store.put(kept);set(true);
+  };
+});
+// ほかのタブ（閉じたタブを含む）が残した、古いぷよリールの試作。
+const listStaleVlogReelDrafts=(tab,before)=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
+  tx.objectStore('projects').getAll().onsuccess=e=>set(e.target.result.filter(r=>r.reelDraft && r.reelDraft.tab!==tab && r.updatedAt<before));
+});
+// フォルダー（1階層）。フォルダーの一覧はこの端末に保存し、作業には folderId だけを持たせる。
+// 一覧に無い folderId の作業は「未分類」として扱う。保存領域の版は上げない（古いページでも開けるように）。
+const VLOG_FOLDER_KEY='haneiro-vlog-folders-v1';
+const readVlogFolders=()=>{
+  try{
+    const list=JSON.parse(localStorage.getItem(VLOG_FOLDER_KEY)||'[]');
+    return Array.isArray(list) ? list.filter(f=>f && typeof f.id==='string' && typeof f.name==='string') : [];
+  }catch{return [];}
+};
+const writeVlogFolders=list=>{
+  try{localStorage.setItem(VLOG_FOLDER_KEY,JSON.stringify(list));}
+  catch{throw new Error('フォルダーを保存できませんでした。ブラウザの保存設定をご確認ください。');}
+};
+// 作業のフォルダーを変える（folderId なしは未分類）。版と更新日時は変えない。
+const moveVlogProjects=(ids,folderId)=>vlogDbTask(['projects'],'readwrite',tx=>{
+  const store=tx.objectStore('projects');
+  for(const id of ids){
+    store.get(id).onsuccess=e=>{
+      const old=e.target.result;
+      if(!old) return;
+      const {folderId:previous,...rest}=old;
+      store.put(folderId ? {...rest,folderId} : rest);
+    };
+  }
 });
 const writeVlogAsset=asset=>vlogDbTask(['assets'],'readwrite',tx=>{tx.objectStore('assets').put(asset);});
 const readVlogAssets=ids=>vlogDbTask(['assets'],'readonly',(tx,set)=>{
@@ -11717,6 +11757,17 @@ function App(){
   const photoRefs = useRef(new Map());
   const reelLiveShuffleRef = useRef(null);
   const reelMode=window.parent!==window && new URLSearchParams(location.search).has('puyoReel');
+  // 試作の一時枠を作ったぷよリールのタブ。片付けの対象を自分のタブ以外の古いものに絞る。
+  const reelTab=reelMode ? new URLSearchParams(location.search).get('puyoReel')||'' : '';
+  const reelKeptIdRef = useRef(null);
+  // 書き出しのために開いた画面で編集を始めたら、試作を作品にする（作業一覧に出す）。
+  const keepReelDraftOnEdit=()=>{
+    const id=projectIdRef.current;
+    if(!reelMode || !id || reelKeptIdRef.current===id || exportJobRef.current ||
+       !window.frameElement?.classList.contains('open')) return;
+    reelKeptIdRef.current=id;
+    keepVlogReelDraft(id).catch(()=>{ if(reelKeptIdRef.current===id) reelKeptIdRef.current=null; });
+  };
   const reelPreparingRef = useRef(false);
   const reelCutsRef = useRef(new Map());
   const bgmAudioRef = useRef(null);
@@ -11810,6 +11861,12 @@ function App(){
   const [projectList,setProjectList]=useState([]);
   // 作業一覧の「選んで削除」：null＝ふだん、Set＝選んでいる作業の id。
   const [projectBulkIds,setProjectBulkIds]=useState(null);
+  // 作業一覧の表示：'all'（すべて）・'unfiled'（未分類）・'folders'（フォルダー）。
+  const [projectTab,setProjectTab]=useState('all');
+  const [projectFolders,setProjectFolders]=useState(()=>readVlogFolders());
+  const [projectFolderId,setProjectFolderId]=useState(null);
+  // フォルダーへ移動する作業の id（null＝移動先を選んでいない）。
+  const [projectMoveIds,setProjectMoveIds]=useState(null);
   const [projectBusy,setProjectBusy]=useState(false);
   const [projectStatus,setProjectStatus]=useState('確認中');
   const [projectError,setProjectError]=useState('');
@@ -19143,6 +19200,7 @@ function App(){
     if(projectImportBusyRef.current){setProjectError('取り込み中です。終わってから追加してください。');return;}
     const arr=Array.from(files);
     const standalone=!reelPreparingRef.current;
+    if(standalone) keepReelDraftOnEdit();
     const panel=document.getElementById('importPanel'), meter=document.getElementById('importProgress');
     const label=document.getElementById('importLabel'), stop=document.getElementById('importStop');
     let stopped=false,firstPhoto=null;
@@ -20337,6 +20395,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     const list=await listVlogProjects();
     const candidates=list.filter(hasProjectClips);
     setProjectList(candidates);
+    setProjectFolders(readVlogFolders());
     return candidates;
   };
   const resetProjectEditor=()=>{
@@ -20475,14 +20534,14 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     }
     finally{setProjectBusy(false);}
   };
-  const createNewVlogProject=async(name)=>{
+  const createNewVlogProject=async(name,extra)=>{
     setProjectBusy(true);setProjectError('');
     try{
       if(projectImportBusyRef.current) throw new Error('素材の取り込み完了後に新しく作ってください。');
       if(projectIdRef.current && !(await projectSaveNowRef.current?.())) throw new Error('現在の作業を保存できていません。保存状態を確認してください。');
       const id=`project-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const title=name||`Vlog ${new Date().toLocaleString('ja-JP')}`;
-      await createVlogProject(id,title);
+      await createVlogProject(id,title,null,[],extra);
       try{await navigator.storage?.persist?.();}catch{}
       projectRestoringRef.current=true;resetProjectEditor();
       projectAssetMetaRef.current=new Map();projectIdRef.current=id;projectRevisionRef.current=0;
@@ -20675,6 +20734,59 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     catch(error){setProjectError(error?.message||'名前を変えられませんでした。');}
     finally{setProjectBusy(false);}
   };
+  // フォルダーの名前を聞く。空・同じ名前のフォルダーがあるときは null。
+  const askVlogFolderName=(label,current='')=>{
+    const input=prompt(label,current);
+    if(input==null) return null;
+    const name=input.trim().slice(0,30);
+    if(!name || name===current) return null;
+    if(readVlogFolders().some(f=>f.name===name)){setProjectError(`「${name}」というフォルダーはすでにあります。`);return null;}
+    return name;
+  };
+  const createVlogFolder=()=>{
+    setProjectError('');
+    const name=askVlogFolderName('新しいフォルダーの名前');
+    if(!name) return null;
+    const folder={id:`folder-${Date.now()}-${Math.random().toString(36).slice(2)}`,name,createdAt:Date.now()};
+    const list=[...readVlogFolders(),folder];
+    try{writeVlogFolders(list);}catch(error){setProjectError(error.message);return null;}
+    setProjectFolders(list);
+    return folder;
+  };
+  const renameVlogFolder=folder=>{
+    setProjectError('');
+    const name=askVlogFolderName('フォルダーの名前',folder.name);
+    if(!name) return;
+    const list=readVlogFolders().map(f=>f.id===folder.id?{...f,name}:f);
+    try{writeVlogFolders(list);}catch(error){setProjectError(error.message);return;}
+    setProjectFolders(list);
+  };
+  // フォルダーを消しても作業は消さず、未分類に戻す。
+  const deleteVlogFolder=async folder=>{
+    const inside=projectList.filter(r=>r.folderId===folder.id);
+    if(!confirm(`フォルダー「${folder.name}」を削除しますか？${inside.length?`中の作業 ${inside.length} 件は「未分類」に戻ります。`:''}作業そのものは削除しません。`)) return;
+    setProjectBusy(true);setProjectError('');
+    try{
+      const ids=(await listVlogProjects()).filter(r=>r.folderId===folder.id).map(r=>r.id);
+      if(ids.length) await moveVlogProjects(ids,null);
+      const list=readVlogFolders().filter(f=>f.id!==folder.id);
+      writeVlogFolders(list);setProjectFolders(list);
+      if(projectFolderId===folder.id) setProjectFolderId(null);
+      await refreshProjectList();
+    }
+    catch(error){setProjectError(error?.message||'フォルダーを削除できませんでした。');}
+    finally{setProjectBusy(false);}
+  };
+  const moveSavedVlogProjects=async(ids,folderId)=>{
+    setProjectBusy(true);setProjectError('');
+    try{
+      await moveVlogProjects([...ids],folderId);
+      setProjectMoveIds(null);setProjectBulkIds(null);
+      await refreshProjectList();
+    }
+    catch(error){setProjectError(error?.message||'移動できませんでした。');}
+    finally{setProjectBusy(false);}
+  };
   // 選んだ作業をまとめて削除する。素材の片付けは最後に1回（ほかの作業が使う素材は残る）。
   const removeSavedVlogProjects=async(ids)=>{
     const targets=[...ids].filter(id=>id!==projectIdRef.current);
@@ -20822,6 +20934,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
        settings.bulkPhotoDuration!==bulkPhotoDurationRef.current || settings.activeTemplateId!==activeTemplateIdRef.current ||
        JSON.stringify(settings.lightLeaks)!==JSON.stringify(lightLeaksRef.current)));
     if(!changed) return;
+    keepReelDraftOnEdit();
     const label=options.label||'編集';
     const entry={...before,label,allowIdentityChange:!!options.allowIdentityChange,
       afterIdentity:options.allowIdentityChange ? editIdentity() : null};
@@ -24976,13 +25089,23 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           && clip.duration===length && (clip.trimStart||0)===(applied??source.trimStart??0);
       });
     };
+    // stored: 取り込み済みでまだ保存されていない素材。どの作業も使っていなければ一緒に消す。
+    const dropReelDraft=async(record,stored=[])=>{
+      await deleteVlogProject(record.id);
+      await cleanupVlogAssetIds([...stored,...projectAssetIds(record.snapshot),...projectAssetIds(record.previousSnapshot),
+        ...vlogMotionSourceIds(record.snapshot),...vlogMotionSourceIds(record.previousSnapshot)]);
+    };
+    // 閉じたタブの試作は1日たったら片付ける（開いたままのほかのタブの試作を消さないため）。
+    const dropStaleReelDrafts=()=>listStaleVlogReelDrafts(reelTab,Date.now()-864e5)
+      .then(async list=>{for(const record of list) await dropReelDraft(record);}).catch(()=>{});
     window.reelStudio={
       async importMedia(files,seconds,liveDraw,slideImage,fixedTiming=false){
         reelPreparingRef.current=true;
         if(liveDraw) setProjectGate(false);
         else{
-          await createNewVlogProject('ぷよリール '+new Date().toLocaleString('ja-JP'));
+          await createNewVlogProject('ぷよリール '+new Date().toLocaleString('ja-JP'),{reelDraft:{tab:reelTab}});
           if(!projectIdRef.current) throw Error('端末の保存領域を確認してください');
+          dropStaleReelDrafts();
         }
         photoDurationRef.current=seconds;
         await handleVideoUpload(files,slideImage);
@@ -25047,7 +25170,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             const title='ぷよリール '+new Date().toLocaleString('ja-JP');
             const snapshot=projectSnapshot(next);
             snapshot.assets=assets.map(({blob,...meta})=>meta);
-            await createVlogProject(id,title,snapshot,assets);
+            await createVlogProject(id,title,snapshot,assets,{reelDraft:{tab:reelTab}});
+            dropStaleReelDrafts();
             saved=true;
             projectAssetMetaRef.current=new Map(snapshot.assets.map(meta=>[meta.id,meta]));
             projectIdRef.current=id;
@@ -25346,6 +25470,24 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       play:handlePlay,
       stop:handleStop,
       save:async()=>await projectSaveNowRef.current?.() && !projectFailedAssetsRef.current.size,
+      // 「Vlog-Studioで編集」：試作の一時枠を作品にする。
+      async keep(){
+        const id=projectIdRef.current;
+        if(!id || !await keepVlogReelDraft(id)) throw Error('作品として保存できませんでした。もう一度お試しください');
+        reelKeptIdRef.current=id;
+      },
+      // ぷよリールがこの画面を閉じる前に呼ぶ。試作なら消し、作品なら保存を済ませる。
+      async discard(){
+        const id=projectIdRef.current;
+        if(!id) return;
+        if(!(await readVlogProject(id))?.reelDraft){await projectSaveNowRef.current?.();return;}
+        clearTimeout(projectSaveTimerRef.current);
+        projectRestoringRef.current=true;
+        projectIdRef.current=null;
+        await projectSaveQueueRef.current?.catch?.(()=>{});
+        const record=await readVlogProject(id);
+        if(record?.reelDraft) await dropReelDraft(record,[...projectAssetMetaRef.current.keys()]);
+      },
       exporting:()=>!!exportJobRef.current,
       exportMovie:()=>startExport('all')
     };
@@ -25493,7 +25635,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     const timer=setInterval(()=>setZoomDiagTick(v=>v+1),500);
     return ()=>clearInterval(timer);
   },[]);
-  const openProjectList=()=>{handleStop();setProjectBulkIds(null);refreshProjectList().catch(error=>setProjectError(error?.message||'作業一覧を開けません。'));setProjectGate(true);};
+  const openProjectList=()=>{handleStop();setProjectBulkIds(null);setProjectMoveIds(null);refreshProjectList().catch(error=>setProjectError(error?.message||'作業一覧を開けません。'));setProjectGate(true);};
   return React.createElement('div', {className:'soft-editorial-ui camera-shell min-h-[100vh] bg-[#0a0a0b] text-white flex flex-col select-none', style:{fontFamily:'-apple-system,BlinkMacSystemFont,sans-serif'}},
     // 1段目「この作品」: 作品名（押すと作業一覧）と保存の状態（押すと今すぐ保存）、おまかせ・書き出し。
     React.createElement('header', {className:'app-top-header h-14 bg-[#0a0a0b] border-b border-white/10 flex items-center px-3 gap-2 shrink-0'},
@@ -25578,48 +25720,117 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           React.createElement('div',{className:'text-xs text-white/60 mb-3'},'同じ端末・同じサイトに保存した作業です。'),
           projectStorage && React.createElement('div',{className:'text-[10px] text-white/45 mb-3'},
             `端末内の使用量（推定）：${(projectStorage.usage/1073741824).toFixed(1)}GB / 上限目安 ${(projectStorage.quota/1073741824).toFixed(1)}GB`),
-          projectList.length===0 && React.createElement('div',{className:'text-xs text-white/55 rounded-xl bg-white/5 p-4 mb-3'},
-            '保存した作業はまだありません。下の「新しく作る」から始めてください。'),
-          // 選んで削除：開いている作業は選べない。
+          // 表示の切り替え：すべて・未分類・フォルダー。フォルダーは1階層。
           (()=>{
-            const deletable=projectList.filter(r=>r.id!==projectIdRef.current);
-            if(!deletable.length) return null;
-            if(!projectBulkIds) return React.createElement('div',{className:'flex justify-end mb-2'},
+            const folderOf=record=>projectFolders.find(f=>f.id===record.folderId)||null;
+            const openFolder=projectTab==='folders' && projectFolderId ? projectFolders.find(f=>f.id===projectFolderId)||null : null;
+            const pill=(active)=>`text-xs rounded-full px-3 py-2 ${active?'bg-white text-black font-bold':'bg-white/10 text-white/80'}`;
+            const tabs=React.createElement('div',{className:'flex gap-2 mb-3',role:'tablist','aria-label':'作業の表示'},
+              [['all','すべて'],['unfiled','未分類'],['folders','フォルダー']].map(([key,label])=>
+                React.createElement('button',{key,type:'button',role:'tab','aria-selected':projectTab===key,disabled:projectBusy,
+                  onClick:()=>{setProjectTab(key);setProjectFolderId(null);setProjectBulkIds(null);},className:pill(projectTab===key)},label)));
+            // 移動先を選ぶ。
+            if(projectMoveIds){
+              const moving=projectList.filter(r=>projectMoveIds.has(r.id));
+              const sameFolder=moving.length && moving.every(r=>(folderOf(r)?.id||null)===(folderOf(moving[0])?.id||null)) ? (folderOf(moving[0])?.id||null) : undefined;
+              const target=(key,label,folderId)=>React.createElement('button',{key,type:'button',disabled:projectBusy||sameFolder===folderId,
+                onClick:()=>moveSavedVlogProjects(projectMoveIds,folderId),
+                className:'w-full text-left rounded-xl border border-white/15 bg-[#17171a] px-4 py-3 mb-2 text-sm disabled:opacity-40'},
+                sameFolder===folderId ? `${label}（いまの場所）` : label);
+              return React.createElement('div',{role:'group','aria-label':'移動先を選ぶ'},
+                React.createElement('div',{className:'text-sm font-bold mb-3'},`${projectMoveIds.size} 件の作業を移動`),
+                target('unfiled','未分類',null),
+                projectFolders.map(f=>target(f.id,f.name,f.id)),
+                React.createElement('button',{type:'button',disabled:projectBusy,
+                  onClick:()=>{ const folder=createVlogFolder(); if(folder) moveSavedVlogProjects(projectMoveIds,folder.id); },
+                  className:'w-full rounded-xl border border-dashed border-white/25 px-4 py-3 mb-2 text-sm text-white/80 disabled:opacity-40'},'＋ 新しいフォルダーを作って移動'),
+                React.createElement('button',{type:'button',onClick:()=>setProjectMoveIds(null),disabled:projectBusy,
+                  className:'w-full mt-2 text-xs text-white/60 py-2'},'やめる'));
+            }
+            // フォルダーの一覧。
+            if(projectTab==='folders' && !openFolder){
+              return React.createElement(React.Fragment,null,tabs,
+                projectFolders.length===0 && React.createElement('div',{className:'text-xs text-white/55 rounded-xl bg-white/5 p-4 mb-3'},
+                  'フォルダーはまだありません。「＋ 新しいフォルダー」で作れます。'),
+                projectFolders.map(folder=>{
+                  const inside=projectList.filter(r=>r.folderId===folder.id);
+                  const cover=inside.length ? vlogProjectCover(inside[0]) : null;
+                  return React.createElement('div',{key:folder.id,className:'rounded-xl border border-white/15 bg-[#17171a] p-3 mb-2'},
+                    React.createElement('button',{type:'button',onClick:()=>setProjectFolderId(folder.id),disabled:projectBusy,
+                      className:'text-left w-full disabled:opacity-40 flex items-center gap-2'},
+                      React.createElement('span',{className:'shrink-0 w-11 h-11 rounded-lg overflow-hidden bg-white/10 flex items-center justify-center text-lg','aria-hidden':true},
+                        cover ? React.createElement('img',{src:cover,alt:'',className:'w-full h-full object-cover',style:{width:'44px',height:'44px',objectFit:'cover',display:'block'}}) : '📁'),
+                      React.createElement('span',{className:'min-w-0 flex-1'},
+                        React.createElement('div',{className:'font-bold text-sm truncate'},folder.name),
+                        React.createElement('div',{className:'text-xs text-white/50 mt-1'},`${inside.length}件の作業`))),
+                    React.createElement('div',{className:'flex items-center gap-4 mt-2'},
+                      React.createElement('button',{type:'button',onClick:()=>renameVlogFolder(folder),disabled:projectBusy,
+                        className:'text-[10px] text-white/70 underline'},'名前を変える'),
+                      React.createElement('button',{type:'button',onClick:()=>deleteVlogFolder(folder),disabled:projectBusy,
+                        className:'text-[10px] text-red-300 underline'},'フォルダーを削除')));
+                }),
+                React.createElement('button',{type:'button',onClick:()=>{ const folder=createVlogFolder(); if(folder) setProjectFolderId(folder.id); },disabled:projectBusy,
+                  className:'w-full rounded-xl border border-dashed border-white/25 px-4 py-3 mt-1 text-sm text-white/80 disabled:opacity-40'},'＋ 新しいフォルダー'));
+            }
+            const shown=projectTab==='unfiled' ? projectList.filter(r=>!folderOf(r))
+              : openFolder ? projectList.filter(r=>r.folderId===openFolder.id) : projectList;
+            // 選んで移動・削除：開いている作業は選べない（移動は各行の「フォルダーへ移動」から）。
+            const selectable=shown.filter(r=>r.id!==projectIdRef.current);
+            let bulkBar=null;
+            if(selectable.length && !projectBulkIds) bulkBar=React.createElement('div',{className:'flex justify-end mb-2'},
               React.createElement('button',{type:'button',onClick:()=>setProjectBulkIds(new Set()),disabled:projectBusy,
-                className:'text-xs rounded-full border border-white/20 px-3 py-2 disabled:opacity-40'},'選んで削除'));
-            const allOn=deletable.every(r=>projectBulkIds.has(r.id));
-            return React.createElement('div',{className:'flex items-center gap-2 mb-2 flex-wrap','aria-label':'まとめて削除'},
-              React.createElement('button',{type:'button',onClick:()=>setProjectBulkIds(allOn?new Set():new Set(deletable.map(r=>r.id))),disabled:projectBusy,
-                className:'text-xs rounded-full bg-white/10 px-3 py-2 disabled:opacity-40'},allOn?'すべて外す':'すべて選ぶ'),
-              React.createElement('button',{type:'button',onClick:()=>removeSavedVlogProjects(projectBulkIds),disabled:projectBusy||projectBulkIds.size===0,
-                className:'text-xs rounded-full bg-red-500/80 text-white font-bold px-3 py-2 disabled:opacity-35'},`選んだ ${projectBulkIds.size} 件を削除`),
-              React.createElement('button',{type:'button',onClick:()=>setProjectBulkIds(null),disabled:projectBusy,
-                className:'text-xs text-white/60 px-2 py-2 ml-auto'},'やめる'));
+                className:'text-xs rounded-full border border-white/20 px-3 py-2 disabled:opacity-40'},'選んで移動・削除'));
+            else if(selectable.length){
+              const allOn=selectable.every(r=>projectBulkIds.has(r.id));
+              bulkBar=React.createElement('div',{className:'flex items-center gap-2 mb-2 flex-wrap','aria-label':'まとめて移動・削除'},
+                React.createElement('button',{type:'button',onClick:()=>setProjectBulkIds(allOn?new Set():new Set(selectable.map(r=>r.id))),disabled:projectBusy,
+                  className:'text-xs rounded-full bg-white/10 px-3 py-2 disabled:opacity-40'},allOn?'すべて外す':'すべて選ぶ'),
+                React.createElement('button',{type:'button',onClick:()=>setProjectMoveIds(new Set(projectBulkIds)),disabled:projectBusy||projectBulkIds.size===0,
+                  className:'text-xs rounded-full bg-white text-black font-bold px-3 py-2 disabled:opacity-35'},`${projectBulkIds.size} 件を移動`),
+                React.createElement('button',{type:'button',onClick:()=>removeSavedVlogProjects(projectBulkIds),disabled:projectBusy||projectBulkIds.size===0,
+                  className:'text-xs rounded-full bg-red-500/80 text-white font-bold px-3 py-2 disabled:opacity-35'},`${projectBulkIds.size} 件を削除`),
+                React.createElement('button',{type:'button',onClick:()=>setProjectBulkIds(null),disabled:projectBusy,
+                  className:'text-xs text-white/60 px-2 py-2 ml-auto'},'やめる'));
+            }
+            const empty=projectList.length===0 ? '保存した作業はまだありません。下の「新しく作る」から始めてください。'
+              : projectTab==='unfiled' ? '未分類の作業はありません。'
+              : openFolder ? 'このフォルダーに作業はありません。作業一覧の「フォルダーへ移動」で入れられます。' : '';
+            return React.createElement(React.Fragment,null,tabs,
+              openFolder && React.createElement('div',{className:'flex items-center gap-2 mb-3'},
+                React.createElement('button',{type:'button',onClick:()=>{setProjectFolderId(null);setProjectBulkIds(null);},disabled:projectBusy,
+                  className:'text-xs rounded-full bg-white/10 px-3 py-2 shrink-0'},'‹ フォルダー一覧'),
+                React.createElement('div',{className:'font-bold text-sm truncate'},openFolder.name)),
+              shown.length===0 && empty && React.createElement('div',{className:'text-xs text-white/55 rounded-xl bg-white/5 p-4 mb-3'},empty),
+              bulkBar,
+              shown.map(record=>{
+                const isOpen=record.id===projectIdRef.current;
+                const picking=!!projectBulkIds;
+                const picked=picking && projectBulkIds.has(record.id);
+                const folder=folderOf(record);
+                const toggle=()=>setProjectBulkIds(prev=>{ const next=new Set(prev); next.has(record.id)?next.delete(record.id):next.add(record.id); return next; });
+                return React.createElement('div',{key:record.id,className:`rounded-xl border p-3 mb-2 ${picked?'border-violet-400/70 bg-violet-500/10':'border-white/15 bg-[#17171a]'} ${picking&&isOpen?'opacity-45':''}`},
+                React.createElement('button',{onClick:()=>{ if(picking){ if(!isOpen) toggle(); return; } startAtModeDialRef.current=true; activateVlogProject(record); },disabled:projectBusy||(picking&&isOpen),
+                  'aria-pressed':picking&&!isOpen?picked:undefined,
+                  className:'text-left w-full disabled:opacity-40 flex items-start gap-2'},
+                  picking && !isOpen && React.createElement('span',{className:'text-base leading-none mt-0.5','aria-hidden':true},picked?'☑':'□'),
+                  React.createElement('span',{className:'shrink-0 w-11 h-11 rounded-lg overflow-hidden bg-white/10','aria-hidden':true},
+                    vlogProjectCover(record) && React.createElement('img',{src:vlogProjectCover(record),alt:'',className:'w-full h-full object-cover',style:{width:'44px',height:'44px',objectFit:'cover',display:'block'}})),
+                  React.createElement('span',{className:'min-w-0 flex-1'},
+                    React.createElement('div',{className:'font-bold text-sm truncate'},`${isOpen?'編集中 · ':''}${record.name}`),
+                    React.createElement('div',{className:'text-xs text-white/50 mt-1'},`${new Date(record.updatedAt).toLocaleString('ja-JP')} · ${record.snapshot?.clips?.length||0}件の素材${projectTab==='all'&&folder?` · ${folder.name}`:''}`))),
+                !picking && React.createElement('div',{className:'flex items-center gap-4 mt-2 flex-wrap'},
+                  React.createElement('button',{type:'button',onClick:()=>renameSavedVlogProject(record),disabled:projectBusy,
+                    className:'text-[10px] text-white/70 underline'},'名前を変える'),
+                  React.createElement('button',{type:'button',onClick:()=>setProjectMoveIds(new Set([record.id])),disabled:projectBusy,
+                    className:'text-[10px] text-white/70 underline'},'フォルダーへ移動'),
+                  // 編集中の作業も、ほかと同じ控えめな文字にする（強い警告は押したあとの確認で出す）。
+                  React.createElement('button',{onClick:()=>removeSavedVlogProject(record.id),disabled:projectBusy,
+                    className:'text-[10px] text-red-300 underline'},'この作業の編集情報を削除')));
+              }),
+              // フォルダーを開いているときは、新しい作業をそのフォルダーに作る。
+              React.createElement('button',{onClick:()=>{ startAtModeDialRef.current=true; createNewVlogProject(undefined,openFolder?{folderId:openFolder.id}:undefined); },disabled:projectBusy,
+                className:'w-full h-11 mt-3 rounded-full bg-white text-black font-bold disabled:opacity-40'},openFolder?`「${openFolder.name}」に新しく作る`:'新しく作る'));
           })(),
-          projectList.map(record=>{
-            const isOpen=record.id===projectIdRef.current;
-            const picking=!!projectBulkIds;
-            const picked=picking && projectBulkIds.has(record.id);
-            const toggle=()=>setProjectBulkIds(prev=>{ const next=new Set(prev); next.has(record.id)?next.delete(record.id):next.add(record.id); return next; });
-            return React.createElement('div',{key:record.id,className:`rounded-xl border p-3 mb-2 ${picked?'border-red-400/70 bg-red-500/10':'border-white/15 bg-[#17171a]'} ${picking&&isOpen?'opacity-45':''}`},
-            React.createElement('button',{onClick:()=>{ if(picking){ if(!isOpen) toggle(); return; } startAtModeDialRef.current=true; activateVlogProject(record); },disabled:projectBusy||(picking&&isOpen),
-              'aria-pressed':picking&&!isOpen?picked:undefined,
-              className:'text-left w-full disabled:opacity-40 flex items-start gap-2'},
-              picking && !isOpen && React.createElement('span',{className:'text-base leading-none mt-0.5','aria-hidden':true},picked?'☑':'□'),
-              React.createElement('span',{className:'shrink-0 w-11 h-11 rounded-lg overflow-hidden bg-white/10','aria-hidden':true},
-                vlogProjectCover(record) && React.createElement('img',{src:vlogProjectCover(record),alt:'',className:'w-full h-full object-cover',style:{width:'44px',height:'44px',objectFit:'cover',display:'block'}})),
-              React.createElement('span',{className:'min-w-0 flex-1'},
-                React.createElement('div',{className:'font-bold text-sm truncate'},`${isOpen?'編集中 · ':''}${record.name}`),
-                React.createElement('div',{className:'text-xs text-white/50 mt-1'},`${new Date(record.updatedAt).toLocaleString('ja-JP')} · ${record.snapshot?.clips?.length||0}件の素材`))),
-            !picking && React.createElement('div',{className:'flex items-center gap-4 mt-2'},
-              React.createElement('button',{type:'button',onClick:()=>renameSavedVlogProject(record),disabled:projectBusy,
-                className:'text-[10px] text-white/70 underline'},'名前を変える'),
-              // 編集中の作業も、ほかと同じ控えめな文字にする（強い警告は押したあとの確認で出す）。
-              React.createElement('button',{onClick:()=>removeSavedVlogProject(record.id),disabled:projectBusy,
-                className:'text-[10px] text-red-300 underline'},'この作業の編集情報を削除')));
-          }),
-          React.createElement('button',{onClick:()=>{ startAtModeDialRef.current=true; createNewVlogProject(); },disabled:projectBusy,
-            className:'w-full h-11 mt-3 rounded-full bg-white text-black font-bold disabled:opacity-40'},'新しく作る'),
           React.createElement('details',{className:'mt-5'},
           React.createElement('summary',{className:'text-xs text-white/60 cursor-pointer'},'バックアップ（編集の設定だけ・動画や写真は含みません）'),
           projectIdRef.current && React.createElement('div',{className:'rounded-xl border border-white/15 p-3 mt-3'},
