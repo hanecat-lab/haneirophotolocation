@@ -3016,6 +3016,8 @@ function readMediaSize(file){
   });
 }
 function measureMedia(entry){
+  // With small pictures on, a photo's size is read while its small picture is made.
+  if(mediaThumbsOn && !video(entry.file) && !mediaSizes.has(entry.file)) return;
   if(mediaSizes.has(entry.file)) return;
   mediaSizeQueue.push(entry);
   if(measuringMedia) return;
@@ -3061,6 +3063,7 @@ let viewerIndex=-1,viewerUrl='',viewerFile=null;
 function showMediaViewer(index){
   if(!mediaEntries.length) return;
   viewerIndex=Math.max(0,Math.min(mediaEntries.length-1,index));
+  queueMediaThumb(mediaEntries[viewerIndex],true);
   syncMediaViewer();
   if(!mediaViewer.open) mediaViewer.showModal();
   layoutViewerImage();
@@ -3106,6 +3109,7 @@ function stepMediaViewer(step){
   const next=viewerIndex+step;
   if(next<0 || next>=mediaEntries.length) return;
   viewerIndex=next;
+  queueMediaThumb(mediaEntries[viewerIndex],true);
   syncMediaViewer();
 }
 // Hand ordering is for collage and slideshow. In a collage, videos keep their place between the cards.
@@ -3294,17 +3298,21 @@ function appendMedia(files,added){
       src=preview.shuffle.thumbnail(id);
       if(src) preview.thumbnails.set(id,src);
     }
-    if(!src){
+    if(!src && !movie && mediaThumbsOn){
+      src=mediaThumbs.get(file);
+      if(!src) thumb.dataset.thumb='pending';
+    }else if(!src){
       entry.url=URL.createObjectURL(file);
       src=entry.url+(movie?'#t=0.1':'');
     }
-    thumb.src=src;
+    if(src) thumb.src=src;
     watchMediaDiag(entry,thumb,movie);
     const caption=document.createElement('span');
     caption.textContent=(movie?'▶ ':'')+index+' '+file.name;
     open.append(thumb,caption,shape);
     tile.append(open,remove);
     Object.assign(entry,{tile,thumb,shape,remove,label,open,caption});
+    if(thumb.dataset.thumb==='pending') watchMediaThumb(entry);
     open.onclick=()=>showMediaViewer(mediaEntries.indexOf(entry));
     remove.onclick=()=>toggleMediaRemoved(entry);
     syncMediaTile(entry);
@@ -3320,12 +3328,95 @@ function appendMedia(files,added){
   }
   updateMediaSelection();
 }
+// Small pictures for the media sheet. Camera photos shown at full size make a long list slow and
+// leave tiles blank while scrolling. They are made one at a time, the tiles in view first, and
+// kept while the page is open. ?thumbs=0 shows the originals as before, to compare on the device.
+const mediaThumbsOn=new URLSearchParams(location.search).get('thumbs')!=='0';
+const mediaThumbs=new WeakMap(),mediaThumbOwners=new WeakMap();
+const mediaThumbQueue=[],mediaThumbSide=320,mediaThumbWorkers=3;
+let makingMediaThumbs=0,mediaThumbWatch=null;
+async function makeMediaThumb(file){
+  const url=URL.createObjectURL(file);
+  try{
+    const image=new Image();
+    image.src=url;
+    await image.decode();
+    const width=image.naturalWidth,height=image.naturalHeight;
+    mediaSizes.set(file,{width,height});
+    const scale=Math.min(1,mediaThumbSide/Math.min(width,height));
+    const canvas=document.createElement('canvas');
+    canvas.width=Math.max(1,Math.round(width*scale));
+    canvas.height=Math.max(1,Math.round(height*scale));
+    canvas.getContext('2d').drawImage(image,0,0,canvas.width,canvas.height);
+    const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.82));
+    canvas.width=canvas.height=0;
+    if(!blob) throw Error('縮小画像を作れませんでした');
+    return URL.createObjectURL(blob);
+  }finally{URL.revokeObjectURL(url);}
+}
+function queueMediaThumb(entry,first=false){
+  if(!entry || entry.thumb.dataset.thumb!=='pending') return;
+  const at=mediaThumbQueue.indexOf(entry);
+  if(at>=0){
+    if(!first) return;
+    mediaThumbQueue.splice(at,1);
+  }
+  mediaThumbQueue[first?'unshift':'push'](entry);
+  for(let i=makingMediaThumbs;i<mediaThumbWorkers && i<mediaThumbQueue.length;i++) runMediaThumbs();
+}
+// Up to three at once: decoding runs off the main thread, so a few in parallel fill the view sooner.
+async function runMediaThumbs(){
+  if(makingMediaThumbs>=mediaThumbWorkers) return;
+  makingMediaThumbs++;
+  while(mediaThumbQueue.length){
+    const entry=mediaThumbQueue.shift();
+    if(!mediaEntries.includes(entry) || entry.thumb.dataset.thumb!=='pending') continue;
+    let src=mediaThumbs.get(entry.file);
+    if(!src){
+      const start=performance.now();
+      try{
+        src=await makeMediaThumb(entry.file);
+        mediaThumbs.set(entry.file,src);
+        recordMediaThumb(performance.now()-start);
+      }catch{
+        // Show the original if this browser cannot make the small one.
+        entry.url ??= URL.createObjectURL(entry.file);
+        src=entry.url;
+      }
+    }
+    if(!mediaEntries.includes(entry)) continue;
+    entry.thumb.dataset.thumb='done';
+    entry.thumb.src=src;
+    for(const item of mediaEntries) if(item.file===entry.file) syncMediaTile(item);
+    if(mediaViewer.open && mediaEntries[viewerIndex]?.file===entry.file) syncMediaViewer();
+  }
+  makingMediaThumbs--;
+}
+// Tiles that come into view go to the front of the line. Tiles scrolled away wait.
+function watchMediaThumb(entry){
+  mediaThumbWatch ??= new IntersectionObserver(items=>{
+    const coming=[];
+    for(const item of items){
+      const owner=mediaThumbOwners.get(item.target);
+      if(!owner) continue;
+      if(item.isIntersecting) coming.push(owner);
+      else{
+        const at=mediaThumbQueue.indexOf(owner);
+        if(at>=0) mediaThumbQueue.splice(at,1);
+      }
+    }
+    // Keep reading order inside one batch: the top-left tile of the view is made first.
+    for(const owner of coming.reverse()) queueMediaThumb(owner,true);
+  },{root:mediaSheet,rootMargin:'240px 0px'});
+  mediaThumbOwners.set(entry.tile,entry);
+  mediaThumbWatch.observe(entry.tile);
+}
 // ?diag=1: how long a tile stays blank after it scrolls into view, and the longest gap
 // between frames while the sheet is open. Read on the device to compare picture sources.
 const mediaDiag={};
 let mediaDiagWatch=null;
 function resetMediaDiag(){
-  Object.assign(mediaDiag,{total:0,loaded:0,waitSum:0,waitMax:0,waitCount:0,frameMax:0,lastFrame:0});
+  Object.assign(mediaDiag,{total:0,loaded:0,waitSum:0,waitMax:0,waitCount:0,frameMax:0,lastFrame:0,made:0,makeSum:0,makeMax:0});
 }
 function watchMediaDiag(entry,thumb,movie){
   if(!exportDiag || movie) return;
@@ -3345,6 +3436,11 @@ function watchMediaDiag(entry,thumb,movie){
     showMediaDiag();
   },{once:true});
 }
+function recordMediaThumb(ms){
+  mediaDiag.made++;
+  mediaDiag.makeSum+=ms;
+  mediaDiag.makeMax=Math.max(mediaDiag.makeMax,ms);
+}
 function recordMediaWait(ms){
   mediaDiag.waitCount++;
   mediaDiag.waitSum+=ms;
@@ -3354,10 +3450,11 @@ function showMediaDiag(){
   if(!exportDiag) return;
   const d=mediaDiag;
   $('mediaDiag').hidden=false;
-  $('mediaDiag').textContent='診断：画像 '+'元画像'+
+  $('mediaDiag').textContent='診断：画像 '+(mediaThumbsOn?'縮小サムネ':'元画像')+
     ' ・表示済み '+d.loaded+'/'+d.total+
     ' ・見えてから表示まで 平均'+Math.round(d.waitCount?d.waitSum/d.waitCount:0)+'ms 最長'+Math.round(d.waitMax)+'ms'+
-    ' ・最長のコマ間隔 '+Math.round(d.frameMax)+'ms';
+    ' ・最長のコマ間隔 '+Math.round(d.frameMax)+'ms'+
+    (d.made?' ・縮小の作成 '+d.made+'枚 平均'+Math.round(d.makeSum/d.made)+'ms 最長'+Math.round(d.makeMax)+'ms':'');
 }
 function trackMediaFrames(now){
   if(!mediaSheet.open) return;
@@ -3461,6 +3558,8 @@ $('mediaCancel').onclick=()=>mediaSheet.close();
 mediaSheet.oncancel=event=>{if($('mediaFields').disabled) event.preventDefault();};
 function clearMediaEntries(){
   mediaDiagWatch?.disconnect();
+  mediaThumbWatch?.disconnect();
+  mediaThumbQueue.length=0;
   for(const movie of mediaGrid.querySelectorAll('video')){
     movie.removeAttribute('src');
     movie.load();
