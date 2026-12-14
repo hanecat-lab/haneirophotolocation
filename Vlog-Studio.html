@@ -13649,9 +13649,10 @@ function App(){
         };
         ctx.globalAlpha=drawAlpha;
         if(isPhoto){
-          const live=reelLiveShuffleRef.current;
-          const drawLive=live?.id===clip.id && !exportClips;
-          const img=drawLive ? live.draw((clip.trimStart||0)+lTime*vlogClipSourceRate(clip)) : photoRefs.current.get(clip.id);
+          const live=exportClips?exportJobRef.current?.liveShuffle:reelLiveShuffleRef.current;
+          const drawLive=live?.id===clip.id;
+          const img=drawLive ? live.draw((clip.trimStart||0)+lTime*vlogClipSourceRate(clip),
+            exportClips?cw:undefined,exportClips?ch:undefined) : photoRefs.current.get(clip.id);
           if(!img || (!drawLive && (!img.complete || !img.naturalWidth || img.naturalWidth<2))){ try{ outputCtx.fillStyle=paperColor; outputCtx.fillRect(0,0,cw,ch); }catch{} return true; }
           let zoom = clip._photoZoom||1.0;
           const pan = clip._photoPan||'center';
@@ -17152,6 +17153,7 @@ function App(){
     setExportDiagnosticVisible(false);
     if(exportFile?.url){ try{ URL.revokeObjectURL(exportFile.url); }catch{} setExportFile(null); }
     const {items,texts:exportTexts}=buildExportSelection(scope);
+    const fixedTiming=items.some(clip=>clip._reelFixedTiming);
     const canvas=canvasRef.current;
     if(!items.length || !canvas){
       setExportMessage(scope==='selected'?'丸で書き出す素材を選んでください。':'素材を追加してから書き出してください。');
@@ -17181,6 +17183,7 @@ function App(){
       releaseCursor:0,soundCursor:0,liveSoundIds:new Set(),waitingByClip:new Map(),waitSummary:new Map(),gapSummary:new Map(),gapLog:[],
       frameProgress:new Map(),frameCallbacks:new Map(),events:[],recorderChunks:[],lastDrawAt:-Infinity,drawTick:-1,
       wakeLock:null,stopWaiting:null,phase:'preparing',
+      liveShuffle:fixedTiming?reelLiveShuffleRef.current:null,
       drawProfiler:createVlogExportDrawProfiler(),
       stats:{frames:0,drawCalls:0,slowFrames:0,gaps:0,corrections:0,playRequests:0,notReadyFrames:0,
         waitingFrames:0,maxDrawMs:0,recordedChunks:0,recordedBytes:0,
@@ -17478,13 +17481,14 @@ function App(){
       if(job.failure) throw new Error(job.failure);
       // 容量優先では録画とCanvasの負荷を抑える。映像フレームが途切れたまま
       // 30fpsを要求し続けるより、24fpsを一定に保つ方を優先する。
-      const exportFps=exportProfile.fps||30;
+      // A timed reel uses tenths of a second, which map to whole frames at 30 fps.
+      const exportFps=fixedTiming?30:exportProfile.fps||30;
       job.stats.exportFps=exportFps;
       const needsAudio=hasAudioInput || !!(bgm?.currentSrc || bgm?.src) || mediaItems.some(c=>c.type!=='photo');
       // Real-time capture can miss an entire 150ms still on a busy device.
       // Opt short reels into the existing frame encoder only if all required
       // codecs and modules are available, otherwise keep real-time capture.
-      if(!exportUsesFrameEngine && reelMode && items.some(c=>c.type==='photo' && c.duration<=0.3)
+      if(!exportUsesFrameEngine && reelMode && (fixedTiming || items.some(c=>c.type==='photo' && c.duration<=0.3))
           && typeof VideoEncoder==='function' && typeof VideoFrame==='function'){
         try{
           const avc=await VideoEncoder.isConfigSupported({codec:'avc1.42001f',width:canvas.width,height:canvas.height,
@@ -24973,7 +24977,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       });
     };
     window.reelStudio={
-      async importMedia(files,seconds,liveDraw,slideImage){
+      async importMedia(files,seconds,liveDraw,slideImage,fixedTiming=false){
         reelPreparingRef.current=true;
         if(liveDraw) setProjectGate(false);
         else{
@@ -24990,6 +24994,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           reelLiveShuffleRef.current={
             id:list[0].id,draw:liveDraw,files:new Map(list.map((clip,index)=>[clip.id,files[index]]))
           };
+          if(fixedTiming){
+            const marked=list.map(clip=>({...clip,_reelFixedTiming:true}));
+            clipsRef.current=marked;setClips(marked);
+          }
         }
         return list.map(clip=>clip.id);
       },
@@ -25253,16 +25261,18 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           }
         }
       },
-      setSlideSeconds(seconds,transition="auto",bounce="soft",sceneMotion="auto"){
+      setSlideSeconds(seconds,transition="auto",bounce="soft",sceneMotion="auto",spans=null){
         const list=clipsRef.current;
         if(!list.some(c=>c.type==='photo' || c._reelMood)) return;
-        const resized=list.map(c=>{
-          if(!seconds || c.type!=='photo') return c;
-          const next={...c,duration:seconds};
-          if(seconds===.15) next._reelShortPhoto=true;else delete next._reelShortPhoto;
+        const resized=list.map((c,i)=>{
+          const duration=spans?.[i] ?? seconds;
+          if(!duration || c.type!=='photo') return c;
+          const next={...c,duration};
+          if(spans) next._reelFixedTiming=true;
+          if(duration===.15) next._reelShortPhoto=true;else delete next._reelShortPhoto;
           return next;
         });
-        const timed=recomputeStarts(resized.map((clip,i)=>{
+        const boundaries=resized.map((clip,i)=>{
           if(clip._reelMood){
             const settings={...clip._reelMood,sceneTransition:sceneMotion};
             const boundary=PuyoReelMoods.boundary(settings,clip,resized[i+1],i);
@@ -25276,7 +25286,14 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             ? {type:'fade',reelBounce:bounce,duration:bounce==='melt' ? .85 : .54}
             : {type,duration:type==='none'?0:type==='page' ? .7 : .45};
           return {...clip,_transitionToNext:boundary};
-        }));
+        });
+        const timed=recomputeStarts(spans ? boundaries.map((clip,i)=>{
+          // A span is the time until the next photo starts, including the transition.
+          const fitted=vlogFitTransition(clip._transitionToNext,clip,boundaries[i+1]);
+          if(!fitted || fitted.type==='none' || i===boundaries.length-1) return clip;
+          return {...clip,duration:clip.duration+fitted.duration,
+            _transitionToNext:{...fitted,requested:fitted.duration}};
+        }) : boundaries);
         const leaks={...lightLeaksRef.current};
         for(const clip of timed){
           if(clip._reelMood || clip._transitionToNext?.type==='none') delete leaks[clip.id];
