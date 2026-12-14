@@ -8297,21 +8297,36 @@ const vlogDbTask=async(stores,mode,run)=>{
       : tx.error||new Error('保存を中断しました。'));
   });
 };
+// ぷよリールの試作（reelDraft）は一時枠なので、作業一覧には出さない。
 const listVlogProjects=()=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
-  tx.objectStore('projects').getAll().onsuccess=e=>set(e.target.result.sort((a,b)=>b.updatedAt-a.updatedAt));
+  tx.objectStore('projects').getAll().onsuccess=e=>set(e.target.result.filter(r=>!r.reelDraft).sort((a,b)=>b.updatedAt-a.updatedAt));
 });
 const readVlogProject=id=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
   tx.objectStore('projects').get(id).onsuccess=e=>set(e.target.result);
 });
-const createVlogProject=(id,name,snapshot=null,assets=[])=>vlogDbTask(assets.length?['projects','assets']:['projects'],'readwrite',(tx)=>{
+const createVlogProject=(id,name,snapshot=null,assets=[],extra={})=>vlogDbTask(assets.length?['projects','assets']:['projects'],'readwrite',(tx)=>{
   for(const asset of assets) tx.objectStore('assets').put(asset);
-  tx.objectStore('projects').add({id,name,revision:0,snapshot,previousSnapshot:null,updatedAt:Date.now()});
+  tx.objectStore('projects').add({...extra,id,name,revision:0,snapshot,previousSnapshot:null,updatedAt:Date.now()});
 });
 const deleteVlogProject=id=>vlogDbTask(['projects'],'readwrite',(tx)=>{tx.objectStore('projects').delete(id);});
 // 名前だけを変える。版（revision）は変えないので、保存の衝突判定には影響しない。
 const renameVlogProject=(id,name)=>vlogDbTask(['projects'],'readwrite',(tx)=>{
   const store=tx.objectStore('projects');
   store.get(id).onsuccess=e=>{ const old=e.target.result; if(old) store.put({...old,name}); };
+});
+// ぷよリールの試作を作品にする（作業一覧に出す）。版は変えない。
+const keepVlogReelDraft=id=>vlogDbTask(['projects'],'readwrite',(tx,set)=>{
+  const store=tx.objectStore('projects');
+  store.get(id).onsuccess=e=>{
+    const old=e.target.result;
+    if(!old) return;
+    const {reelDraft,...kept}=old;
+    store.put(kept);set(true);
+  };
+});
+// ほかのタブ（閉じたタブを含む）が残した、古いぷよリールの試作。
+const listStaleVlogReelDrafts=(tab,before)=>vlogDbTask(['projects'],'readonly',(tx,set)=>{
+  tx.objectStore('projects').getAll().onsuccess=e=>set(e.target.result.filter(r=>r.reelDraft && r.reelDraft.tab!==tab && r.updatedAt<before));
 });
 const writeVlogAsset=asset=>vlogDbTask(['assets'],'readwrite',tx=>{tx.objectStore('assets').put(asset);});
 const readVlogAssets=ids=>vlogDbTask(['assets'],'readonly',(tx,set)=>{
@@ -11717,6 +11732,8 @@ function App(){
   const photoRefs = useRef(new Map());
   const reelLiveShuffleRef = useRef(null);
   const reelMode=window.parent!==window && new URLSearchParams(location.search).has('puyoReel');
+  // 試作の一時枠を作ったぷよリールのタブ。片付けの対象を自分のタブ以外の古いものに絞る。
+  const reelTab=reelMode ? new URLSearchParams(location.search).get('puyoReel')||'' : '';
   const reelPreparingRef = useRef(false);
   const reelCutsRef = useRef(new Map());
   const bgmAudioRef = useRef(null);
@@ -20475,14 +20492,14 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     }
     finally{setProjectBusy(false);}
   };
-  const createNewVlogProject=async(name)=>{
+  const createNewVlogProject=async(name,extra)=>{
     setProjectBusy(true);setProjectError('');
     try{
       if(projectImportBusyRef.current) throw new Error('素材の取り込み完了後に新しく作ってください。');
       if(projectIdRef.current && !(await projectSaveNowRef.current?.())) throw new Error('現在の作業を保存できていません。保存状態を確認してください。');
       const id=`project-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const title=name||`Vlog ${new Date().toLocaleString('ja-JP')}`;
-      await createVlogProject(id,title);
+      await createVlogProject(id,title,null,[],extra);
       try{await navigator.storage?.persist?.();}catch{}
       projectRestoringRef.current=true;resetProjectEditor();
       projectAssetMetaRef.current=new Map();projectIdRef.current=id;projectRevisionRef.current=0;
@@ -24976,13 +24993,23 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           && clip.duration===length && (clip.trimStart||0)===(applied??source.trimStart??0);
       });
     };
+    // stored: 取り込み済みでまだ保存されていない素材。どの作業も使っていなければ一緒に消す。
+    const dropReelDraft=async(record,stored=[])=>{
+      await deleteVlogProject(record.id);
+      await cleanupVlogAssetIds([...stored,...projectAssetIds(record.snapshot),...projectAssetIds(record.previousSnapshot),
+        ...vlogMotionSourceIds(record.snapshot),...vlogMotionSourceIds(record.previousSnapshot)]);
+    };
+    // 閉じたタブの試作は1日たったら片付ける（開いたままのほかのタブの試作を消さないため）。
+    const dropStaleReelDrafts=()=>listStaleVlogReelDrafts(reelTab,Date.now()-864e5)
+      .then(async list=>{for(const record of list) await dropReelDraft(record);}).catch(()=>{});
     window.reelStudio={
       async importMedia(files,seconds,liveDraw,slideImage,fixedTiming=false){
         reelPreparingRef.current=true;
         if(liveDraw) setProjectGate(false);
         else{
-          await createNewVlogProject('ぷよリール '+new Date().toLocaleString('ja-JP'));
+          await createNewVlogProject('ぷよリール '+new Date().toLocaleString('ja-JP'),{reelDraft:{tab:reelTab}});
           if(!projectIdRef.current) throw Error('端末の保存領域を確認してください');
+          dropStaleReelDrafts();
         }
         photoDurationRef.current=seconds;
         await handleVideoUpload(files,slideImage);
@@ -25047,7 +25074,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             const title='ぷよリール '+new Date().toLocaleString('ja-JP');
             const snapshot=projectSnapshot(next);
             snapshot.assets=assets.map(({blob,...meta})=>meta);
-            await createVlogProject(id,title,snapshot,assets);
+            await createVlogProject(id,title,snapshot,assets,{reelDraft:{tab:reelTab}});
+            dropStaleReelDrafts();
             saved=true;
             projectAssetMetaRef.current=new Map(snapshot.assets.map(meta=>[meta.id,meta]));
             projectIdRef.current=id;
@@ -25346,6 +25374,23 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       play:handlePlay,
       stop:handleStop,
       save:async()=>await projectSaveNowRef.current?.() && !projectFailedAssetsRef.current.size,
+      // 「Vlog-Studioで編集」：試作の一時枠を作品にする。
+      async keep(){
+        const id=projectIdRef.current;
+        if(!id || !await keepVlogReelDraft(id)) throw Error('作品として保存できませんでした。もう一度お試しください');
+      },
+      // ぷよリールがこの画面を閉じる前に呼ぶ。試作なら消し、作品なら保存を済ませる。
+      async discard(){
+        const id=projectIdRef.current;
+        if(!id) return;
+        if(!(await readVlogProject(id))?.reelDraft){await projectSaveNowRef.current?.();return;}
+        clearTimeout(projectSaveTimerRef.current);
+        projectRestoringRef.current=true;
+        projectIdRef.current=null;
+        await projectSaveQueueRef.current?.catch?.(()=>{});
+        const record=await readVlogProject(id);
+        if(record?.reelDraft) await dropReelDraft(record,[...projectAssetMetaRef.current.keys()]);
+      },
       exporting:()=>!!exportJobRef.current,
       exportMovie:()=>startExport('all')
     };
