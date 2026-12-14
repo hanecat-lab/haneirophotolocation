@@ -28,9 +28,33 @@ test('short-photo cuts do not erase the chosen effect, which returns at longer d
 });
 
 test('reduced motion replaces movement with fades while keeping explicit cuts',()=>{
-  for(const sceneTransition of ['slide-up','zoom','page','jelly']){
+  for(const sceneTransition of ['slide-up','zoom','page','jelly','flip','black','white']){
     const result=boundary({id:'reel_pop',sceneTransition,animate:false},photo(2),photo(2),0);
     assert.equal(result.type,'fade');assert.equal(result.reelBounce,undefined);
   }
   assert.equal(boundary({id:'reel_pop',sceneTransition:'none',animate:false},photo(2),photo(2),0).type,'none');
+});
+
+
+test('requested choices map to supported transitions in both layouts',()=>{
+  const choices={flip:'横にクルッ',zoom:'ズーム',black:'暗転',white:'ホワイトアウト'};
+  for(const layout of ['collage','slideshow'])for(const [type,label] of Object.entries(choices)){
+    assert.equal(globalThis.PuyoReelMoods.sceneTransitions[type].label,label);
+    const result=boundary({id:'reel_archive',layout,sceneTransition:type},photo(2),photo(2),0);
+    assert.equal(result.type,type);assert.ok(result.duration>0 && result.duration<=.8);
+    assert.equal(boundary({id:'reel_archive',layout,sceneTransition:type},photo(.15),photo(2),0).type,'none');
+  }
+});
+
+test('horizontal flip swaps faces only at the narrow edge, without mirroring the next face',()=>{
+  const {flip}=globalThis.PuyoReelMoods;
+  let depth=0,scales=[],faces=[];
+  const ctx={save(){depth++;},restore(){depth--;},translate(){},scale(x,y){scales.push([x,y]);}};
+  const from=()=>faces.push('from'),to=()=>faces.push('to');
+  flip(ctx,100,200,0,from,to);flip(ctx,100,200,.25,from,to);
+  flip(ctx,100,200,.5,from,to);flip(ctx,100,200,.75,from,to);flip(ctx,100,200,1,from,to);
+  assert.deepEqual(faces,['from','from','to','to']);assert.equal(depth,0);
+  assert.equal(scales.length,4);assert.equal(scales[0][0],1);assert.equal(scales[3][0],1);
+  assert.ok(scales.every(([x,y])=>x>0 && x<=1 && y===1));
+  assert.throws(()=>flip(ctx,100,200,.2,()=>{throw Error('draw failed');},to));assert.equal(depth,0);
 });
