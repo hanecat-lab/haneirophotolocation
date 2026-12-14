@@ -8314,13 +8314,15 @@ const renameVlogProject=(id,name)=>vlogDbTask(['projects'],'readwrite',(tx)=>{
   const store=tx.objectStore('projects');
   store.get(id).onsuccess=e=>{ const old=e.target.result; if(old) store.put({...old,name}); };
 });
-// ぷよリールの試作を作品にする（作業一覧に出す）。版は変えない。
-const keepVlogReelDraft=id=>vlogDbTask(['projects'],'readwrite',(tx,set)=>{
+// ぷよリールの試作を作品にする（作業一覧に出す）。名前とフォルダーも決められる。版は変えない。
+const keepVlogReelDraft=(id,{name,folderId}={})=>vlogDbTask(['projects'],'readwrite',(tx,set)=>{
   const store=tx.objectStore('projects');
   store.get(id).onsuccess=e=>{
     const old=e.target.result;
     if(!old) return;
     const {reelDraft,...kept}=old;
+    if(name) kept.name=name;
+    if(folderId!==undefined){ if(folderId) kept.folderId=folderId; else delete kept.folderId; }
     store.put(kept);set(true);
   };
 });
@@ -8340,6 +8342,15 @@ const readVlogFolders=()=>{
 const writeVlogFolders=list=>{
   try{localStorage.setItem(VLOG_FOLDER_KEY,JSON.stringify(list));}
   catch{throw new Error('フォルダーを保存できませんでした。ブラウザの保存設定をご確認ください。');}
+};
+const addVlogFolder=input=>{
+  const name=String(input||'').trim().slice(0,30);
+  if(!name) throw new Error('フォルダーの名前を入力してください。');
+  const list=readVlogFolders();
+  if(list.some(f=>f.name===name)) throw new Error(`「${name}」というフォルダーはすでにあります。`);
+  const folder={id:`folder-${Date.now()}-${Math.random().toString(36).slice(2)}`,name,createdAt:Date.now()};
+  writeVlogFolders([...list,folder]);
+  return folder;
 };
 // 作業のフォルダーを変える（folderId なしは未分類）。版と更新日時は変えない。
 const moveVlogProjects=(ids,folderId)=>vlogDbTask(['projects'],'readwrite',tx=>{
@@ -11760,11 +11771,14 @@ function App(){
   // 試作の一時枠を作ったぷよリールのタブ。片付けの対象を自分のタブ以外の古いものに絞る。
   const reelTab=reelMode ? new URLSearchParams(location.search).get('puyoReel')||'' : '';
   const reelKeptIdRef = useRef(null);
+  // ぷよリールから開いた編集画面で編集したか。戻るとき、ぷよリールはプレビューを作り直す。
+  const reelEditedRef = useRef(false);
   // 書き出しのために開いた画面で編集を始めたら、試作を作品にする（作業一覧に出す）。
   const keepReelDraftOnEdit=()=>{
     const id=projectIdRef.current;
-    if(!reelMode || !id || reelKeptIdRef.current===id || exportJobRef.current ||
-       !window.frameElement?.classList.contains('open')) return;
+    if(!reelMode || !id || exportJobRef.current || !window.frameElement?.classList.contains('open')) return;
+    reelEditedRef.current=true;
+    if(reelKeptIdRef.current===id) return;
     reelKeptIdRef.current=id;
     keepVlogReelDraft(id).catch(()=>{ if(reelKeptIdRef.current===id) reelKeptIdRef.current=null; });
   };
@@ -20747,10 +20761,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     setProjectError('');
     const name=askVlogFolderName('新しいフォルダーの名前');
     if(!name) return null;
-    const folder={id:`folder-${Date.now()}-${Math.random().toString(36).slice(2)}`,name,createdAt:Date.now()};
-    const list=[...readVlogFolders(),folder];
-    try{writeVlogFolders(list);}catch(error){setProjectError(error.message);return null;}
-    setProjectFolders(list);
+    let folder;
+    try{folder=addVlogFolder(name);}catch(error){setProjectError(error.message);return null;}
+    setProjectFolders(readVlogFolders());
     return folder;
   };
   const renameVlogFolder=folder=>{
@@ -25470,10 +25483,43 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       play:handlePlay,
       stop:handleStop,
       save:async()=>await projectSaveNowRef.current?.() && !projectFailedAssetsRef.current.size,
-      // 「Vlog-Studioで編集」：試作の一時枠を作品にする。
-      async keep(){
+      // 「Vlog-Studioで編集」：試作の一時枠を、名前とフォルダーを付けて作品にする。
+      async keep(options={}){
         const id=projectIdRef.current;
-        if(!id || !await keepVlogReelDraft(id)) throw Error('作品として保存できませんでした。もう一度お試しください');
+        if(!id || !await keepVlogReelDraft(id,options)) throw Error('作品として保存できませんでした。もう一度お試しください');
+        reelKeptIdRef.current=id;
+        if(options.name) setProjectName(options.name);
+      },
+      projectId:()=>projectIdRef.current,
+      // 作品の名前・フォルダーと、作品か試作か。見つからなければ null。
+      async projectInfo(id){
+        const record=id ? await readVlogProject(id) : null;
+        return record ? {id:record.id,name:record.name,folderId:record.folderId||null,kept:!record.reelDraft} : null;
+      },
+      folders:()=>readVlogFolders(),
+      createFolder:name=>addVlogFolder(name),
+      editedInEditor:()=>reelEditedRef.current,
+      // 作品から戻ったぷよリールの編集が作品へ入らないよう、今の中身を新しい試作に写して切り替える。
+      async detach(){
+        const id=projectIdRef.current;
+        if(!id || !(await projectSaveNowRef.current?.())) throw Error('作品を保存できませんでした');
+        clearTimeout(projectSaveTimerRef.current);
+        await projectSaveQueueRef.current?.catch?.(()=>{});
+        const record=await readVlogProject(id);
+        if(!record) throw Error('作品が見つかりません');
+        if(record.reelDraft) return;
+        const draftId=`project-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        await createVlogProject(draftId,'ぷよリール '+new Date().toLocaleString('ja-JP'),record.snapshot,[],{reelDraft:{tab:reelTab}});
+        projectIdRef.current=draftId;
+        projectRevisionRef.current=0;
+        reelKeptIdRef.current=null;
+        reelEditedRef.current=false;
+      },
+      // 「続きを編集」：保存済みの作品をこの画面で開く。素材が見つからないときは選び直す画面になる。
+      async open(id){
+        const record=await readVlogProject(id);
+        if(!record) throw Error('作品が見つかりません。削除された可能性があります');
+        await activateVlogProject(record,{skipSave:true});
         reelKeptIdRef.current=id;
       },
       // ぷよリールがこの画面を閉じる前に呼ぶ。試作なら消し、作品なら保存を済ませる。
