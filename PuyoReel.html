@@ -588,7 +588,12 @@ dialog::backdrop{background:#0a326366}
 #mediaGrid .media-remove[aria-pressed=true]{background:white;color:#1351a1}
 #mediaGrid .removed :is(img,video){opacity:.27}
 #mediaGrid .media-open{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
-#mediaGrid .media-tile.lifted{z-index:3;filter:drop-shadow(0 10px 14px #0d213b59)}
+#mediaGrid .picked .media-open{box-shadow:0 0 0 3px #fff,0 0 0 6px #ff6f61}
+#mediaGrid .media-tile.picked{z-index:2}
+#mediaPick{display:flex;align-items:center;gap:8px;margin:0 0 8px;font-size:12px;font-weight:700;color:#8a2a1c}
+#mediaPick[hidden]{display:none}
+#mediaPick span{flex:1;min-width:0}
+#mediaPick button{flex:none;width:auto;margin:0;padding:8px 14px;min-height:40px;font-size:14px}
 #mediaViewer{width:min(96vw,560px);max-height:96dvh;padding:10px 12px;background:#0f2238;color:white}
 #mediaViewer .row{background:#0f2238;top:-10px}
 #mediaViewer .row button{width:auto;margin:0;padding:8px 14px}
@@ -1272,6 +1277,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <div id="mediaBar">
 <output id="mediaSummary" aria-live="polite"></output>
 <p id="mediaFeedback" role="status"></p>
+<div id="mediaPick" hidden><span role="status">選択中：タップした写真のすぐ後ろに移します。もう一度タップで取り消し</span><button id="mediaFront" type="button">先頭へ</button></div>
 <div id="mediaActions">
 <button id="mediaAdd">＋ 素材を追加</button>
 <button id="mediaReplace">すべて選び直す</button>
@@ -3127,26 +3133,41 @@ function moveMedia(entry,to){
   return true;
 }
 // Tiles that changed place hop there from where they were seen: a squash on take-off, a small
-// stretch on landing. The moved tile makes a higher jump, unless a finger is carrying it.
+// stretch on landing. The moved tile makes a higher jump.
 function hopMediaTiles(before,moved){
   if(!canAnimate()) return;
   // The sheet can shift as a whole when its message line changes. Only a tile's own move hops.
   const grid=mediaGrid.getBoundingClientRect(),gridBefore=before.get(mediaGrid);
   const shiftX=grid.left-gridBefore.left,shiftY=grid.top-gridBefore.top;
+  const view=mediaSheet.getBoundingClientRect();
+  const seen=r=>r.bottom>view.top && r.top<view.bottom;
   for(const item of mediaEntries){
     const old=before.get(item);
-    if(!old || item===moved && mediaDrag?.lifted) continue;
+    if(!old) continue;
     item.hop?.cancel();
     const now=item.tile.getBoundingClientRect();
     const dx=old.left+shiftX-now.left,dy=old.top+shiftY-now.top;
     if(Math.abs(dx)<1 && Math.abs(dy)<1) continue;
-    const lift=item===moved?26:9;
+    if(item===moved){
+      // The chosen tile flies in an arc, lands with a squash, and settles.
+      const lift=Math.min(70,24+Math.hypot(dx,dy)*.12);
+      item.hop=item.tile.animate([
+        {transform:'translate('+dx+'px,'+dy+'px) scale(1.04)'},
+        {transform:'translate('+dx*.45+'px,'+(dy*.45-lift)+'px) scale(.92,1.1)',offset:.5},
+        {transform:'translate(0,0) scale(1.16,.82)',offset:.76},
+        {transform:'translate(0,0) scale(.96,1.05)',offset:.9},
+        {transform:'translate(0,0) scale(1)'}
+      ],{duration:680,easing:'cubic-bezier(.3,.9,.4,1)'});
+      continue;
+    }
+    // With many photos, only tiles that can be seen are animated.
+    if(!seen(now) && !seen({top:old.top+shiftY,bottom:old.bottom+shiftY})) continue;
     item.hop=item.tile.animate([
       {transform:'translate('+dx+'px,'+dy+'px) scale(1.06,.94)'},
-      {transform:'translate('+dx*.4+'px,'+(dy*.4-lift)+'px) scale(.94,1.07)',offset:.45},
+      {transform:'translate('+dx*.4+'px,'+(dy*.4-9)+'px) scale(.94,1.07)',offset:.45},
       {transform:'translate(0,0) scale(1.06,.93)',offset:.78},
       {transform:'translate(0,0) scale(1)'}
-    ],{duration:item===moved?560:420,easing:'cubic-bezier(.22,1,.36,1)'});
+    ],{duration:420,easing:'cubic-bezier(.22,1,.36,1)'});
   }
 }
 function rotateMedia(turn){
@@ -3302,93 +3323,73 @@ $('manageMedia').onclick=()=>{
   appendMedia(playbackFiles(preview),false);
   const hint=$('mediaOrderHint');
   hint.hidden=!mediaEntries.some(canMoveMedia);
-  hint.textContent=preview.mode==='collage'?'写真は長押しして動かすと順番を変えられます。':'長押しして動かすと順番を変えられます。';
+  hint.textContent=(preview.mode==='collage'?'写真は':'')+'長押しで選んでから別の写真をタップすると、その後ろに移せます。';
   mediaSheet.showModal();
   mediaSheet.scrollTop=0;
 };
-// Long-press a tile, then drag it to a new place. A short tap still opens the large view,
-// and a swipe before the press is long enough keeps scrolling the sheet.
+// Long-press a tile to choose it, then tap the tile it should follow. A short tap still opens
+// the large view, and moving the finger before the press is long enough keeps scrolling the sheet.
 const mediaPressDelay=380;
-let mediaDrag=null,suppressMediaClick=false;
-// Where a tile sits in the grid, ignoring hops and the carried tile's offset,
-// so a tile hopping past the finger is not picked up as the drop target.
-function mediaLayoutRect(tile){
-  const grid=mediaGrid.getBoundingClientRect();
-  const left=grid.left+tile.offsetLeft-mediaGrid.offsetLeft,top=grid.top+tile.offsetTop-mediaGrid.offsetTop;
-  return {left,top,right:left+tile.offsetWidth,bottom:top+tile.offsetHeight};
+let mediaPress=null,pickedMedia=null,suppressMediaClick=false;
+function pickMedia(entry){
+  pickedMedia?.tile.classList.remove('picked');
+  pickedMedia=entry;
+  $('mediaPick').hidden=!entry;
+  if(!entry) return;
+  entry.tile.classList.add('picked');
+  $('mediaFront').disabled=mediaEntries.findIndex(canMoveMedia)===mediaEntries.indexOf(entry);
+  if(canAnimate()) entry.tile.animate([
+    {transform:'scale(1)'},{transform:'translateY(-7px) scale(.95,1.06)',offset:.4},{transform:'scale(1.04,.96)',offset:.75},{transform:'scale(1)'}
+  ],{duration:340,easing:'ease-out'});
 }
-function mediaTileAt(x,y,except){
-  return mediaEntries.find(entry=>{
-    if(entry===except || !canMoveMedia(entry)) return false;
-    const r=mediaLayoutRect(entry.tile);
-    return x>=r.left && x<=r.right && y>=r.top && y<=r.bottom;
-  });
+function dropPickedMedia(to){
+  const entry=pickedMedia;
+  pickMedia(null);
+  if(entry && moveMedia(entry,to) && !$('mediaFeedback').textContent)
+    $('mediaFeedback').textContent='順番を変えました。「反映」で確定します。';
 }
-function placeDraggedMedia(drag){
-  const tile=drag.entry.tile;
-  const target=mediaTileAt(drag.x,drag.y,drag.entry);
-  if(target && moveMedia(drag.entry,mediaEntries.indexOf(target))) drag.moved=true;
-  const r=mediaLayoutRect(tile);
-  tile.style.transform='translate('+(drag.x-drag.grabX-r.left)+'px,'+(drag.y-drag.grabY-r.top)+'px) scale(1.06)';
-}
-function liftMedia(drag){
-  if(mediaDrag!==drag || !mediaSheet.open) return;
-  const r=mediaLayoutRect(drag.entry.tile);
-  Object.assign(drag,{lifted:true,grabX:drag.x-r.left,grabY:drag.y-r.top});
-  suppressMediaClick=true;
-  drag.entry.tile.classList.add('lifted');
-  try{drag.entry.open.setPointerCapture(drag.id);}catch{}
-  // Near the top or bottom edge of the sheet, scroll so a tile can travel the whole list.
-  drag.scroll=setInterval(()=>{
-    const box=mediaSheet.getBoundingClientRect();
-    const step=drag.y<box.top+64 ? -9 : drag.y>box.bottom-64 ? 9 : 0;
-    if(!step) return;
-    const before=mediaSheet.scrollTop;
-    mediaSheet.scrollTop+=step;
-    if(mediaSheet.scrollTop!==before) placeDraggedMedia(drag);
-  },30);
-  placeDraggedMedia(drag);
-}
-function endMediaDrag(){
-  const drag=mediaDrag;
-  mediaDrag=null;
-  if(!drag) return;
-  clearTimeout(drag.timer);
-  clearInterval(drag.scroll);
-  if(!drag.lifted) return;
-  drag.entry.tile.classList.remove('lifted');
-  drag.entry.tile.style.transform='';
-  // The click that follows this pointerup must not open the large view.
+function endMediaPress(){
+  clearTimeout(mediaPress?.timer);
+  mediaPress=null;
+  // The click that follows a long press must not open the large view or move anything.
   setTimeout(()=>{suppressMediaClick=false;},0);
-  if(drag.moved && !$('mediaFeedback').textContent) $('mediaFeedback').textContent='順番を変えました。「反映」で確定します。';
 }
 mediaGrid.addEventListener('pointerdown',event=>{
   const open=event.target.closest('.media-open');
   const entry=open && mediaEntries.find(item=>item.open===open);
-  if(!entry || mediaDrag || event.button>0 || !canMoveMedia(entry) || $('mediaFields').disabled) return;
-  const drag={entry,id:event.pointerId,x:event.clientX,y:event.clientY,startX:event.clientX,startY:event.clientY};
-  drag.timer=setTimeout(()=>liftMedia(drag),mediaPressDelay);
-  mediaDrag=drag;
+  if(!entry || mediaPress || event.button>0 || !canMoveMedia(entry) || $('mediaFields').disabled) return;
+  const press={id:event.pointerId,x:event.clientX,y:event.clientY};
+  press.timer=setTimeout(()=>{
+    if(mediaPress!==press || !mediaSheet.open) return;
+    suppressMediaClick=true;
+    pickMedia(pickedMedia===entry?null:entry);
+  },mediaPressDelay);
+  mediaPress=press;
 });
 mediaGrid.addEventListener('pointermove',event=>{
-  const drag=mediaDrag;
-  if(!drag || drag.id!==event.pointerId) return;
-  drag.x=event.clientX;drag.y=event.clientY;
-  if(drag.lifted){event.preventDefault();placeDraggedMedia(drag);}
-  else if(Math.hypot(drag.x-drag.startX,drag.y-drag.startY)>8) endMediaDrag();
+  if(mediaPress?.id===event.pointerId && Math.hypot(event.clientX-mediaPress.x,event.clientY-mediaPress.y)>8) endMediaPress();
 });
 for(const type of ['pointerup','pointercancel']){
-  mediaGrid.addEventListener(type,event=>{if(mediaDrag?.id===event.pointerId) endMediaDrag();});
+  mediaGrid.addEventListener(type,event=>{if(mediaPress?.id===event.pointerId) endMediaPress();});
 }
-// Keep the page still while a tile is held. Without this, touch would scroll the sheet instead.
-mediaGrid.addEventListener('touchmove',event=>{if(mediaDrag?.lifted) event.preventDefault();},{passive:false});
-mediaGrid.addEventListener('contextmenu',event=>{if(mediaDrag) event.preventDefault();});
+mediaGrid.addEventListener('contextmenu',event=>{if(mediaPress || suppressMediaClick) event.preventDefault();});
+// While a tile is chosen, a tap on a tile places it right after that tile instead of opening it.
 mediaGrid.addEventListener('click',event=>{
-  if(!suppressMediaClick) return;
-  suppressMediaClick=false;
+  const open=event.target.closest('.media-open');
+  if(!open) return;
+  if(!suppressMediaClick && !pickedMedia) return;
   event.preventDefault();
   event.stopPropagation();
+  if(suppressMediaClick){suppressMediaClick=false;return;}
+  const target=mediaEntries.find(item=>item.open===open);
+  if(!target || target===pickedMedia) return pickMedia(null);
+  if(!canMoveMedia(target)) return;
+  const from=mediaEntries.indexOf(pickedMedia),at=mediaEntries.indexOf(target);
+  dropPickedMedia(at-(from<at?1:0)+1);
 },true);
+$('mediaFront').onclick=()=>{
+  if(pickedMedia) dropPickedMedia(mediaEntries.findIndex(canMoveMedia));
+};
 $('mediaAdd').onclick=()=>$('moreMedia').click();
 $('mediaReplace').onclick=()=>$('replaceMedia').click();
 $('replaceMedia').onchange=event=>{
@@ -3416,7 +3417,7 @@ function clearMediaEntries(){
   mediaEntries=[];
   mediaGrid.replaceChildren();
 }
-mediaSheet.onclose=()=>{if(!mediaSheet.open){endMediaDrag();clearMediaEntries();}};
+mediaSheet.onclose=()=>{if(!mediaSheet.open){endMediaPress();pickMedia(null);clearMediaEntries();}};
 $('mediaApply').onclick=async()=>{
   if($('mediaApply').disabled || $('mediaFields').disabled) return;
   $('mediaFields').disabled=$('mediaCancel').disabled=true;
