@@ -457,6 +457,8 @@ a{text-decoration:none}
 /* Keep the sheet's top in one place, so the slimes do not jump when a step changes the height. */
 #exportSheet{margin-top:max(16px,7dvh);margin-bottom:auto}
 #exportWarning:empty{display:none}
+#exportStall:empty{display:none}
+#exportStall{font-size:13px;font-weight:700;line-height:1.5;margin:6px 0;color:#B3261E}
 /* The title row is as tall while running as with the close button, so nothing below it moves. */
 #exportSheet>.row{min-height:calc(34px + 20px);box-sizing:border-box}
 #exportWarning{font-size:13px;font-weight:700;line-height:1.5;padding:8px 12px;border-radius:12px;background:#FBEFC9;color:#6B4A00;border:1px solid #D9B85C}
@@ -1350,6 +1352,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <div id="exportRunning">
 <p id="exportProgressText" role="status" aria-live="polite"></p>
 <progress id="exportProgress" max="100" aria-label="書き出しの進行状況"></progress>
+<p id="exportStall"></p>
 <p id="exportWarning" role="note"></p>
 <button id="exportCancel" class="secondary" type="button">中止</button>
 <details id="exportLive" open hidden><summary>診断（?diag=1）</summary><textarea id="exportLiveText" readonly aria-label="書き出し中の診断"></textarea><button id="exportLiveCopy" class="secondary" type="button">診断をコピー</button></details>
@@ -3692,9 +3695,9 @@ async function detachFromProject(){
   }finally{restoring=false;}
 }
 // Record the edited shuffle into the Vlog-Studio timeline before exporting or editing it there.
-async function finishShuffle(report){
+async function finishShuffle(report,signal){
   studio().stop();
-  preview.recordedShuffle ??= await preview.shuffle.record(preview.positions,report);
+  preview.recordedShuffle ??= await preview.shuffle.record(preview.positions,report,signal);
   await studio().finishLiveShuffle(preview.recordedShuffle);
   preview.recordedShuffle=null;
   preview.shuffleDirty=false;
@@ -3768,6 +3771,9 @@ let exportRunning=false,exportCancelled=false,exportResult=null;
 const exportParams=new URLSearchParams(location.search);
 const exportDiag=exportParams.has('diag');
 let exportLiveInfo={},exportAudioPrimed='';
+// Set while the shuffle is made: the cancel button calls it.
+let cancelShuffleWait=null;
+const stuckCancelMessage='中止を押しましたが、書き出しが止まりませんでした。画面を閉じてから、もう一度お試しください。直らないときはページを開き直してください。';
 // Keep the screen on from PuyoReel's own page. Asked for inside the export tap, which iPhone requires.
 let exportWakeLock=null,exportWakeState='';
 function holdExportWake(){
@@ -3905,23 +3911,45 @@ async function exportInReel(){
   exportView('running');
   $('exportSteps').hidden=!needsShuffle;
   $('exportWarning').textContent='';
+  showExportStall(0);
   if(!sheet.open) sheet.showModal();
   if(needsShuffle){
     exportStep('shuffle');
-    $('exportCancel').hidden=true;
+    $('exportCancel').hidden=false;
     $('exportProgress').removeAttribute('value');
     $('exportProgressText').textContent='シャッフル動画を作成しています';
     try{$('exportWarning').textContent=exportWarningText(studio().exportState());}catch{}
+    // Cancel stops the recording. If the shuffle still has not ended 5 seconds later, stop waiting for it.
+    const abort=new AbortController();
+    let giveUp,movedAt=performance.now();
+    const stuck=new Promise(resolve=>giveUp=resolve);
+    cancelShuffleWait=()=>{abort.abort();setTimeout(giveUp,5000);};
+    const watch=setInterval(()=>showExportStall(exportCancelled?0:movedAt,10),1000);
+    let result;
     try{
-      await finishShuffle(message=>{
+      result=await Promise.race([finishShuffle(message=>{
+        movedAt=performance.now();
+        showExportStall(0);
         $('exportProgressText').textContent=message;
         // "シャッフルを作成中 10 / 15秒": walk and fill the bar by that share.
         const [,done,total]=message.match(/(\d+)\s*\/\s*(\d+)/)||[];
         if(total>0){$('exportProgress').value=Math.round(done/total*100);walkSlimes(done/total);}
-      });
+      },abort.signal).then(()=>'made'),stuck.then(()=>'stuck')]);
     }catch(error){
-      return showExportFailure({message:'シャッフル動画を作成できませんでした。'+error.message});
+      result=exportCancelled?'cancelled':error;
+    }finally{
+      clearInterval(watch);
+      cancelShuffleWait=null;
+      showExportStall(0);
     }
+    if(result==='stuck') return showExportFailure({message:stuckCancelMessage});
+    if(exportCancelled){
+      exportRunning=false;
+      closeExportSheet();
+      $('status').textContent='書き出しを中止しました';
+      return;
+    }
+    if(result!=='made') return showExportFailure({message:'シャッフル動画を作成できませんでした。'+result.message});
     stageClear();
   }
   exportStep('movie');
@@ -3932,6 +3960,7 @@ async function exportInReel(){
   $('exportLive').hidden=!exportDiag;
   Promise.resolve(api.exportMovie(exportQuality)).catch(error=>{failure=error;exportLiveInfo.failure=String(error?.message||error);})
     .finally(()=>{settled=true;exportLiveInfo.settled=true;});
+  let moved='',movedAt=performance.now(),cancelSince=0;
   for(;;){
     const state=studio().exportState();
     if(exportLiveInfo.polls++%4===0) showExportLive(state);
@@ -3939,9 +3968,20 @@ async function exportInReel(){
     if((seen || settled) && (state.status==='done' || state.status==='error')) return finishExport(state);
     if(settled && state.status==='idle' && ++idleAfter>4)
       return showExportFailure({message:failure?.message || '書き出しを始められませんでした。もう一度お試しください。'});
+    const now=performance.now();
+    if(state.status+'|'+state.progress!==moved){moved=state.status+'|'+state.progress;movedAt=now;}
+    if(exportCancelled && !cancelSince) cancelSince=now;
+    if(cancelSince && now-cancelSince>5000) return showExportFailure({message:stuckCancelMessage});
     showExportProgress(state);
+    // While verifying there is no cancel button, so there is nothing to suggest.
+    showExportStall(exportCancelled || state.status==='verifying' ? 0 : movedAt,30);
     await new Promise(resolve=>setTimeout(resolve,250));
   }
+}
+// Say so when the export has not moved for a while. It never stops the export on its own.
+function showExportStall(since,limit){
+  const seconds=since?Math.floor((performance.now()-since)/1000):0;
+  $('exportStall').textContent=seconds>=limit?seconds+'秒間進んでいません。中止してもう一度お試しください':'';
 }
 function showExportProgress(state){
   const {status,progress,eta}=state;
@@ -4030,6 +4070,7 @@ $('exportSave').onclick=async()=>{
 };
 $('exportCancel').onclick=()=>{
   exportCancelled=true;
+  if(cancelShuffleWait) return cancelShuffleWait();
   exportLiveInfo.cancelAt=performance.now();
   showExportLive(studio().exportState());
   studio().cancelExport();
