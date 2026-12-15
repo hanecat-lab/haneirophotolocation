@@ -8013,6 +8013,9 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
   }catch{return null;}
 };
 
+// 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
+const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
+  ct:Number((video.currentTime||0).toFixed(2))} : null;
 const VLOG_EXPORT_PROFILES={
   // short: 書き出しの短い辺（9:16 なら幅、16:9 なら高さ）。fps と音の量も選択肢ごとに持つ。
   quality:{label:'画質優先',videoBitrate:5000000,short:720,fps:30,audioBitrate:128000},
@@ -11852,6 +11855,9 @@ function App(){
   const lightFrameCanvasRef = useRef(null);
   // ぷよリールの「写真を重ねていく」：下に重なった写真の描画を、写真が切り替わるまで使い回す控え。
   const reelStackLayerRef = useRef(null);
+  // 観測用（ぷよリールの ?diag=1）: 動画に入るときの準備から動き出すまで、写真を重ねる描画の内訳。
+  const reelVideoTraceRef = useRef([]);
+  const reelStackDiagRef = useRef(null);
   const transitionFilterCanvasesRef=useRef([]);
   const lightCompareHeldRef = useRef(false);
   const lightCompareClipIdRef = useRef(null);
@@ -13970,7 +13976,16 @@ function App(){
           // 下の写真は写真が切り替わるまで変わらないので、描いた直後の画面を控えて次のコマから貼る。
           // 控えは拡大なしで作り、ズームパンチ中は今の拡大をかけて貼る（紙は一色で拡大は1倍以上なので見た目は同じ）。
           // 外側がもともと拡大・半透明の間は控えを使わず、そのつど描く。
-          const drawBelow=paint=>{
+          // 観測用: 新しい写真の初回と2回目以降の描画、下の写真の描き直しを分けて測る（プレビューのみ）。
+          const stackDiag=!exportClips ? (reelStackDiagRef.current ||= {seen:new Set(),first:[0,0,0],later:[0,0,0],below:[0,0,0]}) : null;
+          const timed=(slot,fn)=>{
+            if(!stackDiag) return fn();
+            const start=performance.now(),result=fn(),ms=performance.now()-start,entry=stackDiag[slot];
+            entry[0]+=ms;entry[1]++;entry[2]=Math.max(entry[2],ms);
+            return result;
+          };
+          const drawBelow=draw=>{
+            const paint=()=>timed('below',draw);
             const plain=!!outerTransform?.isIdentity && ctx.globalAlpha===1;
             const key=[c,cw,ch,paperColor,activeFilterRef.current,filterIntensityRef.current,clip.id,...belowClips];
             const layer=reelStackLayerRef.current;
@@ -13995,7 +14010,12 @@ function App(){
             ctx.restore();
             if(zoomed) pasteLayer(canvas);
           };
-          return finish(PuyoReelMoods.stack(ctx,cw,ch,below,{pose:stack.pose,draw:()=>drawClip(clip,lTime,...args)},
+          const drawCurrent=()=>{
+            const slot=stackDiag && !stackDiag.seen.has(clip.id) ? 'first' : 'later';
+            stackDiag?.seen.add(clip.id);
+            return timed(slot,()=>drawClip(clip,lTime,...args));
+          };
+          return finish(PuyoReelMoods.stack(ctx,cw,ch,below,{pose:stack.pose,draw:drawCurrent},
             lTime/Math.max(.05,Math.min(.3,clip.duration*.5)),drawBelow));
         }
         return finish(drawClip(clip,lTime,...args));
@@ -16214,6 +16234,25 @@ function App(){
       waitReasons.push('clip-switch');
       state.frozenOutgoingId=null;
     }
+    // 観測用（ぷよリールの ?diag=1）: 動画に入るたび、準備したとき・切れ目の状態と、絵が出る・再生が始まる・時計が動き出すまでを控える。
+    if(active?.type==='video'){
+      const video=videoRefs.current.get(active.id);
+      let trace=state.diagVideo;
+      if(trace?.id!==active.id){
+        const prep=state.diagPrep?.id===active.id ? state.diagPrep : null;
+        trace=state.diagVideo={id:active.id,index,at:now,entry:vlogDiagVideoState(video),
+          prep:prep && {before:Math.round(now-prep.at),gap:prep.gap,start:prep.start,doneMs:prep.doneMs??null}};
+        const traces=reelVideoTraceRef.current;
+        traces.push(trace);if(traces.length>8) traces.shift();
+      }
+      if(!trace.done){
+        const ms=Math.round(now-trace.at);
+        if(trace.ready==null && video?.readyState>=2 && !video.seeking) trace.ready=ms;
+        if(trace.playing==null && video && !video.paused) trace.playing=ms;
+        if(trace.moving==null && t-active.timelineStart>=.03) trace.moving=ms;
+        if(ms>3000 || (trace.ready!=null && trace.playing!=null && trace.moving!=null)) trace.done=true;
+      }
+    }else state.diagVideo=null;
     const trans=active?._transitionToNext;
     const transDur=trans?.type && trans.type!=='none' && index<clipsNow.length-1 ? trans.duration||0.5 : 0;
     const overlapStart=active ? active.timelineStart+active.duration-transDur : Infinity;
@@ -16229,8 +16268,12 @@ function App(){
     }
     if(cutNextVideo && cutNextVideo.paused && t>=cutNext.timelineStart-1.2 && t<cutNext.timelineStart &&
        state.cutPreparedId!==cutNext.id){
-      if(positionPreviewVideo(cutNextVideo,cutNext,cutNext.trimStart||0,'cut-prepare'))
+      if(state.diagPrep?.id!==cutNext.id)
+        state.diagPrep={id:cutNext.id,at:now,start:vlogDiagVideoState(cutNextVideo),gap:Number((cutNext.timelineStart-t).toFixed(2))};
+      if(positionPreviewVideo(cutNextVideo,cutNext,cutNext.trimStart||0,'cut-prepare')){
         state.cutPreparedId=cutNext.id;
+        state.diagPrep.doneMs=Math.round(now-state.diagPrep.at);
+      }
     }
     // Crossfade時の次のクリップのGain制御
     let crossfadeIncomingReady=true;
@@ -25600,6 +25643,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         return {index,type:clip?.type||null,into:clip?t-clip.timelineStart:0,next:next?.type||null,
           transition:switching?trans.type:null,waitReason:previewDiagnosticRef.current.waitReason||''};
       },
+      // 観測用（ぷよリールの ?diag=1）: 動画の入りの記録と、写真を重ねる描画の内訳。clear で消す。
+      diagVideos:clear=>{ if(clear) reelVideoTraceRef.current=[]; return reelVideoTraceRef.current.map(trace=>({...trace})); },
+      diagStack:clear=>{ if(clear) reelStackDiagRef.current=null; const d=reelStackDiagRef.current; return d && {first:d.first,later:d.later,below:d.below}; },
       // 観測用（ぷよリールの ?diag=1）: 読み込んだ写真の画素数と、描画先の大きさ。
       diagMedia:()=>{
         const sizes=[...photoRefs.current.values()].map(img=>[img?.naturalWidth||img?.width||0,img?.naturalHeight||img?.height||0])
