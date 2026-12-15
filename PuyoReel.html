@@ -4333,21 +4333,52 @@ let exportLiveInfo={},exportAudioPrimed='';
 // thread, so the gap between animation frames while playing includes its drawing too.
 const previewDiag={log:[]};
 function resetPreviewDiag(){
-  Object.assign(previewDiag,{frames:0,gapSum:0,gapMax:0,slow:0,wall:0,media:0,last:0,lastMedia:null,paints:0,paintSum:0,paintMax:0});
+  Object.assign(previewDiag,{frames:0,gapSum:0,gapMax:0,slow:0,wall:0,media:0,last:0,lastMedia:null,paints:0,paintSum:0,paintMax:0,
+    stalls:[],stallKinds:{},waits:[],waitKinds:{},waitTotal:0,waitCount:0,wait:null});
   const moods=preview?.frame?.contentWindow?.PuyoReelMoods;
   if(moods) moods.stats={};
 }
 resetPreviewDiag();
+// What was on screen at a timeline time: "動画2本目 開始0.1秒後" or "写真→動画の切り替え中（fade）".
+function describePreviewAt(api,time){
+  let at=null;try{at=api?.diagAt?.(time);}catch{}
+  if(!at || at.index<0) return {kind:'不明',text:`${time.toFixed(2)}秒`,wait:''};
+  const name=type=>type==='video'?'動画':type==='photo'?'写真':type||'なし';
+  const kind=at.transition?`${name(at.type)}→${name(at.next)}の切り替え中`:name(at.type);
+  return {kind,wait:at.waitReason,
+    text:`${time.toFixed(2)}秒 ${kind}${at.transition?`（${at.transition}）`:''}・${at.index+1}番目の開始${at.into.toFixed(2)}秒後`};
+}
+function keepPreviewEvent(list,kinds,entry){
+  kinds[entry.kind]=(kinds[entry.kind]||0)+1;
+  list.unshift(entry);list.length=Math.min(list.length,8);
+}
+function endPreviewWait(){
+  const wait=previewDiag.wait;
+  previewDiag.wait=null;
+  if(!wait || wait.ms<100) return;
+  previewDiag.waitTotal+=wait.ms;previewDiag.waitCount++;
+  keepPreviewEvent(previewDiag.waits,previewDiag.waitKinds,wait);
+}
 function notePreviewFrame(now,api){
   const time=api?.playing() ? api.time?.() : null;
-  if(time==null || !now){previewDiag.last=0;previewDiag.lastMedia=null;return;}
+  if(time==null || !now){endPreviewWait();previewDiag.last=0;previewDiag.lastMedia=null;return;}
   if(previewDiag.last){
     const gap=now-previewDiag.last;
     previewDiag.frames++;previewDiag.gapSum+=gap;previewDiag.gapMax=Math.max(previewDiag.gapMax,gap);
-    if(gap>50) previewDiag.slow++;
+    // A stall: this page's frames stopped, so something blocked the thread (drawing, decoding...).
+    if(gap>50){
+      previewDiag.slow++;
+      const at=describePreviewAt(api,previewDiag.lastMedia);
+      keepPreviewEvent(previewDiag.stalls,previewDiag.stallKinds,{...at,ms:gap});
+    }
     // Seeking jumps the time; count only ordinary progress.
     const advanced=(time-previewDiag.lastMedia)*1000;
     if(advanced>=0 && advanced<gap*3){previewDiag.wall+=gap;previewDiag.media+=advanced;}
+    // A wait: frames go on but the time does not move (the preview holds for a video, for instance).
+    if(Math.abs(advanced)<.5){
+      previewDiag.wait ??= {...describePreviewAt(api,time),ms:0};
+      previewDiag.wait.ms+=gap;
+    }else endPreviewWait();
   }
   previewDiag.last=now;previewDiag.lastMedia=time;
 }
@@ -4361,6 +4392,7 @@ function notePreviewRebuild(text){
   const moods=preview?.frame?.contentWindow?.PuyoReelMoods;
   if(moods && !moods.stats) moods.stats={};
 }
+const kindsText=kinds=>Object.entries(kinds).map(([kind,count])=>`${kind} ${count}回`).join('・')||'なし';
 function renderPreviewDiag(){
   if(!$('previewDiag').open || document.activeElement===$('previewDiagText')) return;
   const d=previewDiag,api=studio(),ms=(sum,count)=>count?(sum/count).toFixed(1):'-';
@@ -4373,6 +4405,10 @@ function renderPreviewDiag(){
     `再生中の画面書き換え: ${d.frames?(1000/(d.gapSum/d.frames)).toFixed(1):'-'}fps（間隔 平均 ${ms(d.gapSum,d.frames)}ms・最大 ${d.gapMax.toFixed(0)}ms・50ms超 ${d.slow}回 / ${d.frames}回）`,
     `再生の進み: 実時間の ${d.wall?(d.media/d.wall*100).toFixed(0):'-'}%（100%未満ならプレビューが遅れている）`,
     `プレビューへの写し: 平均 ${ms(d.paintSum,d.paints)}ms・最大 ${d.paintMax.toFixed(1)}ms（${d.paints}回）`,
+    `詰まり（書き換えが50ms超）の内訳: ${kindsText(d.stallKinds)}`,
+    ...d.stalls.map(e=>`  ${e.text} ${e.ms.toFixed(0)}ms${e.wait?` 待ち:${e.wait}`:''}`),
+    `待ち（書き換えは続くが再生位置が止まる・0.1秒以上）: 合計 ${(d.waitTotal/1000).toFixed(1)}秒・${d.waitCount}回 ${kindsText(d.waitKinds)}`,
+    ...d.waits.map(e=>`  ${e.text} ${e.ms.toFixed(0)}ms${e.wait?` 待ち:${e.wait}`:''}`),
     `写真を重ねる描画: ${effect('stack')}`,
     `ピントの描画: ${effect('defocus')}`,
     media?`取り込んだ写真: ${media.photos}枚・最大辺 ${media.maxSide}px・合計 ${media.megapixels.toFixed(1)}MP / 動画 ${media.videos}本 / 描画先 ${media.canvas.join('×')}`
