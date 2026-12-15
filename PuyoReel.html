@@ -595,6 +595,7 @@ dialog::backdrop{background:#0a326366}
 #tempoPanel{border-bottom:1px solid #fff9;padding-bottom:12px;margin-bottom:10px}
 #tempoPanel .tempo-toggle{display:flex;align-items:center;gap:8px;font-weight:750;min-height:40px}
 #tempoPanel .tempo-toggle input{width:20px;height:20px;margin:0}
+#tempoPanel .tempo-toggle[hidden]{display:none}
 #tempoPanel .tempo-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0;flex-wrap:wrap}
 #tempoPanel .tempo-bpm{display:flex;align-items:center;gap:6px;font-weight:750}
 #tempoBpm{width:5em;padding:8px;font:inherit;border:1px solid #a7cced;border-radius:10px}
@@ -1115,6 +1116,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <option value="10">10秒</option>
 </select></label>
 <div id="tempoPanel" hidden>
+<label class="tempo-toggle" id="dynamicsToggle"><input id="dynamicsOn" type="checkbox" checked> 緩急をつける（ゆったり→加速→最後に溜め）</label>
 <label class="tempo-toggle"><input id="tempoOn" type="checkbox"> テンポ（BPM）で合わせる</label>
 <div id="tempoControls" hidden>
 <div class="tempo-row">
@@ -1844,6 +1846,33 @@ function loadShuffleSettings(values){
 let tempo={on:false,bpm:120,beats:1};
 const tempoBeatLabels={0.5:'½拍',1:'1拍',2:'2拍',4:'4拍'};
 function tempoSeconds(){return 60/tempo.bpm*tempo.beats;}
+// 緩急: 1画面の長さ（unit）の倍・半分だけで変え、切り替えを拍の格子に乗せたまま
+// 導入2→展開1→山場½→戻り1→最後の溜め、と配分する。動画は今の長さのまま。
+// 区間はフレーズ（8拍、写真が少ないときは4拍）ごとに組み、展開はフレーズ単位で置く。
+// 端数は導入（2拍の後に1拍を混ぜる）と山場（½拍の枚数）で吸収し、速さの変わり目を区切りに揃える。
+let dynamics=true;
+function dynamicSpans(kinds,unit){
+  if(!kinds || !(unit>0)) return null;
+  const photos=kinds.filter(kind=>kind==='photo').length;
+  if(photos<3) return null;
+  const body=photos-1;
+  const fast=unit/2>=0.25?0.5:1;
+  const hold=[8,4,2].find(n=>n*unit<=4)||2;
+  let slow,introFast=0,dev,climax=0,back=0;
+  if(body<7){
+    slow=body>=4?2:0;dev=body-slow;
+  }else{
+    const B=body>=15?8:4;
+    // 導入はB/2〜3B/4枚、山場のフレーズは1.25B〜2B枚（理想はB/2と1.5B）でB拍ずつ。
+    const phrases=Math.floor((body-(2*B-1))/B),rest=body-phrases*B;
+    const intro=B/2+Math.min(B/4,Math.max(0,Math.floor((rest-2*B)/2))),peak=rest-intro;
+    slow=B-intro;introFast=2*intro-B;dev=phrases*B;climax=2*(peak-B);back=2*B-peak;
+  }
+  const units=[...Array(slow).fill(2),...Array(introFast+dev).fill(1),
+    ...Array(climax).fill(fast),...Array(back).fill(1),hold];
+  let index=0;
+  return kinds.map(kind=>kind==='photo'?units[index++]*unit:undefined);
+}
 function normalizeTempo(value){
   const bpm=Math.round(Number(value?.bpm)),beats=Number(value?.beats);
   return {on:!!value?.on,bpm:bpm>=40 && bpm<=240?bpm:120,beats:[0.5,1,2,4].includes(beats)?beats:1};
@@ -1888,6 +1917,8 @@ function syncTempoPanel(){
   if(panel.previousElementSibling!==anchor) anchor.after(panel);
   panel.hidden=!!preview?.timed || anchor.hidden || (!shuffleMode && $('timing').hidden);
   $('tempoOn').checked=tempo.on;
+  $('dynamicsToggle').hidden=shuffleMode;
+  $('dynamicsOn').checked=dynamics;
   $('tempoControls').hidden=!tempo.on;
   if(document.activeElement!==$('tempoBpm')) $('tempoBpm').value=tempo.bpm;
   for(const button of $('tempoPresets').children) button.setAttribute('aria-pressed',Number(button.dataset.bpm)===tempo.bpm);
@@ -1911,6 +1942,10 @@ function changeTempo(next){
 // Tempo controls handle their own changes. Keep them from reaching the shuffle settings.
 $('tempoPanel').addEventListener('change',event=>event.stopPropagation());
 $('tempoOn').onchange=()=>changeTempo({on:$('tempoOn').checked});
+$('dynamicsOn').onchange=()=>{
+  dynamics=$('dynamicsOn').checked;
+  if(!$('result').hidden && preview && mode!=='shuffle') $('seconds').onchange({target:$('seconds')});
+};
 $('tempoBpm').onchange=()=>changeTempo({bpm:$('tempoBpm').value});
 for(const button of $('tempoPresets').children) button.onclick=()=>changeTempo({bpm:button.dataset.bpm});
 for(const input of document.getElementsByName('tempoBeats')) input.onchange=()=>changeTempo({beats:input.value});
@@ -2467,7 +2502,9 @@ function applyTiming(reel=preview){
   $('timingHint').hidden=!quickCut(seconds);
   // Keep manual durations while the selected mood supplies the transitions.
   // A tempo span is the time until the next photo starts, so transitions do not drift off the beat.
-  const spans=reel.timed?.plan.spans || (tempo.on ? tempoSeconds() : null);
+  const unit=tempo.on ? tempoSeconds() : seconds;
+  const spans=reel.timed?.plan.spans || (dynamics && dynamicSpans(studio(reel).clipKinds?.(),unit))
+    || (tempo.on ? tempoSeconds() : null);
   studio(reel).setSlideSeconds(seconds,quickCut(seconds)?'none':transition,bounce,sceneMotions[reel.mode]||'auto',spans);
 }
 async function showLook(reel=preview){
@@ -5126,11 +5163,12 @@ function reelSettings(){
     mode,grid:gridKey,style:{...design},look:$('look').value,filter:$('filter').value,
     filterIntensity,texture:textureSettings?{...textureSettings}:null,textureManual,legacyTexture,colorOnly,
     seconds:$('seconds').value,shuffle:shuffleSettings.map(select=>select.value),motion:appliedShuffleMotion,sceneMotions:{...sceneMotions},
-    tempo:{...tempo}
+    tempo:{...tempo},dynamics
   };
 }
 function loadSettings(settings){
   // Create the tempo options first so the saved seconds and interval can select them.
+  dynamics=settings.dynamics!==false;
   setTempo(settings.tempo);
   filterIntensity=Number.isFinite(settings.filterIntensity)?Math.max(0,Math.min(200,settings.filterIntensity)):null;
   textureSettings=colorFilters.normalize(settings.texture);textureManual=!!settings.textureManual;
@@ -5229,7 +5267,7 @@ async function restoreStillEdit(target){
   if(target.resolvedLook!==before.resolvedLook || target.look!==before.look){
     await applyLook(preview,target.resolvedLook);
     applyTiming();
-  }else if(target.seconds!==before.seconds || JSON.stringify(target.sceneMotions)!==JSON.stringify(before.sceneMotions)) applyTiming();
+  }else if(target.seconds!==before.seconds || target.dynamics!==before.dynamics || JSON.stringify(target.sceneMotions)!==JSON.stringify(before.sceneMotions)) applyTiming();
   await showLook();
   $('videoRange').value=target.videoRange;
   Object.assign(preview,{style:design,positions,seconds:target.seconds,videoRange:target.videoRange});
