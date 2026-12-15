@@ -13943,10 +13943,31 @@ function App(){
       }
     };
     const drawSingleClip=(clip,lTime,...args)=>{
-      if(!clip?._reelMood) return drawSingleClipBase(clip,lTime,...args);
-      return PuyoReelMoods.frame(c.getContext('2d'),cw,ch,
-        {...clip._reelMood,texture:clip._reelTexture},
-        lTime,clip.duration,()=>drawSingleClipBase(clip,lTime,...args));
+      // ぷよリールの緩急の山場：写真の頭で一瞬ふくらんで戻る（拍を刻むズームパンチ）。時刻だけで決まるので書き出しも同じ。
+      const punch=clip?._reelPunch && clip._reelMood?.animate!==false && lTime>=0 && lTime<.2
+        ? .05*Math.pow(1-lTime/.2,2) : 0;
+      if(punch){ ctx.save(); ctx.translate(cw/2,ch/2); ctx.scale(1+punch,1+punch); ctx.translate(-cw/2,-ch/2); }
+      const drawClip=(target,time,...rest)=>!target?._reelMood ? drawSingleClipBase(target,time,...rest)
+        : PuyoReelMoods.frame(c.getContext('2d'),cw,ch,
+          {...target._reelMood,texture:target._reelTexture},
+          time,target.duration,()=>drawSingleClipBase(target,time,...rest));
+      // ぷよリールの緩急：最初の画はぼけからピントが合い、最後の画はぼけて終わる。
+      const focusSpan=Math.min(.8,(clip?.duration||0)*.5);
+      const focus=clip?._reelFocus && clip._reelMood?.animate!==false && focusSpan>0
+        ? (clip._reelFocus==='in' ? 1-lTime/focusSpan : (lTime-(clip.duration-focusSpan))/focusSpan) : 0;
+      const finish=result=>{ if(focus>0) PuyoReelMoods.defocus?.(ctx,cw,ch,focus); return result; };
+      try{
+        // ぷよリールのスライドショー「写真を重ねていく」：直前の写真をプリントとして下に残し、上に置いていく。
+        const stack=clip?._reelStack;
+        if(stack && PuyoReelMoods.stack){
+          const list=exportClips||clipsRef.current;
+          const below=stack.below.map(id=>list.find(item=>item.id===id)).filter(Boolean)
+            .map(item=>({pose:item._reelStack?.pose,draw:()=>drawSingleClipBase(item,Math.max(0,item.duration-.01))}));
+          return finish(PuyoReelMoods.stack(ctx,cw,ch,below,{pose:stack.pose,draw:()=>drawClip(clip,lTime,...args)},
+            lTime/Math.max(.05,Math.min(.3,clip.duration*.5))));
+        }
+        return finish(drawClip(clip,lTime,...args));
+      }finally{ if(punch) ctx.restore(); }
     };
 
     try{
@@ -14002,6 +14023,11 @@ function App(){
           ctx.filter='none';
           drawSingleClip(toClip, toLocal, prog);
         }
+      } else if(transitionType==='focus' && PuyoReelMoods.defocus){
+        // ピント送り：前の画がぼけていき、いちばんぼけたところで入れ替わって、次の画のピントが合う。
+        if(prog<.6) drawSingleClip(fromClip,fromLocal,1);
+        if(prog>.4) drawSingleClip(toClip,toLocal,prog<.6?(prog-.4)/.2:1);
+        PuyoReelMoods.defocus(ctx,cw,ch,1-Math.abs(prog*2-1));
       } else if(transitionType==='flip'){
         PuyoReelMoods.flip(ctx,cw,ch,prog,
           ()=>drawSingleClip(fromClip,fromLocal,1),()=>drawSingleClip(toClip,toLocal,1));
@@ -25406,7 +25432,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           }
         }
       },
-      setSlideSeconds(seconds,transition="auto",bounce="soft",sceneMotion="auto",spans=null){
+      // cuts: 写真ごとに「次へはカットで切り替える」か（ぷよリールの緩急の山場）。
+      // stack: スライドショーで写真を重ねていく（写真の切り替えはカット、置く動きで見せる）。
+      // ends: 最初の画はぼけからピントが合い、最後の画はぼけて終わる（ぷよリールの緩急）。
+      setSlideSeconds(seconds,transition="auto",bounce="soft",sceneMotion="auto",spans=null,cuts=null,stack=false,ends=false){
         const list=clipsRef.current;
         if(!list.some(c=>c.type==='photo' || c._reelMood)) return;
         // spans: 次の写真が始まるまでの時間。数値なら全部の写真で同じ（ぷよリールのテンポ）。
@@ -25418,7 +25447,25 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           if(duration===.15) next._reelShortPhoto=true;else delete next._reelShortPhoto;
           return next;
         });
-        const boundaries=resized.map((clip,i)=>{
+        const boundaries=resized.map((c,i)=>{
+          // 山場の写真には頭のズームパンチを付ける（cutsがなければ外す）。
+          let clip=c;
+          if(c.type==='photo' && !!cuts?.[i]!==!!c._reelPunch){
+            clip={...c};
+            if(cuts?.[i]) clip._reelPunch=true; else delete clip._reelPunch;
+          }
+          if(c.type==='photo' && (stack || c._reelStack)){
+            clip={...clip};
+            if(stack){
+              const below=[];
+              for(let j=i-1;j>=0 && below.length<3 && resized[j].type==='photo';j--) below.unshift(resized[j].id);
+              clip._reelStack={pose:PuyoReelMoods.stackPose?.(i),below};
+            }else delete clip._reelStack;
+          }
+          if(clip.type==='photo' ? (cuts?.[i] || stack) : (stack && resized[i+1]?.type==='photo')){
+            return {...clip,...(clip._reelMood?{_reelMood:{...clip._reelMood,sceneTransition:sceneMotion}}:{}),
+              _transitionToNext:{type:'none',duration:0}};
+          }
           if(clip._reelMood){
             const settings={...clip._reelMood,sceneTransition:sceneMotion};
             const boundary=PuyoReelMoods.boundary(settings,clip,resized[i+1],i);
@@ -25433,13 +25480,20 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             : {type,duration:type==='none'?0:type==='page' ? .7 : .45};
           return {...clip,_transitionToNext:boundary};
         });
-        const timed=recomputeStarts(spans ? boundaries.map((clip,i)=>{
+        let timed=recomputeStarts(spans ? boundaries.map((clip,i)=>{
           // A span is the time until the next photo starts, including the transition.
           const fitted=vlogFitTransition(clip._transitionToNext,clip,boundaries[i+1]);
           if(!fitted || fitted.type==='none' || i===boundaries.length-1) return clip;
           return {...clip,duration:clip.duration+fitted.duration,
             _transitionToNext:{...fitted,requested:fitted.duration}};
         }) : boundaries);
+        timed=timed.map((clip,i)=>{
+          const want=ends ? (i===0 ? 'in' : i===timed.length-1 ? 'out' : null) : null;
+          if((clip._reelFocus||null)===want) return clip;
+          const next={...clip};
+          if(want) next._reelFocus=want; else delete next._reelFocus;
+          return next;
+        });
         const leaks={...lightLeaksRef.current};
         for(const clip of timed){
           if(clip._reelMood || clip._transitionToNext?.type==='none') delete leaks[clip.id];

@@ -596,6 +596,7 @@ dialog::backdrop{background:#0a326366}
 #tempoPanel .tempo-toggle{display:flex;align-items:center;gap:8px;font-weight:750;min-height:40px}
 #tempoPanel .tempo-toggle input{width:20px;height:20px;margin:0}
 #tempoPanel .tempo-toggle[hidden]{display:none}
+#stackSetting input{width:22px;height:22px;margin:0;flex:none}
 #tempoPanel .tempo-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0;flex-wrap:wrap}
 #tempoPanel .tempo-bpm{display:flex;align-items:center;gap:6px;font-weight:750}
 #tempoBpm{width:5em;padding:8px;font:inherit;border:1px solid #a7cced;border-radius:10px}
@@ -1098,6 +1099,10 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <span>トランジション<small id="currentSceneMotion"></small></span>
 <button id="editSceneMotion" aria-haspopup="dialog" aria-controls="sceneMotionSheet">動きを試す・変更</button>
 </div>
+<label id="stackSetting" class="setting" hidden>
+<span>写真を重ねていく<small><br>プリントを置くように重ねる</small></span>
+<input id="stackOn" type="checkbox">
+</label>
 <label id="timing" class="setting" hidden>
 <span><span id="timingLabel">1画面の表示時間</span><small id="timingHint" hidden><br>高速時はカット切替</small></span>
 <select id="seconds">
@@ -1851,6 +1856,8 @@ function tempoSeconds(){return 60/tempo.bpm*tempo.beats;}
 // 区間はフレーズ（8拍、写真が少ないときは4拍）ごとに組み、展開はフレーズ単位で置く。
 // 端数は導入（2拍の後に1拍を混ぜる）と山場（½拍の枚数）で吸収し、速さの変わり目を区切りに揃える。
 let dynamics=true;
+// スライドショーで写真を重ねていく。ONのときは枠付きの静止画を作らず、プリントの白い縁だけにする。
+let stacking=false;
 function dynamicSpans(kinds,unit){
   if(!kinds || !(unit>0)) return null;
   const photos=kinds.filter(kind=>kind==='photo').length;
@@ -1942,6 +1949,16 @@ function changeTempo(next){
 // Tempo controls handle their own changes. Keep them from reaching the shuffle settings.
 $('tempoPanel').addEventListener('change',event=>event.stopPropagation());
 $('tempoOn').onchange=()=>changeTempo({on:$('tempoOn').checked});
+$('stackOn').onchange=async()=>{
+  const framed=!!preview && slideHasFrame(preview);
+  stacking=$('stackOn').checked;
+  if(!preview){rememberSettings(reelSettings());return;}
+  if($('result').hidden || mode!=='slideshow') return;
+  // 枠付きの静止画を作り直す必要があるときだけ組み直す。
+  if(framed!==slideHasFrame(preview)){
+    if(!await generate()){stacking=!stacking;syncSceneMotion();}
+  }else $('seconds').onchange({target:$('seconds')});
+};
 $('dynamicsOn').onchange=()=>{
   dynamics=$('dynamicsOn').checked;
   if(!$('result').hidden && preview && mode!=='shuffle') $('seconds').onchange({target:$('seconds')});
@@ -2123,6 +2140,8 @@ let sampledScene,sceneSampleFrame,sceneApplying=false;
 const sceneMotionValue=value=>Object.hasOwn(reelMoods.sceneTransitions,value)?value:'auto';
 function syncSceneMotion(){
   $('sceneMotionSetting').hidden=mode==='shuffle';
+  $('stackSetting').hidden=mode!=='slideshow';
+  $('stackOn').checked=stacking;
   const value=sceneMotions[mode]||'auto';
   $('currentSceneMotion').textContent=reelMoods.sceneTransitions[value].label+
     (quickCut($('seconds').value)?'（高速時はカット）':'');
@@ -2275,7 +2294,7 @@ async function prepareStill(scene,reel=preview){
   return still;
 }
 function slideHasFrame(reel){
-  return (reel.style.id!=='auto'||reel.style.edited) && !!(reel.style.frame||reel.style.radius);
+  return !stacking && (reel.style.id!=='auto'||reel.style.edited) && !!(reel.style.frame||reel.style.radius);
 }
 // Keep the source array and its crop IDs stable. Each edit records the exact
 // permutation so changing a setting or opening a draft never rolls it again.
@@ -2503,9 +2522,13 @@ function applyTiming(reel=preview){
   // Keep manual durations while the selected mood supplies the transitions.
   // A tempo span is the time until the next photo starts, so transitions do not drift off the beat.
   const unit=tempo.on ? tempoSeconds() : seconds;
-  const spans=reel.timed?.plan.spans || (dynamics && dynamicSpans(studio(reel).clipKinds?.(),unit))
-    || (tempo.on ? tempoSeconds() : null);
-  studio(reel).setSlideSeconds(seconds,quickCut(seconds)?'none':transition,bounce,sceneMotions[reel.mode]||'auto',spans);
+  const dynamic=!reel.timed && dynamics && dynamicSpans(studio(reel).clipKinds?.(),unit);
+  const spans=reel.timed?.plan.spans || dynamic || (tempo.on ? tempoSeconds() : null);
+  // 緩急の山場（1拍より短い写真）は、次へカットで切り替えて畳みかける。
+  const cuts=dynamic ? dynamic.map(span=>span!==undefined && span<unit) : null;
+  // 緩急ONのときは、最初の画をぼけからピントを合わせて始め、最後の画をぼかして終える。
+  studio(reel).setSlideSeconds(seconds,quickCut(seconds)?'none':transition,bounce,sceneMotions[reel.mode]||'auto',spans,cuts,
+    reel.mode==='slideshow' && stacking,!reel.timed && dynamics);
 }
 async function showLook(reel=preview){
   const name=applyFilterAdjustments(reel);
@@ -5163,12 +5186,13 @@ function reelSettings(){
     mode,grid:gridKey,style:{...design},look:$('look').value,filter:$('filter').value,
     filterIntensity,texture:textureSettings?{...textureSettings}:null,textureManual,legacyTexture,colorOnly,
     seconds:$('seconds').value,shuffle:shuffleSettings.map(select=>select.value),motion:appliedShuffleMotion,sceneMotions:{...sceneMotions},
-    tempo:{...tempo},dynamics
+    tempo:{...tempo},dynamics,stack:stacking
   };
 }
 function loadSettings(settings){
   // Create the tempo options first so the saved seconds and interval can select them.
   dynamics=settings.dynamics!==false;
+  stacking=settings.stack===true;
   setTempo(settings.tempo);
   filterIntensity=Number.isFinite(settings.filterIntensity)?Math.max(0,Math.min(200,settings.filterIntensity)):null;
   textureSettings=colorFilters.normalize(settings.texture);textureManual=!!settings.textureManual;
@@ -5298,6 +5322,7 @@ async function restoreReel(target,action){
     if(reuse && mode==='shuffle'){
       if(!await applyShuffleDesign(target)) return false;
     }else if(reuse && preview.variant===variant && preview.sourceOrder===target.sourceOrder && preview.grid===gridKey &&
+        !!before.stack===!!target.stack &&
         JSON.stringify(before.style)===JSON.stringify(target.style) &&
         (target.seconds || before.seconds===target.seconds)){
       setBusy(true);
