@@ -586,6 +586,10 @@ dialog::backdrop{background:#0a326366}
 #mediaHint,#mediaFeedback{margin:4px 0 8px}
 #mediaFeedback:empty{display:none}
 #mediaDiag{margin:0 0 6px;font-size:11px;color:#22466f}
+#previewDiag{margin:6px 0;font-size:11px;color:#22466f;text-align:left}
+#previewDiag summary{cursor:pointer;font-weight:700}
+#previewDiagText{display:block;width:100%;margin:4px 0;font:11px/1.4 ui-monospace,monospace;resize:vertical}
+#previewDiag button{width:auto;margin:0;padding:6px 12px;font-size:12px}
 #mediaDiag summary{cursor:pointer;font-weight:700}
 #mediaDiagText{margin:4px 0 0;font:11px/1.4 ui-monospace,monospace}
 #mediaGrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;padding:4px}
@@ -1014,6 +1018,10 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <div id="previewStatus">
 <div id="importArtwork" hidden></div>
 <p id="status" role="status"></p>
+<details id="previewDiag" open hidden><summary>プレビュー診断（?diag=1）</summary>
+<textarea id="previewDiagText" readonly rows="14" aria-label="プレビューの診断"></textarea>
+<button id="previewDiagReset" type="button" class="secondary">計測をリセット</button>
+</details>
 </div>
 </section>
 <section id="result" aria-label="リールの設定" hidden>
@@ -2456,9 +2464,13 @@ seekBar.onchange=()=>{
 function mirror(now=0){
   const api=studio();
   animation=requestAnimationFrame(mirror);
+  if(exportDiag) notePreviewFrame(now,api);
   if(swipeTrial || (now && now-lastDraw<((api.playing()||seeking)?32:500))) return;
   lastDraw=now;
+  if(!exportDiag) return paintPreview(api);
+  const start=performance.now();
   paintPreview(api);
+  notePreviewPaint(performance.now()-start);
 }
 let nativePreview=false;
 $('expandPreview').onclick=()=>{
@@ -2574,6 +2586,7 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
   if(event.target===$('seconds') && !$('seconds').value && files.some(f=>!video(f))) return generate();
   if($('result').hidden) return;
   setBusy(true);
+  const diagStart=performance.now();
   try{
     studio().stop();
     $('status').textContent='仕上がりを更新しています…';
@@ -2583,6 +2596,7 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
     await showLook();
     preview.seconds=$('seconds').value;
     recordEdit();
+    if(exportDiag) notePreviewRebuild(`設定の反映（${event.target.id}） ${((performance.now()-diagStart)/1000).toFixed(1)}秒`);
   }catch(error){
     $('status').textContent=error.message;
   }finally{
@@ -2628,6 +2642,8 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
   if(snapshot) reel.positions=snapshotPositions(snapshot,reel);
   pendingEditor=null;
   setBusy(true);
+  const diagStart=performance.now(),diagFrame=reel.frame?'先読みした編集画面':'新しい編集画面';
+  let diagReady=0,diagImported=0;
   try{
     studio()?.stop(false);
     if(!timed && reel.mode==='shuffle' && reel.files.filter(file=>!video(file)).length<2){
@@ -2639,12 +2655,14 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     // Start preparing the photos while the editor and its modules load.
     const list=await arrange(reel,snapshot?.shuffleOrder);
     await waitFor(()=>studio(reel));
+    diagReady=performance.now();
     $('status').textContent='素材を取り込んでいます…';
     const count=list.filter(f=>!video(f)).length;
     const seconds=Math.max(1.2,Math.min(4,(15+.5*(list.length-1)-2*(list.length-count))/Math.max(1,count)));
     const clipIds=reel.shuffle
       ? await studio(reel).importMedia(list,reel.shuffle.duration,drawShuffle(reel,reel.shuffle,reel.positions),null,!!timed)
       : await studio(reel).importMedia(list,seconds,null,mode==='slideshow'?slideImage:null);
+    diagImported=performance.now();
     reel.shuffleClipId=reel.shuffle?clipIds[0]:null;
     for(const scene of reel.stillScenes) scene.clipId=clipIds[scene.index];
     $('status').textContent='プレビューを仕上げています…';
@@ -2690,6 +2708,11 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     lastDraw=-Infinity;
     animation=requestAnimationFrame(mirror);
     recordEdit(editedFiles?'media':sameFiles?'layout':'new');
+    if(exportDiag){
+      const sec=ms=>(ms/1000).toFixed(1);
+      notePreviewRebuild(`作り直し（${editedFiles?'素材':sameFiles?'レイアウト・デザイン':'新規'}） ${sec(performance.now()-diagStart)}秒`+
+        `：画面の読込まで ${sec(diagReady-diagStart)}・取り込み ${sec(diagImported-diagReady)}・仕上げ ${sec(performance.now()-diagImported)}（${diagFrame}）`);
+    }
   }catch(error){
     closeEditorFrame(reel.frame);
     if(reel.photoFrame!==preview?.photoFrame) reel.photoFrame?.remove();
@@ -4294,6 +4317,66 @@ let exportRunning=false,exportCancelled=false,exportResult=null;
 const exportParams=new URLSearchParams(location.search);
 const exportDiag=exportParams.has('diag');
 let exportLiveInfo={},exportAudioPrimed='';
+// ?diag=1: read the preview's weight on the device. The same-origin Vlog-Studio frame runs on this page's
+// thread, so the gap between animation frames while playing includes its drawing too.
+const previewDiag={log:[]};
+function resetPreviewDiag(){
+  Object.assign(previewDiag,{frames:0,gapSum:0,gapMax:0,slow:0,wall:0,media:0,last:0,lastMedia:null,paints:0,paintSum:0,paintMax:0});
+  const moods=preview?.frame?.contentWindow?.PuyoReelMoods;
+  if(moods) moods.stats={};
+}
+resetPreviewDiag();
+function notePreviewFrame(now,api){
+  const time=api?.playing() ? api.time?.() : null;
+  if(time==null || !now){previewDiag.last=0;previewDiag.lastMedia=null;return;}
+  if(previewDiag.last){
+    const gap=now-previewDiag.last;
+    previewDiag.frames++;previewDiag.gapSum+=gap;previewDiag.gapMax=Math.max(previewDiag.gapMax,gap);
+    if(gap>50) previewDiag.slow++;
+    // Seeking jumps the time; count only ordinary progress.
+    const advanced=(time-previewDiag.lastMedia)*1000;
+    if(advanced>=0 && advanced<gap*3){previewDiag.wall+=gap;previewDiag.media+=advanced;}
+  }
+  previewDiag.last=now;previewDiag.lastMedia=time;
+}
+function notePreviewPaint(ms){
+  previewDiag.paints++;previewDiag.paintSum+=ms;previewDiag.paintMax=Math.max(previewDiag.paintMax,ms);
+}
+function notePreviewRebuild(text){
+  previewDiag.log.unshift(new Date().toLocaleTimeString('ja-JP')+' '+text);
+  previewDiag.log.length=Math.min(previewDiag.log.length,8);
+  // A rebuilt reel has a new frame: start its effect timings from zero.
+  const moods=preview?.frame?.contentWindow?.PuyoReelMoods;
+  if(moods && !moods.stats) moods.stats={};
+}
+function renderPreviewDiag(){
+  if(!$('previewDiag').open || document.activeElement===$('previewDiagText')) return;
+  const d=previewDiag,api=studio(),ms=(sum,count)=>count?(sum/count).toFixed(1):'-';
+  const moods=preview?.frame?.contentWindow?.PuyoReelMoods;
+  if(moods && !moods.stats) moods.stats={};
+  const effect=name=>{const e=moods?.stats?.[name];return e?.count?`平均 ${ms(e.ms,e.count)}ms・最大 ${e.max.toFixed(1)}ms（${e.count}回）`:'なし';};
+  let media=null;try{media=api?.diagMedia?.();}catch{}
+  const frames=[...document.querySelectorAll('iframe')];
+  const lines=[
+    `再生中の画面書き換え: ${d.frames?(1000/(d.gapSum/d.frames)).toFixed(1):'-'}fps（間隔 平均 ${ms(d.gapSum,d.frames)}ms・最大 ${d.gapMax.toFixed(0)}ms・50ms超 ${d.slow}回 / ${d.frames}回）`,
+    `再生の進み: 実時間の ${d.wall?(d.media/d.wall*100).toFixed(0):'-'}%（100%未満ならプレビューが遅れている）`,
+    `プレビューへの写し: 平均 ${ms(d.paintSum,d.paints)}ms・最大 ${d.paintMax.toFixed(1)}ms（${d.paints}回）`,
+    `写真を重ねる描画: ${effect('stack')}`,
+    `ピントの描画: ${effect('defocus')}`,
+    media?`取り込んだ写真: ${media.photos}枚・最大辺 ${media.maxSide}px・合計 ${media.megapixels.toFixed(1)}MP / 動画 ${media.videos}本 / 描画先 ${media.canvas.join('×')}`
+      :api?'取り込んだ写真: 読めません（古いVlog-Studio）':'取り込んだ写真: プレビューがまだありません',
+    `読み込み中の編集画面: Vlog-Studio ${frames.filter(f=>f.title==='Vlog-Studio').length}・PuyoCollage ${frames.filter(f=>f.title==='PuyoCollage').length}`,
+    `端末: 視差効果を減らす ${reducedMotion.matches?'ON':'OFF'}・動きを強制 ${forceMotion.checked?'ON':'OFF'}・画素比 ${devicePixelRatio}・CPU ${navigator.hardwareConcurrency||'-'}・メモリ ${navigator.deviceMemory||'-'}GB`,
+    '作り直し・設定の反映（新しい順）:',
+    ...(d.log.length?d.log:['まだありません'])
+  ];
+  $('previewDiagText').value=lines.join('\n');
+}
+if(exportDiag){
+  $('previewDiag').hidden=false;
+  $('previewDiagReset').onclick=()=>{resetPreviewDiag();renderPreviewDiag();};
+  setInterval(renderPreviewDiag,1000);
+}
 // Set while the shuffle is made: the cancel button calls it.
 let cancelShuffleWait=null;
 const stuckCancelMessage='中止を押しましたが、書き出しが止まりませんでした。画面を閉じてから、もう一度お試しください。直らないときはページを開き直してください。';
