@@ -4380,7 +4380,7 @@ let exportLiveInfo={},exportAudioPrimed='';
 const previewDiag={log:[]};
 function resetPreviewDiag(){
   Object.assign(previewDiag,{frames:0,gapSum:0,gapMax:0,slow:0,last:0,lastMedia:null,paints:0,paintSum:0,paintMax:0,
-    stalls:[],firstStalls:[],stallKinds:{},waits:[],waitKinds:{},waitTotal:0,waitCount:0,wait:null,
+    plays:new Set(),stalls:[],firstStalls:[],stallKinds:{},waits:[],waitKinds:{},waitTotal:0,waitCount:0,wait:null,
     shortKinds:{},shortTotal:0,shortCount:0,
     framePerf:null,spanWall:0,spanMedia:0,spanFrame:0,spanBreaks:0});
   const moods=preview?.frame?.contentWindow?.PuyoReelMoods;
@@ -4389,7 +4389,7 @@ function resetPreviewDiag(){
 }
 resetPreviewDiag();
 // The Vlog-Studio build this page expects. The offline cache can serve an older editor when the network is slow.
-const expectedStudioBuild='2026-12-16-i';
+const expectedStudioBuild='2026-12-16-j';
 // A video element's state: readyState 0-4 (2 = the current picture is ready), paused, seeking, position.
 const videoStateText=v=>v?`読込段階${v.rs}/4・${v.paused?'停止':'再生'}${v.seeking?'・位置合わせ中':''}・${v.ct.toFixed(2)}秒`:'-';
 // How each movie started: prepared at the cut (or not), its state at the cut, and when it was ready, playing and moving.
@@ -4428,7 +4428,11 @@ function endPreviewWait(){
 }
 function notePreviewFrame(now,api){
   const time=api?.playing() ? api.time?.() : null;
-  if(time==null || !now){endPreviewWait();previewDiag.last=0;previewDiag.lastMedia=null;previewDiag.framePerf=null;return;}
+  if(time==null || !now){endPreviewWait();previewDiag.last=0;previewDiag.lastMedia=null;previewDiag.framePerf=null;previewDiag.playing=false;return;}
+  // Count playbacks of this reel since it was built, so a report says which one it covers.
+  if(preview && !previewDiag.playing) preview.diagPlays=(preview.diagPlays||0)+1;
+  previewDiag.playing=true;
+  if(preview) previewDiag.plays.add(preview.diagPlays);
   let framePerf=null;try{framePerf=preview?.frame?.contentWindow?.performance?.now?.()??null;}catch{}
   if(previewDiag.last){
     const gap=now-previewDiag.last;
@@ -4436,7 +4440,16 @@ function notePreviewFrame(now,api){
     // A stall: this page's frames stopped, so something blocked the thread (drawing, decoding...).
     if(gap>50){
       previewDiag.slow++;
-      const at=describePreviewAt(api,previewDiag.lastMedia),entry={...at,ms:gap};
+      // How much of the gap Vlog-Studio spent drawing (its clock), and the heaviest stages of that drawing.
+      let draw=null;
+      if(framePerf!=null && previewDiag.framePerf!=null){
+        try{
+          const draws=api.diagDraws?.().filter(d=>d.end>previewDiag.framePerf && d.end<=framePerf);
+          if(draws) draw={ms:draws.reduce((sum,d)=>sum+d.ms,0),count:draws.length,
+            top:draws.reduce((a,b)=>b.ms>(a?.ms??-1)?b:a,null)?.top||null};
+        }catch{}
+      }
+      const at=describePreviewAt(api,previewDiag.lastMedia),entry={...at,ms:gap,draw,play:preview?.diagPlays||0};
       // The newest 8 push out the start of playback, so keep the first 8 as well.
       if(previewDiag.firstStalls.length<8) previewDiag.firstStalls.push(entry);
       keepPreviewEvent(previewDiag.stalls,previewDiag.stallKinds,entry);
@@ -4485,9 +4498,16 @@ function renderPreviewDiag(){
     `再生の進み: 実時間の ${d.spanWall?(d.spanMedia/d.spanWall*100).toFixed(0):'-'}%（再生位置 ${(d.spanMedia/1000).toFixed(2)}秒 / 実時間 ${(d.spanWall/1000).toFixed(2)}秒・区切り ${d.spanBreaks}回。100%未満ならプレビューが遅れている）`,
     `  同じ区間の埋め込み画面の時計: ${(d.spanFrame/1000).toFixed(2)}秒`,
     `プレビューへの写し: 平均 ${ms(d.paintSum,d.paints)}ms・最大 ${d.paintMax.toFixed(1)}ms（${d.paints}回）`,
+    `作り直し後の再生: 今 ${preview?.diagPlays||0}回目・この計測に入っている再生 ${d.plays.size?[...d.plays].join('・')+'回目':'なし'}`,
+    (()=>{let s=null;try{s=api?.diagDrawSummary?.();}catch{}
+      return s?.count?`Vlog-Studio の描画（今の再生のみ）: 中央 ${s.p50.toFixed(1)}ms・95% ${s.p95.toFixed(1)}ms・最大 ${s.max.toFixed(0)}ms・33ms超 ${s.over33}回 / ${s.count}回`
+        :'Vlog-Studio の描画（今の再生のみ）: まだありません';})(),
     `詰まり（書き換えが50ms超）の内訳: ${kindsText(d.stallKinds)}`,
     ...(()=>{
-      const line=e=>`  ${e.text} ${e.ms.toFixed(0)}ms${e.wait?` 待ち:${e.wait}`:''}`;
+      const drawText=e=>!e.draw?'':e.draw.count
+        ? ` ／描画 ${e.draw.ms.toFixed(0)}ms・描画の外 ${Math.max(0,e.ms-e.draw.ms).toFixed(0)}ms${e.draw.top?`（${e.draw.top.map(([n,v])=>n+' '+v).join('・')}）`:''}`
+        : ` ／描画なし・描画の外 ${e.ms.toFixed(0)}ms`;
+      const line=e=>`  ${e.play?`[${e.play}回目] `:''}${e.text} ${e.ms.toFixed(0)}ms${drawText(e)}${e.wait?` 待ち:${e.wait}`:''}`;
       if(d.slow<=8) return d.stalls.map(line);
       const later=d.stalls.filter(e=>!d.firstStalls.includes(e));
       return ['  最初の8件（古い順）:',...d.firstStalls.map(line),

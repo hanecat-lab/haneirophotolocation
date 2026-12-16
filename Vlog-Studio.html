@@ -6996,7 +6996,10 @@ const vlogExportProfileMeasure=(name,run)=>{
 const createVlogExportDrawProfiler=()=>{
   const stack=[],metrics=new Map(),backendCalls={webgl:0,cpu:0,backgroundCpu:0},fallbackErrors=new Set(),contexts=new Map();
   const sampleLimit=512;
+  // 1回の描画の段階ごとの時間（ぷよリールの ?diag=1 用。startFrame から takeFrame の間だけ集める）。
+  let frame=null;
   const add=(name,exclusiveMs)=>{
+    if(frame) frame.set(name,(frame.get(name)||0)+exclusiveMs);
     let metric=metrics.get(name);
     if(!metric){metric={count:0,totalMs:0,maxMs:0,samples:[]};metrics.set(name,metric);}
     metric.count++;metric.totalMs+=exclusiveMs;metric.maxMs=Math.max(metric.maxMs,exclusiveMs);
@@ -7011,6 +7014,8 @@ const createVlogExportDrawProfiler=()=>{
       const exclusive=Math.max(0,elapsed-token.childMs);add(token.name,exclusive);
       if(token.parent)token.parent.childMs+=elapsed;
     },
+    startFrame(){frame=new Map();},
+    takeFrame(){const taken=frame;frame=null;return taken;},
     noteBackend(name){if(name in backendCalls)backendCalls[name]++;},
     noteFallbackError(error){if(error&&fallbackErrors.size<16)fallbackErrors.add(String(error).slice(0,180));},
     noteContext(context){const key=JSON.stringify(context);if(contexts.has(key)){contexts.get(key).count++;return;}
@@ -8014,7 +8019,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2026-12-16-i';
+const REEL_STUDIO_BUILD='2026-12-16-j';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -17042,11 +17047,21 @@ function App(){
     // 動画素材の書き出しと同じ約30fpsで描画し、60Hz画面での重複処理を避ける。
     if(now-state.lastRenderAt>=30){
       const profiler=previewDiagnosticRef.current.drawProfiler,previousProfiler=vlogExportDrawProfiler;
+      profiler?.startFrame?.();
       const drawStartedAt=performance.now(),profileToken=profiler?.begin('frame.drawFrame');
       vlogExportDrawProfiler=profiler;
       try{ drawFrameRef.current(t); }
       finally{ if(profileToken)profiler.end(profileToken); vlogExportDrawProfiler=previousProfiler; }
-      notePreviewDrawTime(performance.now()-drawStartedAt);
+      const drawEndedAt=performance.now();
+      notePreviewDrawTime(drawEndedAt-drawStartedAt);
+      // 観測用（ぷよリールの ?diag=1）: 直近の描画の時刻と、重かった描画の段階ごとの内訳（上位3つ）。
+      {
+        const stages=profiler?.takeFrame?.(),ms=drawEndedAt-drawStartedAt;
+        const top=ms>30 && stages ? [...stages].sort((a,b)=>b[1]-a[1]).slice(0,3).map(([name,v])=>[name,Math.round(v)]) : null;
+        const draws=previewDiagnosticRef.current.recentDraws ||= [];
+        draws.push({start:drawStartedAt,end:drawEndedAt,ms,top});
+        if(draws.length>16) draws.shift();
+      }
       state.lastRenderAt=now;
     }
     rafTickRef.current=requestAnimationFrame(tick);
@@ -25762,6 +25777,13 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         drawFrameRef.current(timeRef.current);
       },
       clipKinds:()=>withoutReelHook(clipsRef.current).map(c=>c.type),
+      // 観測用（ぷよリールの ?diag=1）: 直近の描画（この画面の performance.now の時刻）と、今の再生の描画時間のまとめ。
+      diagDraws:()=>(previewDiagnosticRef.current.recentDraws||[]).map(d=>({...d})),
+      diagDrawSummary:()=>{
+        const d=previewDiagnosticRef.current,sorted=(d.drawMs||[]).slice().sort((a,b)=>a-b);
+        const pick=p=>sorted.length?sorted[Math.min(sorted.length-1,Math.ceil(sorted.length*p)-1)]:0;
+        return {count:d.drawCount||0,p50:pick(.5),p95:pick(.95),max:d.drawMaxMs||0,over33:d.drawSlow||0};
+      },
       // 観測用（ぷよリールの ?diag=1）: 実際に付いている冒頭の仕掛け（種類・枚数・本編が始まる時刻）。
       diagHook:()=>{
         const list=clipsRef.current,count=list.filter(c=>c._reelHook).length,first=list.find(c=>!c._reelHook);
