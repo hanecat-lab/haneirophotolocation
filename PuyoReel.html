@@ -167,12 +167,12 @@ a{text-decoration:none}
 #send{margin:0;padding:12px;min-height:48px}
 #shareTools small{display:block;margin:8px 4px 0;font-size:12px;text-wrap:balance}
 #orderToggle{
-  position:relative;isolation:isolate;display:grid;grid-template-columns:1fr 1fr;
-  flex:1 1 0;min-width:0;padding:4px;border:1px solid #ffffffdf;border-radius:24px;
+  position:relative;isolation:isolate;display:grid;grid-template-columns:1fr 1fr 1fr;
+  flex:1.7 1 0;min-width:0;padding:4px;border:1px solid #ffffffdf;border-radius:24px;
   background:#ffffff70;box-shadow:inset 0 2px 5px #619ada18,0 7px 18px #144f9b12;
 }
 #orderSlime{
-  position:absolute;z-index:-1;left:4px;top:4px;bottom:4px;width:calc((100% - 8px)/2);
+  position:absolute;z-index:-1;left:4px;top:4px;bottom:4px;width:calc((100% - 8px)/3);
   border-radius:20px 18px 21px 17px;
   background:radial-gradient(ellipse at 32% 10%,#ffffffa8,transparent 55%),linear-gradient(145deg,#42b9ec,#2460cf);
   box-shadow:inset 0 2px 3px #ffffffb0,inset 0 -3px 5px #14439742,0 3px 7px #205ca033;
@@ -1049,6 +1049,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <span id="orderSlime" aria-hidden="true"></span>
 <button id="chronologicalOrder" type="button" aria-pressed="true">時系列</button>
 <button id="shuffledOrder" type="button" aria-pressed="false">ランダム</button>
+<button id="colorOrder" type="button" aria-pressed="false" title="色と明るさが近い写真どうしをつなげる">色順</button>
 <span id="orderManual" hidden>（ならびかえ）</span>
 </div>
 <button id="timedEdit" class="secondary" aria-haspopup="dialog" hidden>時間・写真を編集</button>
@@ -1894,7 +1895,7 @@ document.addEventListener('click',event=>{
     .map(transform=>({transform})),{duration:460,easing:'ease-out'});
 },true);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-let files=[], variant=0, preview, animation, pendingEditor, pendingCollage, nextOrderManual=false;
+let files=[], variant=0, preview, animation, pendingEditor, pendingCollage, nextOrderManual=false, nextOrderColor=false;
 const {slotOrder,batchSize}=$('shuffleChoices').elements;
 const shuffleSettings=[$('shuffleCount'),$('shuffleInterval'),$('shuffleOrder'),slotOrder,batchSize];
 function loadShuffleSettings(values){
@@ -2451,6 +2452,58 @@ function nextSourceOrder(reel){
   const movies=shuffledOrder(order.filter(i=>video(reel.files[i])));
   return (reel.variant+1)%2 ? movies.concat(photos) : photos.concat(movies);
 }
+// K1 色でつなぐ：写真ごとの平均の色（Lab）。File ごとに覚える。
+// 全部を同時に展開するとメモリを使うので、1枚ずつ読んですぐ閉じる。
+const photoColors=new WeakMap();
+function srgbToLab(r,g,b){
+  const lin=v=>(v/=255)<=.04045?v/12.92:((v+.055)/1.055)**2.4;
+  const R=lin(r),G=lin(g),B=lin(b);
+  const f=t=>t>.008856?Math.cbrt(t):7.787*t+16/116;
+  const X=f((R*.4124+G*.3576+B*.1805)/.95047),Y=f(R*.2126+G*.7152+B*.0722),Z=f((R*.0193+G*.1192+B*.9505)/1.08883);
+  return [116*Y-16,500*(X-Y),200*(Y-Z)];
+}
+async function photoColor(file){
+  if(photoColors.has(file)) return photoColors.get(file);
+  const bmp=await createImageBitmap(file);
+  try{
+    const canvas=document.createElement('canvas');canvas.width=canvas.height=16;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});
+    ctx.drawImage(bmp,0,0,16,16);
+    const data=ctx.getImageData(0,0,16,16).data,sum=[0,0,0];
+    for(let i=0;i<data.length;i+=4) srgbToLab(data[i],data[i+1],data[i+2]).forEach((v,k)=>sum[k]+=v);
+    const color=sum.map(v=>v/(data.length/4));
+    photoColors.set(file,color);
+    return color;
+  }finally{bmp.close?.();}
+}
+// 明るさの差を少し重く見る（速い切り替えでは明るさの跳びが一番目立つ）。
+const colorGap=(a,b)=>Math.hypot(1.5*(a[0]-b[0]),a[1]-b[1],a[2]-b[2]);
+// 時系列の最初の写真から、色が一番近い写真を順につなぎ、最後に区間を裏返して跳びを減らす（2-opt）。
+// 動画は時系列での位置に残し、写真だけを並べ替える。
+async function colorSourceOrder(reel){
+  const order=sourceIndices(reel.files,chronologicalFiles(reel.files));
+  const photos=order.filter(i=>!video(reel.files[i]));
+  const colors=new Map();
+  for(const i of photos) colors.set(i,await photoColor(reel.files[i]).catch(()=>[50,0,0]));
+  const gap=(a,b)=>colorGap(colors.get(a),colors.get(b));
+  const path=photos.slice(0,1),left=new Set(photos.slice(1));
+  while(left.size){
+    const last=path[path.length-1];
+    let best=null;
+    for(const i of left) if(best===null || gap(last,i)<gap(last,best)) best=i;
+    path.push(best);left.delete(best);
+  }
+  for(let round=0,improved=true;improved && round<20;round++){
+    improved=false;
+    for(let i=1;i<path.length-1;i++) for(let j=i+1;j<path.length;j++){
+      const after=j<path.length-1?path[j+1]:null;
+      const delta=gap(path[i-1],path[j])+(after!==null?gap(path[i],after):0)-gap(path[i-1],path[i])-(after!==null?gap(path[j],after):0);
+      if(delta<-1e-6){path.splice(i,j-i+1,...path.slice(i,j+1).reverse());improved=true;}
+    }
+  }
+  let k=0;
+  return order.map(i=>video(reel.files[i])?i:path[k++]);
+}
 function orderedFiles(reel){
   return reel.sourceOrder ? reel.sourceOrder.map(i=>reel.files[i]) : reel.files;
 }
@@ -2755,8 +2808,8 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
 };
 async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snapshot?snapshot.timed:preview?.timed){
   // Set by the media sheet just before it passes an order the user arranged by hand.
-  const manualOrder=nextOrderManual;
-  nextOrderManual=false;
+  const manualOrder=nextOrderManual,colorOrder=nextOrderColor;
+  nextOrderManual=nextOrderColor=false;
   if($('pick').disabled) return;
   if(editedFiles){
     files=editedFiles;
@@ -2782,6 +2835,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     files,mode,variant,style:design,grid:gridKey,stillScenes:[],frame:pendingEditor,timed,
     sourceOrder:snapshot ? snapshot.sourceOrder : newOrder || (sameFiles && preview.mode===mode ? preview.sourceOrder : null),
     orderManual:snapshot ? !!snapshot.orderManual : newOrder ? manualOrder : !!(sameFiles && preview.mode===mode && preview.orderManual),
+    orderColor:snapshot ? !!snapshot.orderColor : newOrder ? colorOrder : !!(sameFiles && preview.mode===mode && preview.orderColor),
     videoRange:snapshot?.videoRange || (keepSelection ? preview.videoRange : 'start'),
     photoFrame:keepSelection ? preview.photoFrame : null,
     photoIds,nextId,positions,thumbnails,
@@ -3240,12 +3294,13 @@ let orderSlimeAnimation;
 function selectOrderButton(value){
   const toggle=$('orderToggle'),slime=$('orderSlime');
   delete toggle.dataset.manual;
-  const next=value==='random'?1:0;
+  const next=value==='random'?1:value==='color'?2:0;
   const previous=Number(toggle.dataset.selected||0);
   const visible=!toggle.hidden;
   toggle.dataset.selected=String(next);
   $('chronologicalOrder').setAttribute('aria-pressed',next===0);
   $('shuffledOrder').setAttribute('aria-pressed',next===1);
+  $('colorOrder').setAttribute('aria-pressed',next===2);
   if(previous===next) return;
   orderSlimeAnimation?.cancel();
   slime.style.transform='translateX('+(next*100)+'%)';
@@ -3269,11 +3324,12 @@ function syncOrderButton(){
     $('orderToggle').dataset.manual='';
     $('chronologicalOrder').setAttribute('aria-pressed',false);
     $('shuffledOrder').setAttribute('aria-pressed',false);
-  }else if(!menu) selectOrderButton(isTimeOrder(preview)?'time':'random');
+    $('colorOrder').setAttribute('aria-pressed',false);
+  }else if(!menu) selectOrderButton(preview.orderColor?'color':isTimeOrder(preview)?'time':'random');
   $('orderToggle').hidden=menu || hide;
   $('orderManual').hidden=!manual || hide;
 }
-for(const [id,value] of [['chronologicalOrder','time'],['shuffledOrder','random']]){
+for(const [id,value] of [['chronologicalOrder','time'],['shuffledOrder','random'],['colorOrder','color']]){
   $(id).onclick=()=>{
     if(!preview || preview.shuffle || $('pick').disabled || $(id).getAttribute('aria-pressed')==='true') return;
     selectOrderButton(value);
@@ -3299,8 +3355,18 @@ orderSheet.onclick=event=>{
   const r=orderSheet.getBoundingClientRect();
   if(event.clientX<r.left || event.clientX>r.right || event.clientY<r.top || event.clientY>r.bottom) orderSheet.close();
 };
-function applyOrder(photos,slots){
+async function applyOrder(photos,slots){
   orderSheet.close();
+  if(photos==='color' && !preview.shuffle){
+    // 色を調べる間は操作を止める（写真を1枚ずつ読むので、20枚で1秒ほどかかる）。
+    let order;
+    setBusy(true);$('status').textContent='写真の色を調べています…';
+    try{order=await colorSourceOrder(preview);}
+    catch(error){$('status').textContent='色を調べられませんでした。'+error.message;return false;}
+    finally{setBusy(false);}
+    variant=0;nextOrderColor=true;
+    return generate(null,null,order);
+  }
   if(preview.shuffle){
     if(photos) $('shuffleOrder').value=photos;
     if(slots) slotOrder.value=slots;
@@ -5639,7 +5705,7 @@ function takeReelSnapshot(){
     if(ranges?.size) highlights.push([i,[...ranges]]);
   });
   return {...reelSettings(),files:sources,variant:preview.variant,positions,highlights,timed:preview.timed,
-    sourceOrder:preview.sourceOrder,orderManual:!!preview.orderManual,
+    sourceOrder:preview.sourceOrder,orderManual:!!preview.orderManual,orderColor:!!preview.orderColor,
     shuffleOrder:preview.shufflePhotos?.map(f=>indexes.get(f))||[],slotSeed:preview.slotSeed,
     videoRange:preview.videoRange,resolvedLook:studio().currentLook?.(),
     hero:preview.hero?indexes.get(preview.hero)??null:null};
