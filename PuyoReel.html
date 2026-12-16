@@ -1180,6 +1180,16 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <option value="hero">主役を先に</option>
 <option value="flash">フラッシュ（1コマ1枚）</option>
 </select></label>
+<label id="flashLengthSetting" class="setting" hidden>
+<span>フラッシュの長さ<small><br>写真が足りない分はランダムに繰り返す</small></span>
+<select id="flashLength">
+<option value="0.5">0.5秒</option>
+<option value="1">1秒</option>
+<option value="1.5">1.5秒</option>
+<option value="2">2秒</option>
+<option value="2.5">2.5秒</option>
+<option value="3">3秒</option>
+</select></label>
 <label id="stackSetting" class="setting" hidden>
 <span>写真を重ねていく<small><br>プリントを置くように重ねる</small></span>
 <input id="stackOn" type="checkbox">
@@ -1658,7 +1668,7 @@ function syncMotionSummary(){
       if(tempo.on) parts.push(tempo.bpm+'BPM');
     }
     parts.push(reelMoods.sceneTransitions[sceneMotions[mode]||'auto']?.label);
-    if(shown('hookSetting') && hookKind) parts.push('冒頭 '+$('hookKind').selectedOptions[0]?.textContent);
+    if(shown('hookSetting') && hookKind) parts.push('冒頭 '+(hookKind==='flash'?'フラッシュ '+flashSeconds+'秒':$('hookKind').selectedOptions[0]?.textContent));
     if(shown('stackSetting') && stacking) parts.push('重ねる');
   }
   $('motionSummary').textContent=parts.filter(Boolean).join('・');
@@ -1916,7 +1926,7 @@ let dynamics=true;
 // スライドショーで写真を重ねていく。ONのときは枠付きの静止画を作らず、プリントの白い縁だけにする。
 let stacking=false;
 // 冒頭の仕掛け（スライドショーのみ）：''・'digest'・'hero'。
-let hookKind='';
+let hookKind='',flashSeconds=1;
 // ★（主役）にした写真。冒頭の「主役を先に」で使い、ダイジェストには必ず入れる。素材の編集の「反映」で決まる。
 let heroFile=null;
 const heroClip=reel=>reel.hero ? reel.clipIdByFile?.get(reel.hero) ?? null : null;
@@ -2024,6 +2034,11 @@ $('stackOn').onchange=async()=>{
 };
 $('hookKind').onchange=()=>{
   hookKind=$('hookKind').value;
+  syncSceneMotion();
+  if(!$('result').hidden && preview && mode==='slideshow') $('seconds').onchange({target:$('seconds')});
+};
+$('flashLength').onchange=()=>{
+  flashSeconds=Number($('flashLength').value)||1;
   if(!$('result').hidden && preview && mode==='slideshow') $('seconds').onchange({target:$('seconds')});
 };
 $('dynamicsOn').onchange=()=>{
@@ -2254,6 +2269,8 @@ function syncSceneMotion(){
   $('stackOn').checked=stacking;
   $('hookSetting').hidden=mode!=='slideshow';
   $('hookKind').value=hookKind;
+  $('flashLengthSetting').hidden=mode!=='slideshow' || hookKind!=='flash';
+  $('flashLength').value=String(flashSeconds);
   const value=sceneMotions[mode]||'auto',current=$('currentSceneMotion');
   current.textContent=reelMoods.sceneTransitions[value].label;
   if(quickCut($('seconds').value)){
@@ -2519,7 +2536,34 @@ async function flashOrder(reel){
   const path=colorPath(photos,(a,b)=>colorGap(colors.get(a),colors.get(b))).reverse();
   const kept=[];
   for(const file of path) if(!kept.length || Math.abs(colors.get(file)[0]-colors.get(kept.at(-1))[0])<=20) kept.push(file);
-  return kept.map(file=>reel.clipIdByFile.get(file));
+  return kept.map(file=>({id:reel.clipIdByFile.get(file),light:colors.get(file)[0]}));
+}
+// フラッシュの長さ（コマ数）に合わせた並び。色の並びは最後に置いて本編の最初の写真に着地させ、
+// 足りない分はその前に、写真をランダムに繰り返して埋める（1周ごとに全部の写真を1回ずつ）。
+// 繰り返しでも、直前と同じ写真と、明るさが20より跳ぶ写真はできるだけ避ける。並びは作品ごとに固定（設定を変えても揺れない）。
+function flashSequence(reel,frames){
+  const path=reel.flashPath;
+  if(!path?.length || frames<1) return [];
+  reel.flashSequences ??= new Map();
+  if(reel.flashSequences.has(frames)) return reel.flashSequences.get(frames);
+  let sequence=path.slice(Math.max(0,path.length-frames));
+  if(sequence.length<frames){
+    let seed=reel.flashSeed ??= Math.floor(Math.random()*4294967296);
+    const random=()=>{seed=(seed+0x6D2B79F5)>>>0;let t=seed;t=Math.imul(t^t>>>15,t|1);t^=t+Math.imul(t^t>>>7,t|61);return ((t^t>>>14)>>>0)/4294967296;};
+    const filler=[];let bag=[],previous=null;
+    while(filler.length<frames-path.length){
+      if(!bag.length) bag=path.slice();
+      const calm=bag.filter(item=>item!==previous && (!previous || Math.abs(item.light-previous.light)<=20));
+      const pool=calm.length?calm:bag.filter(item=>item!==previous).length?bag.filter(item=>item!==previous):bag;
+      const pick=pool[Math.floor(random()*pool.length)];
+      bag.splice(bag.indexOf(pick),1);
+      filler.push(pick);previous=pick;
+    }
+    sequence=filler.concat(path);
+  }
+  const ids=sequence.map(item=>item.id);
+  reel.flashSequences.set(frames,ids);
+  return ids;
 }
 function orderedFiles(reel){
   return reel.sourceOrder ? reel.sourceOrder.map(i=>reel.files[i]) : reel.files;
@@ -2743,11 +2787,11 @@ function applyTiming(reel=preview){
   const hook={kind:reel.mode==='slideshow' ? hookKind : '',unit:tempo.on && !reel.timed ? 60/tempo.bpm/4 : .12,hero:heroClip(reel)};
   if(hook.kind==='flash'){
     // フラッシュの並びは写真の色を調べてから決まる。決まるまでは冒頭なしで出し、決まったら付け直す。
-    if(reel.flashOrder) hook.order=reel.flashOrder;
+    if(reel.flashPath) hook.order=flashSequence(reel,Math.round(flashSeconds*30));
     else{
       hook.kind='';
-      reel.flashPending ??= flashOrder(reel).then(order=>{
-        reel.flashOrder=order;
+      reel.flashPending ??= flashOrder(reel).then(path=>{
+        reel.flashPath=path;
         // 作り直しの途中なら、終わってから付け直す。
         const attach=()=>{
           if(preview!==reel || hookKind!=='flash') return;
@@ -4620,7 +4664,7 @@ function resetPreviewDiag(){
 }
 resetPreviewDiag();
 // The Vlog-Studio build this page expects. The offline cache can serve an older editor when the network is slow.
-const expectedStudioBuild='2026-12-16-r';
+const expectedStudioBuild='2026-12-16-s';
 // A video element's state: readyState 0-4 (2 = the current picture is ready), paused, seeking, position.
 const videoStateText=v=>v?`読込段階${v.rs}/4・${v.paused?'停止':'再生'}${v.seeking?'・位置合わせ中':''}・${v.ct.toFixed(2)}秒`:'-';
 // How each movie started: prepared at the cut (or not), its state at the cut, and when it was ready, playing and moving.
@@ -5686,7 +5730,7 @@ function reelSettings(){
     mode,grid:gridKey,style:{...design},look:$('look').value,filter:$('filter').value,
     filterIntensity,texture:textureSettings?{...textureSettings}:null,textureManual,legacyTexture,colorOnly,
     seconds:$('seconds').value,shuffle:shuffleSettings.map(select=>select.value),motion:appliedShuffleMotion,sceneMotions:{...sceneMotions},
-    tempo:{...tempo},dynamics,stack:stacking,hook:hookKind
+    tempo:{...tempo},dynamics,stack:stacking,hook:hookKind,flashSeconds
   };
 }
 function loadSettings(settings){
@@ -5694,6 +5738,7 @@ function loadSettings(settings){
   dynamics=settings.dynamics!==false;
   stacking=settings.stack===true;
   hookKind=['digest','hero','flash'].includes(settings.hook)?settings.hook:'';
+  flashSeconds=[.5,1,1.5,2,2.5,3].includes(settings.flashSeconds)?settings.flashSeconds:1;
   setTempo(settings.tempo);
   filterIntensity=Number.isFinite(settings.filterIntensity)?Math.max(0,Math.min(200,settings.filterIntensity)):null;
   textureSettings=colorFilters.normalize(settings.texture);textureManual=!!settings.textureManual;
@@ -5795,7 +5840,8 @@ async function restoreStillEdit(target){
     await applyLook(preview,target.resolvedLook);
     applyTiming();
   }else if(target.seconds!==before.seconds || target.dynamics!==before.dynamics || JSON.stringify(target.sceneMotions)!==JSON.stringify(before.sceneMotions) ||
-      (target.hook||'')!==(before.hook||'') || (target.hero??null)!==(before.hero??null)) applyTiming();
+      (target.hook||'')!==(before.hook||'') || (target.hero??null)!==(before.hero??null) ||
+      (target.flashSeconds??1)!==(before.flashSeconds??1)) applyTiming();
   await showLook();
   $('videoRange').value=target.videoRange;
   Object.assign(preview,{style:design,positions,seconds:target.seconds,videoRange:target.videoRange});
