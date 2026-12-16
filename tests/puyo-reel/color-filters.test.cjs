@@ -23,9 +23,11 @@ test('LUT interpolation agrees with the recipe at grid points and preserves neut
 });
 
 test('recommendations remain separate from manual settings and legacy IDs are not aliases',()=>{
-  assert.deepEqual(filters.recommended('tealOrange'),{grain:34,vignette:22});
-  assert.deepEqual(filters.recommended('none','reel_film'),{grain:20,vignette:0});
-  assert.deepEqual(filters.normalize({grain:130,vignette:-10}),{grain:100,vignette:0});
+  assert.deepEqual(filters.recommended('tealOrange'),{grain:34,vignette:22,leak:0,dust:0});
+  assert.deepEqual(filters.recommended('none','reel_film'),{grain:20,vignette:0,leak:30,dust:20});
+  assert.deepEqual(filters.recommended('vintage'),{grain:0,vignette:0,leak:30,dust:20});
+  assert.deepEqual(filters.normalize({grain:130,vignette:-10}),{grain:100,vignette:0,leak:0,dust:0});
+  assert.deepEqual(filters.normalize({grain:5,vignette:5,leak:140,dust:30}),{grain:5,vignette:5,leak:100,dust:30});
   assert.equal(filters.normalize(null),null);
   assert.equal(filters.find('dark-cinema'),undefined);assert.equal(filters.find('faded'),undefined);
 });
