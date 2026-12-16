@@ -167,12 +167,12 @@ a{text-decoration:none}
 #send{margin:0;padding:12px;min-height:48px}
 #shareTools small{display:block;margin:8px 4px 0;font-size:12px;text-wrap:balance}
 #orderToggle{
-  position:relative;isolation:isolate;display:grid;grid-template-columns:1fr 1fr;
-  flex:1 1 0;min-width:0;padding:4px;border:1px solid #ffffffdf;border-radius:24px;
+  position:relative;isolation:isolate;display:grid;grid-template-columns:1fr 1fr 1fr;
+  flex:1.7 1 0;min-width:0;padding:4px;border:1px solid #ffffffdf;border-radius:24px;
   background:#ffffff70;box-shadow:inset 0 2px 5px #619ada18,0 7px 18px #144f9b12;
 }
 #orderSlime{
-  position:absolute;z-index:-1;left:4px;top:4px;bottom:4px;width:calc((100% - 8px)/2);
+  position:absolute;z-index:-1;left:4px;top:4px;bottom:4px;width:calc((100% - 8px)/3);
   border-radius:20px 18px 21px 17px;
   background:radial-gradient(ellipse at 32% 10%,#ffffffa8,transparent 55%),linear-gradient(145deg,#42b9ec,#2460cf);
   box-shadow:inset 0 2px 3px #ffffffb0,inset 0 -3px 5px #14439742,0 3px 7px #205ca033;
@@ -1053,6 +1053,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <span id="orderSlime" aria-hidden="true"></span>
 <button id="chronologicalOrder" type="button" aria-pressed="true">時系列</button>
 <button id="shuffledOrder" type="button" aria-pressed="false">ランダム</button>
+<button id="colorOrder" type="button" aria-pressed="false" title="色と明るさが近い写真どうしをつなげる">色順</button>
 <span id="orderManual" hidden>（ならびかえ）</span>
 </div>
 <button id="timedEdit" class="secondary" aria-haspopup="dialog" hidden>時間・写真を編集</button>
@@ -1181,6 +1182,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <option value="">なし</option>
 <option value="digest">ダイジェスト</option>
 <option value="hero">主役を先に</option>
+<option value="flash">フラッシュ（1コマ1枚）</option>
 </select></label>
 <label id="stackSetting" class="setting" hidden>
 <span>写真を重ねていく<small><br>プリントを置くように重ねる</small></span>
@@ -1903,7 +1905,7 @@ document.addEventListener('click',event=>{
     .map(transform=>({transform})),{duration:460,easing:'ease-out'});
 },true);
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-let files=[], variant=0, preview, animation, pendingEditor, pendingCollage, nextOrderManual=false;
+let files=[], variant=0, preview, animation, pendingEditor, pendingCollage, nextOrderManual=false, nextOrderColor=false;
 const {slotOrder,batchSize}=$('shuffleChoices').elements;
 const shuffleSettings=[$('shuffleCount'),$('shuffleInterval'),$('shuffleOrder'),slotOrder,batchSize];
 function loadShuffleSettings(values){
@@ -2460,6 +2462,74 @@ function nextSourceOrder(reel){
   const movies=shuffledOrder(order.filter(i=>video(reel.files[i])));
   return (reel.variant+1)%2 ? movies.concat(photos) : photos.concat(movies);
 }
+// K1 色でつなぐ：写真ごとの平均の色（Lab）。File ごとに覚える。
+// 全部を同時に展開するとメモリを使うので、1枚ずつ読んですぐ閉じる。
+const photoColors=new WeakMap();
+function srgbToLab(r,g,b){
+  const lin=v=>(v/=255)<=.04045?v/12.92:((v+.055)/1.055)**2.4;
+  const R=lin(r),G=lin(g),B=lin(b);
+  const f=t=>t>.008856?Math.cbrt(t):7.787*t+16/116;
+  const X=f((R*.4124+G*.3576+B*.1805)/.95047),Y=f(R*.2126+G*.7152+B*.0722),Z=f((R*.0193+G*.1192+B*.9505)/1.08883);
+  return [116*Y-16,500*(X-Y),200*(Y-Z)];
+}
+async function photoColor(file){
+  if(photoColors.has(file)) return photoColors.get(file);
+  const bmp=await createImageBitmap(file);
+  try{
+    const canvas=document.createElement('canvas');canvas.width=canvas.height=16;
+    const ctx=canvas.getContext('2d',{willReadFrequently:true});
+    ctx.drawImage(bmp,0,0,16,16);
+    const data=ctx.getImageData(0,0,16,16).data,sum=[0,0,0];
+    for(let i=0;i<data.length;i+=4) srgbToLab(data[i],data[i+1],data[i+2]).forEach((v,k)=>sum[k]+=v);
+    const color=sum.map(v=>v/(data.length/4));
+    photoColors.set(file,color);
+    return color;
+  }finally{bmp.close?.();}
+}
+// 明るさの差を少し重く見る（速い切り替えでは明るさの跳びが一番目立つ）。
+const colorGap=(a,b)=>Math.hypot(1.5*(a[0]-b[0]),a[1]-b[1],a[2]-b[2]);
+// 時系列の最初の写真から、色が一番近い写真を順につなぎ、最後に区間を裏返して跳びを減らす（2-opt）。
+// 動画は時系列での位置に残し、写真だけを並べ替える。
+async function colorSourceOrder(reel){
+  const order=sourceIndices(reel.files,chronologicalFiles(reel.files));
+  const photos=order.filter(i=>!video(reel.files[i]));
+  const colors=new Map();
+  for(const i of photos) colors.set(i,await photoColor(reel.files[i]).catch(()=>[50,0,0]));
+  const path=colorPath(photos,(a,b)=>colorGap(colors.get(a),colors.get(b)));
+  let k=0;
+  return order.map(i=>video(reel.files[i])?i:path[k++]);
+}
+// items[0] から、色が一番近いものを順につなぎ、最後に区間を裏返して跳びを減らす（2-opt）。
+function colorPath(items,gap){
+  const path=items.slice(0,1),left=new Set(items.slice(1));
+  while(left.size){
+    const last=path[path.length-1];
+    let best=null;
+    for(const i of left) if(best===null || gap(last,i)<gap(last,best)) best=i;
+    path.push(best);left.delete(best);
+  }
+  for(let round=0,improved=true;improved && round<20;round++){
+    improved=false;
+    for(let i=1;i<path.length-1;i++) for(let j=i+1;j<path.length;j++){
+      const after=j<path.length-1?path[j+1]:null;
+      const delta=gap(path[i-1],path[j])+(after!==null?gap(path[i],after):0)-gap(path[i-1],path[i])-(after!==null?gap(path[j],after):0);
+      if(delta<-1e-6){path.splice(i,j-i+1,...path.slice(i,j+1).reverse());improved=true;}
+    }
+  }
+  return path;
+}
+// B 冒頭のフラッシュ：全部の写真を1コマずつ、色の近い順に見せて、本編の最初の写真に着地する。
+// 明るさが大きく跳ぶ写真（L が20より離れる）は外して、点滅を抑える。返り値は Vlog-Studio の素材 id。
+async function flashOrder(reel){
+  const photos=orderedFiles(reel).filter(file=>!video(file) && reel.clipIdByFile?.get(file)!=null);
+  if(photos.length<2) return [];
+  const colors=new Map();
+  for(const file of photos) colors.set(file,await photoColor(file).catch(()=>[50,0,0]));
+  const path=colorPath(photos,(a,b)=>colorGap(colors.get(a),colors.get(b))).reverse();
+  const kept=[];
+  for(const file of path) if(!kept.length || Math.abs(colors.get(file)[0]-colors.get(kept.at(-1))[0])<=20) kept.push(file);
+  return kept.map(file=>reel.clipIdByFile.get(file));
+}
 function orderedFiles(reel){
   return reel.sourceOrder ? reel.sourceOrder.map(i=>reel.files[i]) : reel.files;
 }
@@ -2680,6 +2750,23 @@ function applyTiming(reel=preview){
   let spans=reel.timed?.plan.spans || dynamic || (tempo.on ? tempoSeconds() : null);
   // 冒頭の仕掛け：ダイジェストは1枚0.12秒、テンポONなら1/4拍。
   const hook={kind:reel.mode==='slideshow' ? hookKind : '',unit:tempo.on && !reel.timed ? 60/tempo.bpm/4 : .12,hero:heroClip(reel)};
+  if(hook.kind==='flash'){
+    // フラッシュの並びは写真の色を調べてから決まる。決まるまでは冒頭なしで出し、決まったら付け直す。
+    if(reel.flashOrder) hook.order=reel.flashOrder;
+    else{
+      hook.kind='';
+      reel.flashPending ??= flashOrder(reel).then(order=>{
+        reel.flashOrder=order;
+        // 作り直しの途中なら、終わってから付け直す。
+        const attach=()=>{
+          if(preview!==reel || hookKind!=='flash') return;
+          if($('pick').disabled) return setTimeout(attach,200);
+          applyTiming(reel);
+        };
+        attach();
+      }).catch(()=>{}).finally(()=>{reel.flashPending=null;});
+    }
+  }
   if(reel.timed && hook.kind){
     // 「時間を決めて作る」は全体の長さを変えない：冒頭の分だけ本編の写真を均等に縮める。0.3秒を切るなら冒頭を付けない。
     const total=reel.timed.plan.duration,length=studio(reel).hookLength?.(hook)||0;
@@ -2764,8 +2851,8 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
 };
 async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snapshot?snapshot.timed:preview?.timed){
   // Set by the media sheet just before it passes an order the user arranged by hand.
-  const manualOrder=nextOrderManual;
-  nextOrderManual=false;
+  const manualOrder=nextOrderManual,colorOrder=nextOrderColor;
+  nextOrderManual=nextOrderColor=false;
   if($('pick').disabled) return;
   if(editedFiles){
     files=editedFiles;
@@ -2791,6 +2878,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     files,mode,variant,style:design,grid:gridKey,stillScenes:[],frame:pendingEditor,timed,
     sourceOrder:snapshot ? snapshot.sourceOrder : newOrder || (sameFiles && preview.mode===mode ? preview.sourceOrder : null),
     orderManual:snapshot ? !!snapshot.orderManual : newOrder ? manualOrder : !!(sameFiles && preview.mode===mode && preview.orderManual),
+    orderColor:snapshot ? !!snapshot.orderColor : newOrder ? colorOrder : !!(sameFiles && preview.mode===mode && preview.orderColor),
     videoRange:snapshot?.videoRange || (keepSelection ? preview.videoRange : 'start'),
     photoFrame:keepSelection ? preview.photoFrame : null,
     photoIds,nextId,positions,thumbnails,
@@ -3249,12 +3337,13 @@ let orderSlimeAnimation;
 function selectOrderButton(value){
   const toggle=$('orderToggle'),slime=$('orderSlime');
   delete toggle.dataset.manual;
-  const next=value==='random'?1:0;
+  const next=value==='random'?1:value==='color'?2:0;
   const previous=Number(toggle.dataset.selected||0);
   const visible=!toggle.hidden;
   toggle.dataset.selected=String(next);
   $('chronologicalOrder').setAttribute('aria-pressed',next===0);
   $('shuffledOrder').setAttribute('aria-pressed',next===1);
+  $('colorOrder').setAttribute('aria-pressed',next===2);
   if(previous===next) return;
   orderSlimeAnimation?.cancel();
   slime.style.transform='translateX('+(next*100)+'%)';
@@ -3278,11 +3367,12 @@ function syncOrderButton(){
     $('orderToggle').dataset.manual='';
     $('chronologicalOrder').setAttribute('aria-pressed',false);
     $('shuffledOrder').setAttribute('aria-pressed',false);
-  }else if(!menu) selectOrderButton(isTimeOrder(preview)?'time':'random');
+    $('colorOrder').setAttribute('aria-pressed',false);
+  }else if(!menu) selectOrderButton(preview.orderColor?'color':isTimeOrder(preview)?'time':'random');
   $('orderToggle').hidden=menu || hide;
   $('orderManual').hidden=!manual || hide;
 }
-for(const [id,value] of [['chronologicalOrder','time'],['shuffledOrder','random']]){
+for(const [id,value] of [['chronologicalOrder','time'],['shuffledOrder','random'],['colorOrder','color']]){
   $(id).onclick=()=>{
     if(!preview || preview.shuffle || $('pick').disabled || $(id).getAttribute('aria-pressed')==='true') return;
     selectOrderButton(value);
@@ -3308,8 +3398,18 @@ orderSheet.onclick=event=>{
   const r=orderSheet.getBoundingClientRect();
   if(event.clientX<r.left || event.clientX>r.right || event.clientY<r.top || event.clientY>r.bottom) orderSheet.close();
 };
-function applyOrder(photos,slots){
+async function applyOrder(photos,slots){
   orderSheet.close();
+  if(photos==='color' && !preview.shuffle){
+    // 色を調べる間は操作を止める（写真を1枚ずつ読むので、20枚で1秒ほどかかる）。
+    let order;
+    setBusy(true);$('status').textContent='写真の色を調べています…';
+    try{order=await colorSourceOrder(preview);}
+    catch(error){$('status').textContent='色を調べられませんでした。'+error.message;return false;}
+    finally{setBusy(false);}
+    variant=0;nextOrderColor=true;
+    return generate(null,null,order);
+  }
   if(preview.shuffle){
     if(photos) $('shuffleOrder').value=photos;
     if(slots) slotOrder.value=slots;
@@ -4532,7 +4632,7 @@ function resetPreviewDiag(){
 }
 resetPreviewDiag();
 // The Vlog-Studio build this page expects. The offline cache can serve an older editor when the network is slow.
-const expectedStudioBuild='2026-12-16-q';
+const expectedStudioBuild='2026-12-16-r';
 // A video element's state: readyState 0-4 (2 = the current picture is ready), paused, seeking, position.
 const videoStateText=v=>v?`読込段階${v.rs}/4・${v.paused?'停止':'再生'}${v.seeking?'・位置合わせ中':''}・${v.ct.toFixed(2)}秒`:'-';
 // How each movie started: prepared at the cut (or not), its state at the cut, and when it was ready, playing and moving.
@@ -4686,7 +4786,7 @@ function renderPreviewDiag(){
     (()=>{
       // 今の設定（測った後に変えていれば、その変更後の値）。
       let hook=null,info=null;try{hook=api?.diagHook?.();info=filterInfo();}catch{}
-      const hookText=!hook?'不明':!hook.count?'なし':`${hook.kind==='digest'?'ダイジェスト':hook.kind==='hero'?'主役を先に':hook.kind} ${hook.count}枚・本編は${hook.length.toFixed(2)}秒から`+
+      const hookText=!hook?'不明':!hook.count?'なし':`${hook.kind==='digest'?'ダイジェスト':hook.kind==='hero'?'主役を先に':hook.kind==='flash'?'フラッシュ':hook.kind} ${hook.count}枚・本編は${hook.length.toFixed(2)}秒から`+
         (hook.sources?`・冒頭の写真は本編の${hook.sources.join('・')}番目`:'');
       // ★（主役）：選んだ写真、本編での位置、Vlog-Studio に渡ったか。反映前の★があればそれも出す。
       const heroIndex=preview?.hero?preview.clipIdByFile?[...preview.clipIdByFile.keys()].indexOf(preview.hero)+1:-1:0;
@@ -5605,7 +5705,7 @@ function loadSettings(settings){
   // Create the tempo options first so the saved seconds and interval can select them.
   dynamics=settings.dynamics!==false;
   stacking=settings.stack===true;
-  hookKind=['digest','hero'].includes(settings.hook)?settings.hook:'';
+  hookKind=['digest','hero','flash'].includes(settings.hook)?settings.hook:'';
   setTempo(settings.tempo);
   filterIntensity=Number.isFinite(settings.filterIntensity)?Math.max(0,Math.min(200,settings.filterIntensity)):null;
   textureSettings=colorFilters.normalize(settings.texture);textureManual=!!settings.textureManual;
@@ -5651,7 +5751,7 @@ function takeReelSnapshot(){
     if(ranges?.size) highlights.push([i,[...ranges]]);
   });
   return {...reelSettings(),files:sources,variant:preview.variant,positions,highlights,timed:preview.timed,
-    sourceOrder:preview.sourceOrder,orderManual:!!preview.orderManual,
+    sourceOrder:preview.sourceOrder,orderManual:!!preview.orderManual,orderColor:!!preview.orderColor,
     shuffleOrder:preview.shufflePhotos?.map(f=>indexes.get(f))||[],slotSeed:preview.slotSeed,
     videoRange:preview.videoRange,resolvedLook:studio().currentLook?.(),
     hero:preview.hero?indexes.get(preview.hero)??null:null};
