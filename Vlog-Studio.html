@@ -8022,7 +8022,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2026-12-16-m';
+const REEL_STUDIO_BUILD='2026-12-16-n';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -13970,7 +13970,9 @@ function App(){
     };
     const drawSingleClip=(clip,lTime,...args)=>{
       // ぷよリールの緩急の山場：写真の頭で一瞬ふくらんで戻る（拍を刻むズームパンチ）。時刻だけで決まるので書き出しも同じ。
-      const punch=clip?._reelPunch && clip._reelMood?.animate!==false && lTime>=0 && lTime<.2
+      // スナップピント：カットで切り替わった写真の頭0.1秒（3コマ）を、強いぼけから一気にピントを合わせる。寄りありはズームパンチも重ねる。
+      const snap=clip?._reelSnap && clip._reelMood?.animate!==false && lTime>=0 && lTime<.1 ? 1-lTime/.1 : 0;
+      const punch=(clip?._reelPunch || clip?._reelSnap==='zoom') && clip._reelMood?.animate!==false && lTime>=0 && lTime<.2
         ? .05*Math.pow(1-lTime/.2,2) : 0;
       const outerTransform=ctx.getTransform?.();
       if(punch){ ctx.save(); ctx.translate(cw/2,ch/2); ctx.scale(1+punch,1+punch); ctx.translate(-cw/2,-ch/2); }
@@ -13982,7 +13984,11 @@ function App(){
       const focusSpan=Math.min(.8,(clip?.duration||0)*.5);
       const focus=clip?._reelFocus && clip._reelMood?.animate!==false && focusSpan>0
         ? (clip._reelFocus==='in' ? 1-lTime/focusSpan : (lTime-(clip.duration-focusSpan))/focusSpan) : 0;
-      const finish=result=>{ if(focus>0) PuyoReelMoods.defocus?.(ctx,cw,ch,focus); return result; };
+      const finish=result=>{
+        if(snap>focus) PuyoReelMoods.defocus?.(ctx,cw,ch,snap,5.2);
+        else if(focus>0) PuyoReelMoods.defocus?.(ctx,cw,ch,focus);
+        return result;
+      };
       try{
         // ぷよリールのスライドショー「写真を重ねていく」：直前の写真をプリントとして下に残し、上に置いていく。
         const stack=clip?._reelStack;
@@ -25352,11 +25358,30 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     };
     // 冒頭の仕掛けで本編の始まりが遅れる秒数（主役を先には、白く光る0.3秒が本編に重なる）。
     const reelHookLength=(hook,picks)=>!picks.length ? 0 : hook.kind==='hero' ? .6 : picks.length*hook.unit;
+    // スナップピントの印：カットで切り替わる写真（冒頭のダイジェストは1枚目から）に付ける。
+    // 「ピント送り」では重ねる時間が取れずカットになった境目だけ、「スナップピント」では全部の境目（寄りあり）。
+    // 写真を重ねていく間と、ぼけから始まる最初の画（緩急）には付けない。
+    const withReelSnap=list=>{
+      const stacked=list.some(c=>c._reelStack);
+      let changed=false;
+      const next=list.map((clip,i)=>{
+        const motion=clip._reelMood?.sceneTransition;
+        const kind=stacked ? null : motion==='snap' ? 'zoom' : motion==='focus' ? 'plain' : null;
+        const cut=i>0 ? list[i-1]._transitionToNext?.type==='none' : clip._reelHook==='digest';
+        const want=kind && cut && !clip._reelFocus ? kind : null;
+        if((clip._reelSnap||null)===want) return clip;
+        changed=true;
+        const copy={...clip};
+        if(want) copy._reelSnap=want; else delete copy._reelSnap;
+        return copy;
+      });
+      return changed ? next : list;
+    };
     const withReelHook=list=>{
       const base=withoutReelHook(list),hook=reelHookRef.current;
       const picks=pickReelHook(base,hook);
       // 冒頭の仕掛けがなく、外したものもなければ、今までどおり手を付けない。
-      if(!picks.length && base.length===list.length) return list;
+      if(!picks.length && base.length===list.length) return withReelSnap(list);
       const hookClips=picks.map((src,k)=>{
         const {_reelPunch,_reelStack,_reelFocus,_reelShortPhoto,...rest}=src;
         const id=`hook${k}-${src.id}`,hero=hook.kind==='hero';
@@ -25365,7 +25390,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         return {...rest,id,_reelHook:hook.kind,_reelFixedTiming:true,duration:hero?.9:hook.unit,
           ...(hero?{_reelPunch:true}:{}),_transitionToNext:hero?{type:'white',duration:.3}:{type:'none',duration:0}};
       });
-      return recomputeStarts([...hookClips,...base]);
+      return withReelSnap(recomputeStarts([...hookClips,...base]));
     };
     // 冒頭の写真を再生前に一度描いておく（初めて描くコマは重いため）。
     let reelHookScratch=null;
@@ -25706,6 +25731,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           if(clip._reelMood){
             const settings={...clip._reelMood,sceneTransition:sceneMotion};
             const boundary=PuyoReelMoods.boundary(settings,clip,resized[i+1],i);
+            // ピント送りで重ねる時間が0.3秒に満たない境目はカットにし、次の写真の頭をスナップピントにする（withReelSnap）。
+            if(boundary.type==='focus' && (vlogFitTransition(boundary,clip,resized[i+1])?.duration||0)<.3)
+              return {...clip,_reelMood:settings,_transitionToNext:{type:'none',duration:0}};
             // The first live shuffle clip must meet its following movie as a cut.
             if(reelLiveShuffleRef.current?.id===clip.id) return {...clip,_transitionToNext:{type:'none',duration:0}};
             return {...clip,_reelMood:settings,_transitionToNext:boundary};
@@ -25752,7 +25780,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           _reelMood:{...c._reelMood,sceneTransition:sceneMotion,animate:options.animate!==false}}));
         const boundary=PuyoReelMoods.boundary(list[0]._reelMood,list[0],list[1],0);
         list[0]._transitionToNext=boundary;list[1]._transitionToNext={type:'none',duration:0};
-        const clips=recomputeStarts(list);
+        const clips=withReelSnap(recomputeStarts(list));
         const actual=clips[0]._transitionToNext;
         const start=Math.max(0,clips[0].duration-(actual.duration||0)-.55);
         const end=clips[1].timelineStart+clips[1].duration;
@@ -25812,7 +25840,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         const base=withoutReelHook(list),at=id=>base.findIndex(c=>c.id===id)+1,hero=reelHookRef.current?.hero??null;
         return {kind:count?list[0]._reelHook:'',count,length:count&&first?first.timelineStart:0,
           sources:list.filter(c=>c._reelHook).map(c=>at(String(c.id).replace(/^hook\d+-/,''))),
-          heroSent:hero!=null,heroAt:hero!=null?at(hero):0};
+          heroSent:hero!=null,heroAt:hero!=null?at(hero):0,
+          snap:list.filter(c=>c._reelSnap).length,snapHook:list.filter(c=>c._reelSnap && c._reelHook).length,
+          snapZoom:list.some(c=>c._reelSnap==='zoom')};
       },
       // ぷよリールの冒頭の仕掛け。kind が空なら外す。以後のタイミングの計算でも自動で付け直す。
       // 「時間を決めて作る」用：この設定で冒頭を付けたとき、本編の始まりが何秒遅れるか（付けずに計算する）。
