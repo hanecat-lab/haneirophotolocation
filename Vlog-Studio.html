@@ -8016,6 +8016,8 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
   }catch{return null;}
 };
 
+// ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
+const REEL_STUDIO_BUILD='2026-12-16-p2';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -11861,6 +11863,8 @@ function App(){
   // 観測用（ぷよリールの ?diag=1）: 動画に入るときの準備から動き出すまで、写真を重ねる描画の内訳。
   const reelVideoTraceRef = useRef([]);
   const reelStackDiagRef = useRef(null);
+  // ぷよリールの「写真を重ねていく」: 次の写真のための下の写真の控え（今の写真の間に前もって作る）。
+  const reelStackNextRef = useRef(null);
   const transitionFilterCanvasesRef=useRef([]);
   const lightCompareHeldRef = useRef(false);
   const lightCompareClipIdRef = useRef(null);
@@ -13980,24 +13984,56 @@ function App(){
           // 控えは拡大なしで作り、ズームパンチ中は今の拡大をかけて貼る（紙は一色で拡大は1倍以上なので見た目は同じ）。
           // 外側がもともと拡大・半透明の間は控えを使わず、そのつど描く。
           // 観測用: 新しい写真の初回と2回目以降の描画、下の写真の描き直しを分けて測る（プレビューのみ）。
-          const stackDiag=!exportClips ? (reelStackDiagRef.current ||= {seen:new Set(),first:[0,0,0],later:[0,0,0],below:[0,0,0]}) : null;
+          const stackDiag=!exportClips ? (reelStackDiagRef.current ||= {seen:new Set(),first:[0,0,0],later:[0,0,0],below:[0,0,0],prebuild:[0,0,0]}) : null;
           const timed=(slot,fn)=>{
             if(!stackDiag) return fn();
             const start=performance.now(),result=fn(),ms=performance.now()-start,entry=stackDiag[slot];
             entry[0]+=ms;entry[1]++;entry[2]=Math.max(entry[2],ms);
             return result;
           };
+          const stackKey=(target,targetBelow)=>[c,cw,ch,paperColor,activeFilterRef.current,filterIntensityRef.current,target.id,...targetBelow];
+          const sameKey=(entry,key)=>!!entry && entry.key.length===key.length && entry.key.every((value,i)=>value===key[i]);
+          const photosReady=items=>items.every(item=>{const img=photoRefs.current.get(item.id);return img?.complete && img.naturalWidth>=2;});
+          // 今の写真が落ち着いた軽いコマで、次の写真の下に来る写真の控えを作っておく（次の写真の頭のコマを軽くする）。
+          // このとき画面にはまだ紙の色しか描いていないので、描いて控えたあと紙の色で塗り戻す。
+          const prepareNext=()=>{
+            if(exportClips || !PuyoReelMoods.prints || lTime<.2 || !ctx.getTransform().isIdentity) return;
+            const nextClip=list[list.indexOf(clip)+1];
+            if(nextClip?.type!=='photo' || !nextClip._reelStack) return;
+            const nextBelow=nextClip._reelStack.below.map(id=>list.find(item=>item.id===id)).filter(Boolean);
+            const nextKey=stackKey(nextClip,nextBelow);
+            if(sameKey(reelStackNextRef.current,nextKey) || !photosReady(nextBelow)) return;
+            timed('prebuild',()=>{
+              ctx.save();ctx.filter='none';
+              PuyoReelMoods.prints(ctx,cw,ch,nextBelow.map(item=>({pose:item._reelStack?.pose,
+                draw:()=>drawSingleClipBase(item,Math.max(0,item.duration-.01))})));
+              const canvas=reelStackNextRef.current?.canvas || document.createElement('canvas');
+              if(canvas.width!==cw || canvas.height!==ch){canvas.width=cw;canvas.height=ch;}
+              const nextCtx=canvas.getContext('2d');
+              nextCtx.clearRect(0,0,cw,ch);nextCtx.drawImage(c,0,0);
+              reelStackNextRef.current={key:nextKey,canvas};
+              ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.fillStyle=paperColor;ctx.fillRect(0,0,cw,ch);
+              ctx.restore();
+            });
+          };
           const drawBelow=draw=>{
             const paint=()=>timed('below',draw);
             const plain=!!outerTransform?.isIdentity && ctx.globalAlpha===1;
-            const key=[c,cw,ch,paperColor,activeFilterRef.current,filterIntensityRef.current,clip.id,...belowClips];
-            const layer=reelStackLayerRef.current;
+            const key=stackKey(clip,belowClips);
+            let layer=reelStackLayerRef.current;
+            // 前もって作った控えがこの写真のものなら、それに入れ替える（古い控えの画用紙は次の準備に回す）。
+            if(plain && !sameKey(layer,key) && sameKey(reelStackNextRef.current,key)){
+              reelStackLayerRef.current=reelStackNextRef.current;
+              reelStackNextRef.current=layer ? {key:[],canvas:layer.canvas} : null;
+              layer=reelStackLayerRef.current;
+            }
             const pasteLayer=canvas=>{ctx.save();ctx.filter='none';ctx.drawImage(canvas,0,0);ctx.restore();};
-            if(plain && layer && layer.key.length===key.length && layer.key.every((value,i)=>value===key[i])){
+            if(plain && sameKey(layer,key)){
+              prepareNext();
               pasteLayer(layer.canvas);
               return;
             }
-            const ready=belowClips.every(item=>{const img=photoRefs.current.get(item.id);return img?.complete && img.naturalWidth>=2;});
+            const ready=photosReady(belowClips);
             if(!plain || !ready){ paint(); return; }
             const zoomed=!ctx.getTransform().isIdentity;
             ctx.save();
@@ -25664,7 +25700,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       },
       // 観測用（ぷよリールの ?diag=1）: 動画の入りの記録と、写真を重ねる描画の内訳。clear で消す。
       diagVideos:clear=>{ if(clear) reelVideoTraceRef.current=[]; return reelVideoTraceRef.current.map(trace=>({...trace})); },
-      diagStack:clear=>{ if(clear) reelStackDiagRef.current=null; const d=reelStackDiagRef.current; return d && {first:d.first,later:d.later,below:d.below}; },
+      diagStack:clear=>{ if(clear) reelStackDiagRef.current=null; const d=reelStackDiagRef.current; return d && {first:d.first,later:d.later,below:d.below,prebuild:d.prebuild}; },
+      // 観測用（ぷよリールの ?diag=1）: この Vlog-Studio の版。ぷよリール側の期待する版と比べる。
+      build:()=>REEL_STUDIO_BUILD,
       // 観測用（ぷよリールの ?diag=1）: 読み込んだ写真の画素数と、描画先の大きさ。
       diagMedia:()=>{
         const sizes=[...photoRefs.current.values()].map(img=>[img?.naturalWidth||img?.width||0,img?.naturalHeight||img?.height||0])
