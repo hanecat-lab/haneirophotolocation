@@ -9455,6 +9455,8 @@ function recomputeTextsForTransition(oldClips, newClips, oldTexts){
 function vlogSafeClipDuration(clip){
   const value=Number(clip?.duration);
   if(clip?.type==='photo' && clip._reelShortPhoto && value===0.15) return value;
+  // ぷよリールの冒頭の仕掛け（ダイジェスト）は1枚0.1秒から。
+  if(clip?.type==='photo' && clip._reelHook && value>=0.1) return value;
   return Number.isFinite(value) ? Math.max(0.3,value) : 0.3;
 }
 function materialTimelineEnd(items){
@@ -13026,6 +13028,9 @@ function App(){
     return {};
   });
   const lightLeaksRef = useRef(lightLeaks);
+  // ぷよリールの冒頭の仕掛け：{kind:'digest'|'hero',unit} と、先に一度描いた写真。
+  const reelHookRef = useRef(null);
+  const reelHookWarmRef = useRef(new WeakSet());
   useEffect(()=>{ lightLeaksRef.current=lightLeaks; },[lightLeaks]);
   useEffect(()=>{ try{ localStorage.setItem('haneiro_lightleaks', JSON.stringify(lightLeaks)); }catch{} }, [lightLeaks]);
 
@@ -25296,6 +25301,49 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     // 閉じたタブの試作は1日たったら片付ける（開いたままのほかのタブの試作を消さないため）。
     const dropStaleReelDrafts=()=>listStaleVlogReelDrafts(reelTab,Date.now()-864e5)
       .then(async list=>{for(const record of list) await dropReelDraft(record);}).catch(()=>{});
+    // ぷよリールの冒頭の仕掛け：本編の写真を使い回した短い素材を先頭に置く（同じ assetId なので写真は二重に保存しない）。
+    // 何番目かで対応を取る指示は、冒頭の素材を外して計算し、最後に付け直す。
+    const withoutReelHook=list=>list.filter(c=>!c._reelHook);
+    const withReelHook=list=>{
+      const base=withoutReelHook(list),hook=reelHookRef.current;
+      let picks=[];
+      if(hook?.kind && base.length){
+        const photos=base.filter(c=>c.type==='photo' && !c._splitScreen && !c._motion && photoRefs.current.get(c.id));
+        if(hook.kind==='digest'){
+          // 1枚目と動画を除き、本編全体から時間的に均等に6枚。
+          const pool=photos.filter(c=>c.id!==base[0].id),n=Math.min(6,pool.length);
+          picks=Array.from({length:n},(_,k)=>pool[Math.floor((k+.5)*pool.length/n)]);
+        }else if(hook.kind==='hero' && photos.length){
+          // 主役：並びの2/3あたりの写真。
+          const target=(base.length-1)*2/3,gap=c=>Math.abs(base.indexOf(c)-target);
+          picks=[photos.reduce((best,c)=>gap(c)<gap(best)?c:best)];
+        }
+      }
+      // 冒頭の仕掛けがなく、外したものもなければ、今までどおり手を付けない。
+      if(!picks.length && base.length===list.length) return list;
+      const hookClips=picks.map((src,k)=>{
+        const {_reelPunch,_reelStack,_reelFocus,_reelShortPhoto,...rest}=src;
+        const id=`hook${k}-${src.id}`,hero=hook.kind==='hero';
+        photoRefs.current.set(id,photoRefs.current.get(src.id));
+        // ダイジェスト：カットで畳みかける。主役：頭にズームパンチ、0.6秒見せて白く光って本編へ。
+        return {...rest,id,_reelHook:hook.kind,_reelFixedTiming:true,duration:hero?.9:hook.unit,
+          ...(hero?{_reelPunch:true}:{}),_transitionToNext:hero?{type:'white',duration:.3}:{type:'none',duration:0}};
+      });
+      return recomputeStarts([...hookClips,...base]);
+    };
+    // 冒頭の写真を再生前に一度描いておく（初めて描くコマは重いため）。
+    let reelHookScratch=null;
+    const warmReelHook=list=>{
+      for(const c of list){
+        const img=c._reelHook && photoRefs.current.get(c.id);
+        if(!img?.naturalWidth || reelHookWarmRef.current.has(img)) continue;
+        reelHookWarmRef.current.add(img);
+        const target=canvasRef.current;
+        if(!reelHookScratch) reelHookScratch=document.createElement('canvas');
+        reelHookScratch.width=Math.max(1,target?.width||360);reelHookScratch.height=Math.max(1,target?.height||640);
+        try{reelHookScratch.getContext('2d').drawImage(img,0,0,reelHookScratch.width,reelHookScratch.height);}catch{}
+      }
+    };
     window.reelStudio={
       async importMedia(files,seconds,liveDraw,slideImage,fixedTiming=false){
         reelPreparingRef.current=true;
@@ -25449,8 +25497,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             }else photoRefs.current.set(id,media);
             URL.revokeObjectURL(clip.url);
           }
-          clipsRef.current=next;
-          setClips(next);
+          // 冒頭の素材も差し替えた写真で作り直す。
+          const refreshed=withReelHook(next);
+          clipsRef.current=refreshed;
+          setClips(refreshed);
           editHistoryRef.current=editHistoryRef.current.map(entry=>({...entry,clips:replace(entry.clips)}));
           seekEditorTime(timeRef.current);
         }finally{
@@ -25490,9 +25540,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         const before=editSnapshot(true);
         activeTemplateIdRef.current=mood.id;setActiveTemplateId(mood.id);
         const settings={id:mood.id,layout:options.layout||'collage',animate:options.animate!==false};
-        const list=clipsRef.current.map(c=>({...c,_reelMood:settings}));
-        const timed=recomputeStarts(list.map((c,i)=>({...c,_transitionToNext:
-          keepFirstBoundary && i===0 ? {type:'none',duration:0} : PuyoReelMoods.boundary(settings,c,list[i+1],i)})));
+        const list=withoutReelHook(clipsRef.current).map(c=>({...c,_reelMood:settings}));
+        const timed=withReelHook(recomputeStarts(list.map((c,i)=>({...c,_transitionToNext:
+          keepFirstBoundary && i===0 ? {type:'none',duration:0} : PuyoReelMoods.boundary(settings,c,list[i+1],i)}))));
         clipsRef.current=timed;setClips(timed);
         const leaks={};timed.forEach(c=>{if(c._transitionToNext.type==='lightleak') leaks[c.id]=true;});
         lightLeaksRef.current=leaks;setLightLeaks(leaks);
@@ -25587,7 +25637,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       // stack: スライドショーで写真を重ねていく（写真の切り替えはカット、置く動きで見せる）。
       // ends: 最初の画はぼけからピントが合い、最後の画はぼけて終わる（ぷよリールの緩急）。
       setSlideSeconds(seconds,transition="auto",bounce="soft",sceneMotion="auto",spans=null,cuts=null,stack=false,ends=false){
-        const list=clipsRef.current;
+        const list=withoutReelHook(clipsRef.current);
         if(!list.some(c=>c.type==='photo' || c._reelMood)) return;
         // spans: 次の写真が始まるまでの時間。数値なら全部の写真で同じ（ぷよリールのテンポ）。
         const resized=list.map((c,i)=>{
@@ -25645,6 +25695,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           if(want) next._reelFocus=want; else delete next._reelFocus;
           return next;
         });
+        timed=withReelHook(timed);
+        warmReelHook(timed);
         const leaks={...lightLeaksRef.current};
         for(const clip of timed){
           if(clip._reelMood || clip._transitionToNext?.type==='none') delete leaks[clip.id];
@@ -25657,7 +25709,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         if(seconds){bulkPhotoDurationRef.current=seconds;setBulkPhotoDuration(seconds);}
       },
       transitionSample(sceneMotion,options={}){
-        const sources=clipsRef.current.slice(0,2);
+        const sources=withoutReelHook(clipsRef.current).slice(0,2);
         if(!sources.length) throw Error('見本の素材がありません');
         const second=sources[1]||sources[0];
         const list=[sources[0],second].map(c=>({...c,
@@ -25709,7 +25761,17 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         drawFrameRef.current._forceNext=true;
         drawFrameRef.current(timeRef.current);
       },
-      clipKinds:()=>clipsRef.current.map(c=>c.type),
+      clipKinds:()=>withoutReelHook(clipsRef.current).map(c=>c.type),
+      // ぷよリールの冒頭の仕掛け。kind が空なら外す。以後のタイミングの計算でも自動で付け直す。
+      setHook(settings){
+        reelHookRef.current=settings?.kind ? {kind:settings.kind,unit:Math.max(.1,Number(settings.unit)||.12)} : null;
+        const list=withReelHook(clipsRef.current);
+        clipsRef.current=list;setClips(list);
+        const end=Math.max(0,...list.map(c=>c.timelineStart+c.duration));
+        durationRef.current=end;setDuration(end);
+        warmReelHook(list);
+        drawFrameRef.current._forceNext=true;
+      },
       // 観測用（ぷよリールの ?diag=1）: その時刻に映っているもの（何番目・写真か動画か・切り替え中か）と、プレビューが待っているもの。
       diagAt:t=>{
         const list=clipsRef.current;
@@ -25738,7 +25800,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       build:()=>REEL_STUDIO_BUILD,
       // 観測用（ぷよリールの ?diag=1）: 読み込んだ写真の画素数と、描画先の大きさ。
       diagMedia:()=>{
-        const sizes=[...photoRefs.current.values()].map(img=>[img?.naturalWidth||img?.width||0,img?.naturalHeight||img?.height||0])
+        const sizes=[...new Set(photoRefs.current.values())].map(img=>[img?.naturalWidth||img?.width||0,img?.naturalHeight||img?.height||0])
           .filter(([w,h])=>w && h);
         return {photos:sizes.length,maxSide:Math.max(0,...sizes.map(([w,h])=>Math.max(w,h))),
           megapixels:sizes.reduce((sum,[w,h])=>sum+w*h,0)/1e6,videos:videoRefs.current.size,
