@@ -112,6 +112,7 @@
 
 - 新規アプリは management リポジトリの app-template.html を雛形にする
 - 素材サイトの一覧 `docs/free-assets.md` は、ユーザーが参照を指示したときだけ読む。指示がなければ読まない・提案にも使わない
+- PuyoReel・Vlog-Studio のプレビューの重さや再生を直す前に `docs/puyoreel-preview-performance.md` を読む
 
 ## トークン効率の運用規約
 
