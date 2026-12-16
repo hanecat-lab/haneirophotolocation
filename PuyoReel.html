@@ -1178,6 +1178,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <option value="">なし</option>
 <option value="digest">ダイジェスト</option>
 <option value="hero">主役を先に</option>
+<option value="flash">フラッシュ（1コマ1枚）</option>
 </select></label>
 <label id="stackSetting" class="setting" hidden>
 <span>写真を重ねていく<small><br>プリントを置くように重ねる</small></span>
@@ -2485,8 +2486,13 @@ async function colorSourceOrder(reel){
   const photos=order.filter(i=>!video(reel.files[i]));
   const colors=new Map();
   for(const i of photos) colors.set(i,await photoColor(reel.files[i]).catch(()=>[50,0,0]));
-  const gap=(a,b)=>colorGap(colors.get(a),colors.get(b));
-  const path=photos.slice(0,1),left=new Set(photos.slice(1));
+  const path=colorPath(photos,(a,b)=>colorGap(colors.get(a),colors.get(b)));
+  let k=0;
+  return order.map(i=>video(reel.files[i])?i:path[k++]);
+}
+// items[0] から、色が一番近いものを順につなぎ、最後に区間を裏返して跳びを減らす（2-opt）。
+function colorPath(items,gap){
+  const path=items.slice(0,1),left=new Set(items.slice(1));
   while(left.size){
     const last=path[path.length-1];
     let best=null;
@@ -2501,8 +2507,19 @@ async function colorSourceOrder(reel){
       if(delta<-1e-6){path.splice(i,j-i+1,...path.slice(i,j+1).reverse());improved=true;}
     }
   }
-  let k=0;
-  return order.map(i=>video(reel.files[i])?i:path[k++]);
+  return path;
+}
+// B 冒頭のフラッシュ：全部の写真を1コマずつ、色の近い順に見せて、本編の最初の写真に着地する。
+// 明るさが大きく跳ぶ写真（L が20より離れる）は外して、点滅を抑える。返り値は Vlog-Studio の素材 id。
+async function flashOrder(reel){
+  const photos=orderedFiles(reel).filter(file=>!video(file) && reel.clipIdByFile?.get(file)!=null);
+  if(photos.length<2) return [];
+  const colors=new Map();
+  for(const file of photos) colors.set(file,await photoColor(file).catch(()=>[50,0,0]));
+  const path=colorPath(photos,(a,b)=>colorGap(colors.get(a),colors.get(b))).reverse();
+  const kept=[];
+  for(const file of path) if(!kept.length || Math.abs(colors.get(file)[0]-colors.get(kept.at(-1))[0])<=20) kept.push(file);
+  return kept.map(file=>reel.clipIdByFile.get(file));
 }
 function orderedFiles(reel){
   return reel.sourceOrder ? reel.sourceOrder.map(i=>reel.files[i]) : reel.files;
@@ -2724,6 +2741,23 @@ function applyTiming(reel=preview){
   let spans=reel.timed?.plan.spans || dynamic || (tempo.on ? tempoSeconds() : null);
   // 冒頭の仕掛け：ダイジェストは1枚0.12秒、テンポONなら1/4拍。
   const hook={kind:reel.mode==='slideshow' ? hookKind : '',unit:tempo.on && !reel.timed ? 60/tempo.bpm/4 : .12,hero:heroClip(reel)};
+  if(hook.kind==='flash'){
+    // フラッシュの並びは写真の色を調べてから決まる。決まるまでは冒頭なしで出し、決まったら付け直す。
+    if(reel.flashOrder) hook.order=reel.flashOrder;
+    else{
+      hook.kind='';
+      reel.flashPending ??= flashOrder(reel).then(order=>{
+        reel.flashOrder=order;
+        // 作り直しの途中なら、終わってから付け直す。
+        const attach=()=>{
+          if(preview!==reel || hookKind!=='flash') return;
+          if($('pick').disabled) return setTimeout(attach,200);
+          applyTiming(reel);
+        };
+        attach();
+      }).catch(()=>{}).finally(()=>{reel.flashPending=null;});
+    }
+  }
   if(reel.timed && hook.kind){
     // 「時間を決めて作る」は全体の長さを変えない：冒頭の分だけ本編の写真を均等に縮める。0.3秒を切るなら冒頭を付けない。
     const total=reel.timed.plan.duration,length=studio(reel).hookLength?.(hook)||0;
@@ -4586,7 +4620,7 @@ function resetPreviewDiag(){
 }
 resetPreviewDiag();
 // The Vlog-Studio build this page expects. The offline cache can serve an older editor when the network is slow.
-const expectedStudioBuild='2026-12-16-q';
+const expectedStudioBuild='2026-12-16-r';
 // A video element's state: readyState 0-4 (2 = the current picture is ready), paused, seeking, position.
 const videoStateText=v=>v?`読込段階${v.rs}/4・${v.paused?'停止':'再生'}${v.seeking?'・位置合わせ中':''}・${v.ct.toFixed(2)}秒`:'-';
 // How each movie started: prepared at the cut (or not), its state at the cut, and when it was ready, playing and moving.
@@ -4740,7 +4774,7 @@ function renderPreviewDiag(){
     (()=>{
       // 今の設定（測った後に変えていれば、その変更後の値）。
       let hook=null,info=null;try{hook=api?.diagHook?.();info=filterInfo();}catch{}
-      const hookText=!hook?'不明':!hook.count?'なし':`${hook.kind==='digest'?'ダイジェスト':hook.kind==='hero'?'主役を先に':hook.kind} ${hook.count}枚・本編は${hook.length.toFixed(2)}秒から`+
+      const hookText=!hook?'不明':!hook.count?'なし':`${hook.kind==='digest'?'ダイジェスト':hook.kind==='hero'?'主役を先に':hook.kind==='flash'?'フラッシュ':hook.kind} ${hook.count}枚・本編は${hook.length.toFixed(2)}秒から`+
         (hook.sources?`・冒頭の写真は本編の${hook.sources.join('・')}番目`:'');
       // ★（主役）：選んだ写真、本編での位置、Vlog-Studio に渡ったか。反映前の★があればそれも出す。
       const heroIndex=preview?.hero?preview.clipIdByFile?[...preview.clipIdByFile.keys()].indexOf(preview.hero)+1:-1:0;
@@ -5659,7 +5693,7 @@ function loadSettings(settings){
   // Create the tempo options first so the saved seconds and interval can select them.
   dynamics=settings.dynamics!==false;
   stacking=settings.stack===true;
-  hookKind=['digest','hero'].includes(settings.hook)?settings.hook:'';
+  hookKind=['digest','hero','flash'].includes(settings.hook)?settings.hook:'';
   setTempo(settings.tempo);
   filterIntensity=Number.isFinite(settings.filterIntensity)?Math.max(0,Math.min(200,settings.filterIntensity)):null;
   textureSettings=colorFilters.normalize(settings.texture);textureManual=!!settings.textureManual;
