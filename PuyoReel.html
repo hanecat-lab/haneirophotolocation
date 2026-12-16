@@ -2366,8 +2366,7 @@ async function prepareStill(scene,reel=preview){
   reel.photoFrame ??= takeCollage();
   const waitStart=performance.now();
   await waitFor(()=>reel.photoFrame.contentWindow.prepareReelStill);
-  // 同時に仕上げる写真は同じ画面を一緒に待つので、合計ではなく一番長い待ちを取る。
-  reel.diagCollageWait=Math.max(reel.diagCollageWait||0,performance.now()-waitStart);
+  reel.diagCollageWait=(reel.diagCollageWait||0)+performance.now()-waitStart;
   reel.diagStills=(reel.diagStills||0)+1;
   const still=await reel.photoFrame.contentWindow.prepareReelStill(scene.photos,reel.variant,scene.photoIds,reelStyle(reel,scene.photos.length));
   scene.slots=still.slots();
@@ -2433,23 +2432,21 @@ async function arrange(reel,previousOrder){
   // Keep stills and movies together in the original timeline for a slideshow.
   if(mode==='slideshow'){
     const list=files.slice();
-    const jobs=[];
     for(const [index,file] of list.entries()){
       if(video(file)) continue;
       const photoId=reel.photoIds.get(file);
       const scene={photos:[file],photoIds:[photoId],index};
       reel.stillScenes.push(scene);
       if(reel.positions.has(photoId) || slideHasFrame(reel)){
-        jobs.push(async()=>{list[index]=await (await prepareStill(scene,reel)).image(reel.positions);});
+        // 観測用: 1枚の仕上げを「写真の読み込み・準備」と「描画と書き出し」に分けて測る。
+        const prepStart=performance.now();
+        const still=await prepareStill(scene,reel);
+        const drawStart=performance.now();
+        list[index]=await still.image(reel.positions);
+        reel.diagStillPrep=(reel.diagStillPrep||0)+drawStart-prepStart;
+        reel.diagStillDraw=(reel.diagStillDraw||0)+performance.now()-drawStart;
       }
     }
-    // 3枚まで同時に仕上げる（写真の展開と JPEG への書き出しを重ねる）。並びは index で保つ。1枚でも失敗したら残りは始めない。
-    let next=0,failed=false;
-    await Promise.all(Array.from({length:Math.min(3,jobs.length)},async()=>{
-      while(!failed && next<jobs.length){
-        try{await jobs[next++]();}catch(error){failed=true;throw error;}
-      }
-    }));
     return list;
   }
   const photos=files.filter(f=>!video(f)), movies=files.filter(video);
@@ -2824,7 +2821,9 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
       const sec=ms=>(ms/1000).toFixed(1);
       notePreviewRebuild(`作り直し（${editedFiles?'素材':sameFiles?'レイアウト・デザイン':'新規'}） ${sec(performance.now()-diagStart)}秒`+
         `：画面の読込まで ${sec(diagReady-diagStart)}（並べ替え ${sec(diagArranged-diagStart)}`+
-        (reel.diagStills?`（PuyoCollage の待ち ${sec(reel.diagCollageWait)}・${reel.diagCollageOpened||'使い回し'}・写真の仕上げ ${sec(diagArranged-diagStart-reel.diagCollageWait)}（${reel.diagStills}枚））`:'')+
+        (reel.diagStills?`（PuyoCollage の待ち ${sec(reel.diagCollageWait)}・${reel.diagCollageOpened||'使い回し'}・写真の仕上げ ${sec(diagArranged-diagStart-reel.diagCollageWait)}（${reel.diagStills}枚`+
+          (reel.diagStillDraw!=null?(()=>{const prep=reel.diagStillPrep-reel.diagCollageWait,draw=reel.diagStillDraw,n=reel.diagStills;
+            return `：読み込み・準備 ${sec(prep)}・描画と書き出し ${sec(draw)}、1枚あたり ${Math.round(prep/n)}ms・${Math.round(draw/n)}ms`;})():'')+`））`:'')+
         `・PNG の変換 ${sec(diagConverted-diagArranged)}（${diagPngs}枚）・編集画面の待ち ${sec(diagReady-diagConverted)}）`+
         `・取り込み ${sec(diagImported-diagReady)}・仕上げ ${sec(performance.now()-diagImported)}（${diagFrame}${reel.frame&&diagFrame==='先読みした編集画面'?diagFrameReady?'・開始時に準備済み':'・開始時は読込中':''}）`);
     }
