@@ -447,6 +447,17 @@ a{text-decoration:none}
   :root:not([data-force-motion]) #resumeCard > .slime-relay :is(.slime,.relay-photo){animation:none}
 }
 #exportProgress{display:block;width:100%;height:10px;margin:8px 0 12px}
+/* Preview-screen wait band: the export slimes, smaller, while a rebuild takes time. */
+#waitBand{margin:4px 0 2px}
+#waitBand[hidden]{display:none}
+.wait-slime{height:72px}
+.wait-slime .slime-walk{transition:transform .4s linear}
+.wait-slime.done .slime{animation:slimeCheer .9s cubic-bezier(.45,0,.55,1) var(--cheer,0s) 1}
+.wait-slime.done .slime-shadow{animation:slimeShadow .9s cubic-bezier(.45,0,.55,1) var(--cheer,0s) 1}
+.wait-slime.failed{filter:grayscale(.55)}
+.wait-slime.failed :is(.slime,.slime-shadow,.slime-event){animation-play-state:paused}
+#waitText{font-size:13px;font-weight:700;margin:2px 0;color:#33506e}
+#waitText:empty{display:none}
 /* Keep the sheet's top in one place, so the slimes do not jump when a step changes the height. */
 #exportSheet{margin-top:max(16px,7dvh);margin-bottom:auto}
 #exportWarning:empty{display:none}
@@ -1024,6 +1035,16 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <div id="previewStatus">
 <div id="importArtwork" hidden></div>
 <p id="status" role="status"></p>
+<div id="waitBand" hidden>
+<div id="waitSlime" class="export-slime wait-slime" aria-hidden="true">
+<div class="slime-walk">
+<span class="slime-unit small green"><span class="slime-event"><span class="slime-shadow"></span><span class="slime"></span></span></span>
+<span class="slime-unit small yellow"><span class="slime-event"><span class="slime-shadow"></span><span class="slime"></span></span></span>
+<span class="slime-unit blue"><span class="slime-event"><span class="slime-shadow"></span><span class="slime"></span></span></span>
+</div>
+</div>
+<p id="waitText" role="status"></p>
+</div>
 <details id="previewDiag" open hidden><summary>プレビュー診断（?diag=1）</summary>
 <textarea id="previewDiagText" readonly rows="14" aria-label="プレビューの診断"></textarea>
 <button id="previewDiagCopy" type="button" class="secondary">診断をコピー</button>
@@ -2668,7 +2689,7 @@ async function arrangeShuffle(reel,previousOrder){
   const {photos,options}=await shuffleSelection(reel,previousOrder);
   reel.shuffleSettings[0]=String(options.count);
   await waitFor(()=>reel.photoFrame.contentWindow.prepareReelShuffle);
-  reel.shuffle=await reel.photoFrame.contentWindow.prepareReelShuffle(photos,options,message=>{ $('status').textContent=message; });
+  reel.shuffle=await reel.photoFrame.contentWindow.prepareReelShuffle(photos,options,message=>{ $('status').textContent=message; reel.onWaitMessage?.(message); });
   reel.slotSeed=reel.shuffle.slotSeed;
   reel.shufflePhotos=photos;
   reel.liveCanvas=document.createElement('canvas');
@@ -2862,6 +2883,8 @@ async function arrange(reel,previousOrder){
   // Keep stills and movies together in the original timeline for a slideshow.
   if(mode==='slideshow'){
     const list=files.slice();
+    const photoTotal=list.filter(file=>!video(file)).length;
+    let photoDone=0;
     for(const [index,file] of list.entries()){
       if(video(file)) continue;
       const photoId=reel.photoIds.get(file);
@@ -2876,6 +2899,7 @@ async function arrange(reel,previousOrder){
         reel.diagStillPrep=(reel.diagStillPrep||0)+drawStart-prepStart;
         reel.diagStillDraw=(reel.diagStillDraw||0)+performance.now()-drawStart;
       }
+      reel.onWait?.('写真を仕上げています',++photoDone,photoTotal);
     }
     return list;
   }
@@ -2887,6 +2911,7 @@ async function arrange(reel,previousOrder){
   const cards=[];
   for(let i=0;i<groups;i++){
     $('status').textContent='写真をまとめています '+(i+1)+' / '+groups;
+    reel.onWait?.('写真をまとめています',i+1,groups);
     const group=photos.splice(0,requested?capacity:Math.ceil(photos.length/(groups-i)));
     const scene={photos:group,photoIds:group.map(file=>reel.photoIds.get(file))};
     const still=await prepareStill(scene,reel);
@@ -3032,9 +3057,10 @@ async function refreshReelMotion(){
   setBusy(true);
   try{
     studio().stop();
+    waitStage('仕上がりを更新しています…',{unit:'finish'});
     await applyLook(preview,studio().currentLook());
     applyTiming();await showLook();
-  }catch(error){$('status').textContent=error.message;}
+  }catch(error){waitFail();$('status').textContent=error.message;}
   finally{setBusy(false);}
 }
 reducedMotion.addEventListener('change',refreshReelMotion);
@@ -3114,7 +3140,79 @@ function saveDraft(reel,name){
     }
   });
 }
+// Wait band on the preview screen: while a rebuild runs long, the slimes walk by its progress
+// and the remaining time is estimated from the stage pace and times learned on this device.
+const waitEtaKey='puyoreel-wait-eta-v1';
+const waitEta={photo:0,scene:0,clip:0,finish:0};
+try{Object.assign(waitEta,JSON.parse(localStorage.getItem(waitEtaKey)||'{}'));}catch{}
+function learnWait(key,ms){
+  if(!(ms>0)) return;
+  waitEta[key]=waitEta[key]?waitEta[key]*.6+ms*.4:ms;
+  try{localStorage.setItem(waitEtaKey,JSON.stringify(waitEta));}catch{}
+}
+const etaSuffix=seconds=>seconds>5?`・あと約${Math.round(seconds)}秒`:'';
+let waitSession=null,busyDepth=0;
+function waitBegin(){
+  if(waitSession) return;
+  waitSession={start:performance.now(),lastMove:performance.now(),stage:'',done:0,total:0,unit:'',rest:0,stageStart:performance.now(),shown:false,failed:false,timer:0,showTimer:0};
+  waitSession.showTimer=setTimeout(()=>renderWait(true),800);
+  waitSession.timer=setInterval(()=>renderWait(),1000);
+}
+function waitStage(label,opts={}){
+  if(!waitSession) waitBegin();
+  const s=waitSession;
+  s.stage=label;s.done=opts.done||0;s.total=opts.total||0;s.unit=opts.unit||'';s.rest=opts.rest||0;
+  s.stageStart=performance.now();s.lastMove=performance.now();
+  renderWait();
+}
+function waitProgress(done,total){
+  const s=waitSession;if(!s) return;
+  s.done=done;s.total=total;s.lastMove=performance.now();
+  renderWait();
+}
+function waitFail(){if(waitSession) waitSession.failed=true;}
+function waitRemain(){
+  const s=waitSession;if(!s) return 0;
+  let remain=s.rest||0;
+  if(s.total>0 && s.done>0) remain+=(performance.now()-s.stageStart)/s.done*(s.total-s.done)/1000;
+  else if(s.total>0 && s.unit && waitEta[s.unit]) remain+=waitEta[s.unit]*s.total/1000;
+  else if(s.unit && waitEta[s.unit]) remain+=Math.max(0,waitEta[s.unit]-(performance.now()-s.stageStart))/1000;
+  return remain;
+}
+function walkWait(share){
+  const row=$('waitSlime'),walk=row.firstElementChild;
+  const room=Math.max(0,row.clientWidth-walk.offsetWidth);
+  walk.style.setProperty('--x',Math.round(room*Math.min(1,Math.max(0,share||0)))+'px');
+}
+function renderWait(force=false){
+  const s=waitSession;if(!s) return;
+  const band=$('waitBand');
+  if(!s.shown){
+    if(!force || $('previewPlayer').hidden || relayState.place) return;
+    s.shown=true;band.hidden=false;
+  }
+  const stalled=Math.floor((performance.now()-s.lastMove)/1000);
+  $('waitText').textContent=s.stage+(s.total>0?` ${s.done} / ${s.total}`:'')+etaSuffix(waitRemain())+
+    (stalled>=15?`・${stalled}秒間進んでいません。もう少し待ってください`:'');
+  walkWait(s.total>0?s.done/s.total:0);
+}
+function waitEnd(){
+  const s=waitSession;if(!s) return;
+  waitSession=null;
+  clearTimeout(s.showTimer);clearInterval(s.timer);
+  const band=$('waitBand'),row=$('waitSlime');
+  if(!s.shown){band.hidden=true;return;}
+  if(s.failed){
+    row.classList.add('failed');
+    setTimeout(()=>{band.hidden=true;row.classList.remove('failed');},1400);
+  }else if(canAnimate()){
+    row.classList.add('done');
+    setTimeout(()=>{band.hidden=true;row.classList.remove('done');},950);
+  }else band.hidden=true;
+}
 function setBusy(busy){
+  if(busy){if(++busyDepth===1) waitBegin();}
+  else{busyDepth=Math.max(0,busyDepth-1);if(busyDepth===0) waitEnd();}
   if(!busy){syncOrderButton();syncLookChoice();syncSceneMotion();}
   $('send').disabled=$('edit').disabled=busy;
   $('designBar').disabled=busy;
@@ -3129,11 +3227,13 @@ $('videoRange').onchange=async()=>{
   try{
     await studio().setVideoRange(value==='highlights',(index,total)=>{
       $('status').textContent='動画の見どころを探しています '+index+' / '+total;
+      waitStage('動画の見どころを探しています',{done:index,total});
     });
     preview.videoRange=value;
     recordEdit('video');
     saveDraft(preview,value==='highlights'?'見どころを反映しました':'動画を冒頭に戻しました');
   }catch(error){
+    waitFail();
     $('videoRange').value=preview.videoRange;
     $('status').textContent=error.message;
   }finally{setBusy(false);}
@@ -3146,6 +3246,7 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
   try{
     studio().stop();
     $('status').textContent='仕上がりを更新しています…';
+    waitStage('仕上がりを更新しています…',{unit:'finish'});
     if(event.target===$('look')){
       if(preview.shuffle) updateLiveShuffle(preview,preview.shuffle,preview.positions);
       await applyLook();
@@ -3157,6 +3258,7 @@ $('seconds').onchange=$('filter').onchange=$('look').onchange=async event=>{
     recordEdit();
     if(exportDiag) notePreviewRebuild(`設定の反映（${event.target.id}） ${((performance.now()-diagStart)/1000).toFixed(1)}秒`);
   }catch(error){
+    waitFail();
     $('status').textContent=error.message;
   }finally{
     setBusy(false);
@@ -3212,6 +3314,15 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
       throw Error('シャッフルには写真を2枚以上選んでください');
     }
     $('status').textContent='準備しています…';
+    const restImport=()=>(files.length*waitEta.clip+waitEta.finish)/1000;
+    const restAfterScene=()=>(mode==='slideshow'?files.filter(file=>!video(file)).length*waitEta.photo/1000:0)+restImport();
+    reel.onWait=(label,done,total)=>waitStage(label,{done,total,unit:'scene',rest:restAfterScene()});
+    reel.onWaitMessage=message=>{
+      const m=message.match(/(\d+)\s*\/\s*(\d+)/);
+      if(m) waitStage('シャッフルを準備しています',{done:+m[1],total:+m[2],unit:'photo',rest:restImport()});
+      else waitStage(message,{rest:restImport()});
+    };
+    waitStage('準備しています…',{rest:restAfterScene()});
     if(!sameFiles) setImportAnimation(true);
     // 観測用: 先読みした編集画面が、作り直しを始めた時点で使える状態だったか。
     diagFrameReady=!!reel.frame && !!studio(reel);
@@ -3219,25 +3330,30 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     // Start preparing the photos while the editor and its modules load.
     const list=await arrange(reel,snapshot?.shuffleOrder);
     diagArranged=performance.now();
+    if(reel.stillScenes.length) learnWait('scene',(diagArranged-diagStart)/reel.stillScenes.length);
     if(!sameFiles) relayStart(list);
-    if(mode==='slideshow' && !reel.shuffle) diagPngs=await prepareSlidePhotos(list,sameFiles?null:relayProgress);
+    if(mode==='slideshow' && !reel.shuffle) diagPngs=await prepareSlidePhotos(list,sameFiles?(done,total)=>waitStage('写真を準備しています',{done,total,unit:'photo',rest:restImport()}):relayProgress);
     diagConverted=performance.now();
     await waitFor(()=>studio(reel));
     diagReady=performance.now();
-    $('status').textContent='素材を取り込んでいます…';
+    $('status').textContent='素材を取り込んでいます…'+etaSuffix(list.length*waitEta.clip/1000+waitEta.finish/1000);
+    waitStage('素材を取り込んでいます…',{total:list.length,unit:'clip',rest:waitEta.finish/1000});
     const count=list.filter(f=>!video(f)).length;
     const seconds=Math.max(1.2,Math.min(4,(15+.5*(list.length-1)-2*(list.length-count))/Math.max(1,count)));
     const clipIds=reel.shuffle
       ? await studio(reel).importMedia(list,reel.shuffle.duration,drawShuffle(reel,reel.shuffle,reel.positions),null,!!timed)
       : await studio(reel).importMedia(list,seconds,null,mode==='slideshow'?slideImage:null);
     diagImported=performance.now();
+    learnWait('clip',(diagImported-diagReady)/Math.max(1,list.length));
+    if(mode==='slideshow' && !reel.shuffle && count) learnWait('photo',(diagConverted-diagArranged)/count);
     reel.shuffleClipId=reel.shuffle?clipIds[0]:null;
     // A slideshow photo with a frame or a set position is imported as a prepared still: map it back to its source file.
     const sourceAt=new Map(reel.mode==='slideshow'?reel.stillScenes.map(scene=>[scene.index,scene.photos[0]]):[]);
     reel.clipIdByFile=reel.shuffle?null:new Map(list.map((entry,index)=>[sourceAt.get(index)||entry,clipIds[index]]));
     for(const scene of reel.stillScenes) scene.clipId=clipIds[scene.index];
     updateLiveStills(reel);
-    $('status').textContent='プレビューを仕上げています…';
+    $('status').textContent='プレビューを仕上げています…'+etaSuffix(waitEta.finish/1000);
+    waitStage('プレビューを仕上げています…',{unit:'finish'});
     const keepLook=(sameFiles || timed && preview?.timed) && mode===preview.mode && design.id===preview.style.id && $('look').value===currentEdit?.look;
     await applyLook(reel,snapshot?.resolvedLook || (keepLook ? currentEdit.resolvedLook : undefined));
     if(mode!=='shuffle'){
@@ -3252,6 +3368,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     applyTiming(reel);
     if(preview?.saving) await preview.saving;
     await showLook(reel);
+    learnWait('finish',performance.now()-diagImported);
     if(!sameFiles) await relayFinale();
     cancelAnimationFrame(animation);
     closeEditorFrame(preview?.frame);
@@ -3292,6 +3409,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
         `・取り込み ${sec(diagImported-diagReady)}・仕上げ ${sec(performance.now()-diagImported)}（${diagFrame}${reel.frame&&diagFrame==='先読みした編集画面'?diagFrameReady?'・開始時に準備済み':'・開始時は読込中':''}）`);
     }
   }catch(error){
+    waitFail();
     closeEditorFrame(reel.frame);
     if(reel.photoFrame!==preview?.photoFrame) reel.photoFrame?.remove();
     if(preview){
@@ -5449,13 +5567,19 @@ async function exportInReel(){
     cancelShuffleWait=()=>{abort.abort();setTimeout(giveUp,5000);};
     const watch=setInterval(()=>showExportStall(exportCancelled?0:movedAt,10),1000);
     let result;
+    const shuffleStart=performance.now();
     try{
       result=await Promise.race([finishShuffle(message=>{
         movedAt=performance.now();
         showExportStall(0);
-        $('exportProgressText').textContent=message;
-        // "シャッフルを作成中 10 / 15秒": walk and fill the bar by that share.
+        // "シャッフルを作成中 10 / 15秒": walk and fill the bar by that share, with the time left.
         const [,done,total]=message.match(/(\d+)\s*\/\s*(\d+)/)||[];
+        let eta='';
+        if(total>0 && done>0){
+          const remain=(performance.now()-shuffleStart)/done*(total-done)/1000;
+          if(remain>5) eta=`・あと約${Math.round(remain)}秒`;
+        }
+        $('exportProgressText').textContent=message+eta;
         if(total>0){$('exportProgress').value=Math.round(done/total*100);walkSlimes(done/total);}
       },abort.signal).then(()=>'made'),stuck.then(()=>'stuck')]);
     }catch(error){
@@ -5508,10 +5632,13 @@ function showExportStall(since,limit){
 }
 function showExportProgress(state){
   const {status,progress,eta}=state;
+  const preparing=status!=='verifying' && status!=='recording';
+  const elapsed=exportLiveInfo?.start?Math.floor((performance.now()-exportLiveInfo.start)/1000):0;
   $('exportProgressText').textContent=status==='verifying' ? '完成した動画を確認しています'
-    : status==='recording' ? '書き出し中 '+progress+'%'+(eta?'（'+eta+'）':'') : '素材を準備しています';
+    : status==='recording' ? '書き出し中 '+progress+'%'+(eta?'（'+eta+'）':'') : '素材を準備しています'+(elapsed>0?`（${elapsed}秒）`:'');
   $('exportProgress').value=status==='recording' || status==='verifying' ? progress : 0;
-  walkSlimes(status==='verifying' ? 1 : status==='recording' ? progress/100 : 0);
+  // While preparing, the slimes hop in place and creep a little so the wait never looks frozen.
+  walkSlimes(status==='verifying' ? 1 : status==='recording' ? progress/100 : Math.min(.1,elapsed/300));
   $('exportCancel').hidden=status==='verifying';
   $('exportWarning').textContent=exportWarningText(state);
 }
