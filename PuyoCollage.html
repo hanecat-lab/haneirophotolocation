@@ -4610,6 +4610,184 @@ async function recordReelShuffle(plan,len,onProgress,signal){
     stream.getTracks().forEach(track=>track.stop());
   }
 }
+// Film strip: photos joined in one vertical strip that an intermittent
+// pulldown advances through a fixed gate, like a projector. The strip carries
+// sprocket holes, frame lines and edge print; the gate (screen edge) is fixed
+// and the whole strip drifts with the gate weave.
+function filmStripOffset(plan,time){
+  const interval=plan.interval,dwell=plan.dwell;
+  const ft=Math.max(0,time||0);
+  const index=Math.floor(ft/interval);
+  const phase=(ft-index*interval)/interval;
+  if(phase<dwell) return {offset:index,pulldown:false};
+  const p=(phase-dwell)/(1-dwell);
+  const eased=1-Math.pow(1-p,3);
+  // A slight overshoot past registration that settles back, like the gate jump.
+  const settle=Math.sin(Math.min(1,Math.max(0,(p-.55)/.45))*Math.PI)*.004;
+  return {offset:index+eased+settle,pulldown:true};
+}
+function drawFilmStripFrame(ctx,W,H,plan,time){
+  const ids=plan.photoIds,count=ids.length;
+  if(!count) return;
+  const {offset,pulldown}=filmStripOffset(plan,time);
+  const weave=plan.reelWeave;
+  // During the pulldown the strip itself moves, so the weave jump waits.
+  const wx=weave?(weave.x-(pulldown?weave.jump.x:0)):0;
+  const wy=weave?(weave.y-(pulldown?weave.jump.y:0)):0;
+  const sprocketW=Math.round(W*.075);
+  const frameX=sprocketW,frameW=W-2*sprocketW;
+  let frameH,pitch;
+  if(plan.shape==='full'){pitch=H;frameH=H-Math.round(H*.014);}
+  else{frameH=Math.round(H*.70);pitch=frameH+Math.round(H*.02);}
+  const frameTop=k=>H/2+(k-offset)*pitch-frameH/2;
+  ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);
+  ctx.save();ctx.translate(wx,wy);
+  ctx.fillStyle='#101013';ctx.fillRect(-8,-8,W+16,H+16);
+  const k0=Math.floor(offset)-1,k1=Math.ceil(offset)+1;
+  for(let k=k0;k<=k1;k++){
+    const top=frameTop(k);
+    if(top+frameH<-4||top>H+4) continue;
+    const photoIndex=((k%count)+count)%count;
+    const id=ids[photoIndex];
+    const image=plan.images.get(id);
+    if(image){
+      const pos=plan.reelPositions?.get?.(id)||{x:50,y:50,zoom:100};
+      ctx.save();ctx.beginPath();ctx.rect(frameX,top,frameW,frameH);ctx.clip();
+      drawCover(ctx,image,frameX,top,frameW,frameH,pos.x??50,pos.y??50,pos.zoom??100,0);
+      ctx.restore();
+      ctx.strokeStyle='rgba(0,0,0,.65)';ctx.lineWidth=Math.max(1,W/720);
+      ctx.strokeRect(frameX,top,frameW,frameH);
+    }
+  }
+  // Sprocket holes run the whole strip and move with it.
+  const perfPitch=pitch/4;
+  const holeW=sprocketW*.42,holeH=holeW*.72;
+  const perfOff=((offset*pitch)%perfPitch+perfPitch)%perfPitch;
+  ctx.fillStyle='#cfd2d6';
+  for(const cx of [sprocketW*.62,W-sprocketW*.62]){
+    for(let y=-perfPitch+perfOff;y<H+perfPitch;y+=perfPitch){
+      ctx.beginPath();ctx.roundRect(cx-holeW/2,y+perfPitch/2-holeH/2,holeW,holeH,holeW*.28);ctx.fill();
+    }
+  }
+  // Edge print: frame number on the left, stock name on the right.
+  ctx.fillStyle='#d99a4e';ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.font=`700 ${Math.max(9,Math.round(W*.016))}px ui-monospace,Menlo,monospace`;
+  for(let k=k0;k<=k1;k++){
+    const cy=frameTop(k)+frameH/2;
+    if(cy<-frameH/2||cy>H+frameH/2) continue;
+    const photoIndex=((k%count)+count)%count;
+    ctx.save();ctx.translate(sprocketW*.22,cy);ctx.rotate(-Math.PI/2);
+    ctx.fillText((photoIndex+1)+'A',0,0);ctx.restore();
+    ctx.save();ctx.translate(W-sprocketW*.22,cy);ctx.rotate(Math.PI/2);
+    ctx.fillText('PUYO 400TX',0,0);ctx.restore();
+  }
+  ctx.restore();
+  // Fixed gate shadow at the screen edges.
+  const edge=Math.max(6,W*.018);
+  for(const [x0,x1] of [[0,edge],[W, W-edge]]){
+    const g=ctx.createLinearGradient(x0,0,x1,0);
+    g.addColorStop(0,'rgba(0,0,0,.4)');g.addColorStop(1,'rgba(0,0,0,0)');
+    ctx.fillStyle=g;ctx.fillRect(Math.min(x0,x1),0,edge,H);
+  }
+}
+async function prepareReelFilmStrip(files,{interval=1.6,dwell=.8,shape='peek',photoIds=files.map((_,index)=>index+1)}={},onProgress,cachedImages){
+  interval=Math.max(.4,Math.min(10,Number(interval)||1.6));
+  dwell=Math.max(.5,Math.min(.9,Number(dwell)||.8));
+  shape=shape==='full'?'full':'peek';
+  const images=new Map(),names=new Map();
+  for(const [index,file] of files.entries()){
+    const id=photoIds[index];
+    let image=cachedImages?.get(id);
+    if(!image){
+      onProgress?.('写真を読み込んでいます '+(index+1)+' / '+files.length);
+      if(!reelPhotos.has(file)) reelPhotos.set(file,readReelPhoto(file));
+      try{image=await reelPhotos.get(file);}
+      catch(error){reelPhotos.delete(file);throw error;}
+    }
+    images.set(id,image);names.set(id,file.name);
+  }
+  const plan={images,names,photoIds,interval,dwell,shape};
+  const len=photoIds.length*interval;
+  const draw=(canvas,time,positions,weave)=>drawFilmStripFrame(canvas.getContext('2d'),canvas.width,canvas.height,{...plan,reelPositions:positions,reelWeave:weave},time);
+  return {
+    duration:len,interval,dwell,shape,
+    reconfigure:(files,options)=>prepareReelFilmStrip(files,options,undefined,images),
+    sceneCount:photoIds.length,
+    sceneAt:time=>Math.min(photoIds.length-1,Math.max(0,Math.floor(Math.max(0,time)/interval))),
+    thumbnail:photoId=>reelPhotoThumbnail(plan,photoId),
+    slots:()=>[{left:0,top:0,width:1,height:1,radius:0}],
+    frameStyle:()=>null,
+    draw,drawSample:draw,
+    sampleDuration:Math.min(len,interval*3),
+    record:(positions,onProgress,signal,weaveAt)=>recordReelFilmStrip({...plan,reelPositions:positions,reelWeaveAt:weaveAt},len,onProgress,signal)
+  };
+}
+if(reelMode) window.prepareReelFilmStrip=prepareReelFilmStrip;
+async function recordReelFilmStrip(plan,len,onProgress,signal){
+  const canvas=document.createElement('canvas');
+  canvas.width=720;
+  canvas.height=1280;
+  const ctx=canvas.getContext('2d');
+  const codecs=['video/mp4;codecs=avc1.42001f','video/mp4','video/webm;codecs=vp8','video/webm'];
+  const mimeType=codecs.find(type=>window.MediaRecorder?.isTypeSupported(type));
+  if(!mimeType || !canvas.captureStream) throw Error('このブラウザでは動画を作成できません');
+  const draw=time=>drawFilmStripFrame(ctx,canvas.width,canvas.height,{...plan,reelWeave:plan.reelWeaveAt?.(time,canvas.width)},time);
+  draw(0);
+  const stream=canvas.captureStream(30);
+  let raf,onAbort;
+  try{
+    const recorder=new MediaRecorder(stream,{mimeType,videoBitsPerSecond:5000000});
+    const chunks=[];
+    const blob=await new Promise((resolve,reject)=>{
+      const start=performance.now();
+      let lastSecond=-1;
+      const stop=()=>{ if(recorder.state!=='inactive') recorder.stop(); };
+      const onVisibility=()=>{
+        if(!document.hidden) return;
+        reject(Error('画面を開いたまま、もう一度作成してください'));
+        stop();
+      };
+      onAbort=()=>{
+        reject(Error('書き出しを中止しました。'));
+        stop();
+      };
+      recorder.ondataavailable=event=>{ if(event.data.size) chunks.push(event.data); };
+      recorder.onerror=event=>{
+        document.removeEventListener('visibilitychange',onVisibility);
+        reject(event.error || Error('動画の記録に失敗しました'));
+      };
+      recorder.onstop=()=>{
+        document.removeEventListener('visibilitychange',onVisibility);
+        resolve(new Blob(chunks,{type:recorder.mimeType}));
+      };
+      const tick=now=>{
+        if(recorder.state!=='recording') return;
+        const elapsed=(now-start)/1000;
+        if(elapsed>=len){ stop(); return; }
+        draw(elapsed);
+        const second=Math.floor(elapsed);
+        if(second!==lastSecond){
+          lastSecond=second;
+          onProgress('フィルムを作成中 '+second+' / '+Math.round(len)+'秒');
+        }
+        raf=requestAnimationFrame(tick);
+      };
+      recorder.start(250);
+      document.addEventListener('visibilitychange',onVisibility);
+      onVisibility();
+      signal?.addEventListener('abort',onAbort,{once:true});
+      if(signal?.aborted) onAbort();
+      raf=requestAnimationFrame(tick);
+    });
+    if(!blob.size) throw Error('フィルム動画を作成できませんでした');
+    const extension=blob.type.startsWith('video/mp4')?'mp4':'webm';
+    return new File([blob],'puyo-filmstrip.'+extension,{type:blob.type});
+  }finally{
+    signal?.removeEventListener('abort',onAbort);
+    cancelAnimationFrame(raf);
+    stream.getTracks().forEach(track=>track.stop());
+  }
+}
 function shuffleMovieSetFocus(on){
   try{
     const _body=document.body;
