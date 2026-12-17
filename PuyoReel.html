@@ -1302,6 +1302,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 </div>
 <label class="filter-lever" for="filterVignette"><span>周辺減光 <output id="filterVignetteValue" for="filterVignette">0</output></span><input id="filterVignette" type="range" min="0" max="100" step="1" value="0"><small>なし<span>強い</span></small></label>
 <label class="filter-lever" for="filterLeak"><span>光漏れ <output id="filterLeakValue" for="filterLeak">0</output></span><input id="filterLeak" type="range" min="0" max="100" step="1" value="0"><small>なし<span>強い</span></small></label>
+<fieldset class="choice-setting" id="leakTypeSetting"><legend>光漏れの種類</legend><div class="choice-row"><label><input type="radio" name="leakType" value="baked">焼き付き</label><label><input type="radio" name="leakType" value="flare">映写フレア</label><label><input type="radio" name="leakType" value="both">両方</label></div><small>焼き付きはフィルムと一緒に動き、映写フレアは画面に固定されます</small></fieldset>
 <button id="reshuffleLeak" type="button">光漏れの出方を変える</button>
 <label class="filter-lever" for="filterDust"><span>ほこり <output id="filterDustValue" for="filterDust">0</output></span><input id="filterDust" type="range" min="0" max="100" step="1" value="0"><small>なし<span>強い</span></small></label>
 <button id="resetTexture" type="button">このフィルターのおすすめに戻す</button>
@@ -1737,14 +1738,28 @@ function syncFilmWeave(){
   setting.hidden=!filmWeaveActive();
   for(const input of document.querySelectorAll('input[name="filmWeaveStrength"]')) input.checked=input.value===filmWeaveStrength;
 }
+function effectiveLeakType(){
+  return textureSettings?.leakType || (mode==='filmstrip'?'baked':'flare');
+}
+let bakedProfileCache={key:'',profile:null};
+function bakedLeakFor(count){
+  const key=leakSeed+':'+count;
+  if(bakedProfileCache.key!==key) bakedProfileCache={key,profile:reelMoods.bakedLeakProfile(leakSeed,count)};
+  return {profile:bakedProfileCache.profile,amount:textureSettings?.leak||0};
+}
 function filmWeaveFor(time,width,context={}){
   const mood=reelMoods.resolve(context.mood?.id||currentLookId()||$('look').value);
   if(mood?.motion!=='film' || !canAnimate()) return null;
   const seed=context.mood?.weaveSeed??filmWeaveSeed;
   const weave=reelMoods.gateWeave(context.timelineTime??time,{strength:context.mood?.weaveStrength||filmWeaveStrength,
-    seed,width,suppressJump:context.suppressJump||context.localTime<.2});
+    seed,width,suppressJump:context.suppressJump||context.localTime<.2,
+    // On the film strip the weave snaps at 10 fps like gate registration
+    // error, so it reads stronger than the smooth drift.
+    stepFps:context.filmstrip?10:undefined});
+  const leakType=effectiveLeakType();
   // The film strip washes its sprocket holes down while a leak is on screen.
-  if(textureSettings?.leak>0) weave.leak=colorFilters.leakLevel?.(context.timelineTime??time,context.mood?.leakSeed??leakSeed)||0;
+  if(textureSettings?.leak>0 && leakType!=='baked') weave.leak=colorFilters.leakLevel?.(context.timelineTime??time,context.mood?.leakSeed??leakSeed)||0;
+  if(context.filmstrip && textureSettings?.leak>0 && leakType!=='flare') weave.baked=bakedLeakFor(context.stripCount||1);
   return weave;
 }
 $('look').append(new Option('✨ おまかせ',''),...reelMoods.moods.map(m=>new Option(m.icon+' '+m.name,m.id)));
@@ -1909,6 +1924,8 @@ function syncFilterAdjustments(reel=preview){
   }
   for(const radio of document.querySelectorAll('input[name="grainSize"]'))
     radio.checked=radio.value===(textureSettings?.grainSize||'standard');
+  for(const radio of document.querySelectorAll('input[name="leakType"]'))
+    radio.checked=radio.value===effectiveLeakType();
   for(const id of ['filterStrength','filterGrain','filterVignette','filterLeak','filterDust']) springRanges.get($(id))();
 }
 function applyFilterAdjustments(reel=preview){
@@ -1918,7 +1935,10 @@ function applyFilterAdjustments(reel=preview){
   if(reel.shuffleClipId && reel.shuffle) slots[reel.shuffleClipId]=reel.shuffle.slots(0).map(slot=>({...slot,radius:reel.shuffle.frameStyle?.().radius??(reel.style.radius||0)/1080,frameStyle:reel.shuffle.frameStyle?.()}));
   if(reel.shuffleClipId && reel.filmstrip) slots[reel.shuffleClipId]=reel.filmstrip.slots();
   for(const scene of reel.stillScenes) if(scene.slots) slots[scene.clipId]=scene.slots.map(slot=>({...slot,radius:scene.frameStyle?.radius??(reel.style.radius||0)/1080,frameStyle:scene.frameStyle}));
-  studio(reel).setTexture(textureSettings,slots,colorOnly);
+  // Baked leak lives inside the recorded strip, so texture changes that
+  // touch it must re-record the strip before export.
+  if(reel.filmstrip){reel.filmstripDirty=true;reel.recordedFilmstrip=null;}
+  studio(reel).setTexture({...textureSettings,leakType:effectiveLeakType()},slots,colorOnly);
   return studio(reel).applyFilter($('filter').value,{intensity:filterIntensity});
 }
 let adjustmentPending=false,adjustmentRender=null;
@@ -1944,6 +1964,11 @@ for(const [key,id] of [['grain','filterGrain'],['vignette','filterVignette'],['l
 for(const radio of document.querySelectorAll('input[name="grainSize"]')){
   radio.onchange=()=>{if(!radio.checked)return;
     textureSettings={...(textureSettings||{grain:0,vignette:0,leak:0,dust:0}),grainSize:radio.value};
+    textureManual=true;legacyTexture=false;previewAdjustments();commitAdjustments();};
+}
+for(const radio of document.querySelectorAll('input[name="leakType"]')){
+  radio.onchange=()=>{if(!radio.checked)return;
+    textureSettings={...(textureSettings||{grain:0,vignette:0,leak:0,dust:0}),leakType:radio.value};
     textureManual=true;legacyTexture=false;previewAdjustments();commitAdjustments();};
 }
 $('filterStrength').onchange=commitAdjustments;
@@ -2420,7 +2445,7 @@ function openFrame(name){
   const el=document.createElement('iframe');
   // The collage build query keeps Safari from reusing a stale PuyoCollage
   // after an update; bump it whenever PuyoCollage.html changes.
-  el.src=name+'.html?puyoReel'+(name==='Vlog-Studio'?'='+reelTab:name==='PuyoCollage'?'&v=2026-12-18-f':'');
+  el.src=name+'.html?puyoReel'+(name==='Vlog-Studio'?'='+reelTab:name==='PuyoCollage'?'&v=2026-12-18-g':'');
   el.title=name;
   // screen-wake-lock: Vlog-Studio keeps the screen on while it exports inside this frame.
   el.allow='web-share; autoplay; screen-wake-lock';
@@ -2782,7 +2807,7 @@ function drawFilmstrip(reel,strip,positions){
   const canvas=reel.liveCanvas;
   return (time,width=540,height=960,context={})=>{
     if(canvas.width!==width || canvas.height!==height){canvas.width=width;canvas.height=height;}
-    strip.draw(canvas,time,positions,filmWeaveFor(time,width,context));
+    strip.draw(canvas,time,positions,filmWeaveFor(time,width,{...context,filmstrip:true,stripCount:strip.sceneCount}));
     return canvas;
   };
 }
@@ -2816,7 +2841,7 @@ async function arrangeFilmstrip(reel){
   const photos=orderedFiles(reel).filter(file=>!video(file));
   // A cached older PuyoCollage has no film strip builder. Reload the frame
   // once (the versioned URL fetches the current file) before giving up.
-  const ready=()=>reel.photoFrame.contentWindow?.reelCollageBuild==='2026-12-18-f' && reel.photoFrame.contentWindow.prepareReelFilmStrip;
+  const ready=()=>reel.photoFrame.contentWindow?.reelCollageBuild==='2026-12-18-g' && reel.photoFrame.contentWindow.prepareReelFilmStrip;
   let waited=0;
   while(!ready() && waited<3000){await sleep(50);waited+=50;}
   if(!ready()){
@@ -5304,8 +5329,10 @@ async function finishFilmstrip(report,signal){
   studio().stop();
   const film=reelMoods.resolve(studio().currentLook?.()||$('look').value)?.motion==='film' && canAnimate();
   const weaveAt=film?(time,width)=>{
-    const weave=reelMoods.gateWeave(time,{strength:filmWeaveStrength,seed:filmWeaveSeed,width,suppressJump:time<.2});
-    if(textureSettings?.leak>0) weave.leak=colorFilters.leakLevel?.(time,leakSeed)||0;
+    const weave=reelMoods.gateWeave(time,{strength:filmWeaveStrength,seed:filmWeaveSeed,width,suppressJump:time<.2,stepFps:10});
+    const leakType=effectiveLeakType();
+    if(textureSettings?.leak>0 && leakType!=='baked') weave.leak=colorFilters.leakLevel?.(time,leakSeed)||0;
+    if(textureSettings?.leak>0 && leakType!=='flare') weave.baked=bakedLeakFor(preview.filmstrip.sceneCount||1);
     return weave;
   }:null;
   preview.recordedFilmstrip ??= await preview.filmstrip.record(preview.positions,report,signal,weaveAt);
