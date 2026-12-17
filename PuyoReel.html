@@ -588,6 +588,14 @@ dialog::backdrop{background:#0a326366}
 #tempoPresets button{flex:1}
 /* 続けて押しても、ダブルタップの拡大として扱われないようにする。 */
 #tempoTap{touch-action:manipulation}
+/* 測定中は押す面を大きくする。右端と上端は元の位置のままなので、押していた場所は大きくなった面の中に残る。 */
+#tempoTap.measuring{flex:1 1 60%;min-height:96px;font-size:16px}
+/* 押した手ごたえ：押すたびに一瞬だけ色が変わる（動きではなく色なので、視差効果を減らす設定でも出す）。 */
+#tempoTap.hit{background:#cfe6ff}
+/* 拍ランプ：測ったBPMで点滅する。曲と見比べて、ずれていれば押し直す。 */
+#tempoTap .tap-lamp{display:none;width:14px;height:14px;margin-right:8px;border-radius:50%;background:#d5e6f5;vertical-align:-2px}
+#tempoTap.lamp .tap-lamp{display:inline-block}
+#tempoTap.lamp.beat .tap-lamp{background:#167cd2;box-shadow:0 0 0 4px #167cd255}
 #tempoPresets button[aria-pressed=true]{background:linear-gradient(140deg,#167cd2,#2458be);color:white}
 #tempoSummary,#tempoNote{font-size:12px;margin:6px 0}
 #tempoNote:empty{display:none}
@@ -1067,7 +1075,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <div id="tempoControls" hidden>
 <div class="tempo-row">
 <label class="tempo-bpm">BPM <input id="tempoBpm" type="number" min="40" max="240" step="1" inputmode="numeric" value="120"></label>
-<button id="tempoTap" type="button">タップで測る</button>
+<button id="tempoTap" type="button"><span class="tap-lamp" aria-hidden="true"></span><span id="tempoTapLabel">タップで測る</span></button>
 </div>
 <div id="tempoPresets" class="tempo-row" role="group" aria-label="よく使うBPM">
 <button type="button" data-bpm="100">100</button><button type="button" data-bpm="120">120</button><button type="button" data-bpm="128">128</button><button type="button" data-bpm="140">140</button>
@@ -2049,7 +2057,7 @@ $('tempoToVlog').onclick=()=>$('send').click();
 // 押した瞬間（指が触れた時刻）で測る：click は指を離したときに届き、プレビュー再生中は処理の待ちも乗るので、押すたびに揺らぐ。
 // 直近24回までの全部のタップに直線を当てはめて1拍の長さを出す（最初と最後の2回だけで割ると、その2回のずれがそのまま出る）。
 // 拍の番号は、間隔の中央値で振る：押し忘れた拍は番号を飛ばし、二度押しは同じ番号の後の方を捨てる。
-let tempoTaps=[],tempoTapTimer=0;
+let tempoTaps=[],tempoTapTimer=0,tempoPadTimer=0,tempoLampTimer=0;
 function tempoFromTaps(taps){
   const gaps=taps.slice(1).map((t,i)=>t-taps[i]).sort((a,b)=>a-b);
   const beat=gaps[Math.floor(gaps.length/2)];
@@ -2065,13 +2073,44 @@ function tempoFromTaps(taps){
   const slope=sxx?sxy/sxx:beat;
   // ずれ：当てはめた直線から、タップが平均で何msずれているか（押し方の安定の目安）。
   const spread=Math.sqrt(points.reduce((a,[k,t])=>a+(t-(mt+slope*(k-mk)))**2,0)/n);
-  return {bpm:60000/slope,spread};
+  // 当てはめた直線の上での最後の拍の時刻：拍ランプの点滅をここにそろえる。
+  return {bpm:60000/slope,spread,last:mt+slope*(points.at(-1)[0]-mk)};
+}
+function setTempoPad(on){
+  $('tempoTap').classList.toggle('measuring',on);
+  $('tempoTapLabel').textContent=on?'曲に合わせてタップ':'タップで測る';
+}
+function stopTempoLamp(){
+  clearTimeout(tempoLampTimer);
+  $('tempoTap').classList.remove('lamp','beat');
+}
+// 1拍＝60000/BPM ms。anchor（拍の時刻）から数えて次の拍で 0.1秒だけ点ける。
+function startTempoLamp(anchor,bpm){
+  stopTempoLamp();
+  const beat=60000/bpm,button=$('tempoTap');
+  button.classList.add('lamp');
+  const next=()=>{
+    const now=performance.now(),at=anchor+Math.ceil((now-anchor)/beat)*beat;
+    tempoLampTimer=setTimeout(()=>{
+      button.classList.add('beat');
+      setTimeout(()=>button.classList.remove('beat'),100);
+      next();
+    },Math.max(0,at-now));
+  };
+  next();
 }
 function tapTempo(now){
-  if(tempoTaps.length && now-tempoTaps.at(-1)>2000) tempoTaps=[];
+  if(tempoTaps.length && now-tempoTaps.at(-1)>2000){tempoTaps=[];stopTempoLamp();}
   tempoTaps.push(now);
   if(tempoTaps.length>24) tempoTaps.shift();
   clearTimeout(tempoTapTimer);
+  const button=$('tempoTap');
+  button.classList.add('hit');
+  setTimeout(()=>button.classList.remove('hit'),100);
+  setTempoPad(true);
+  // 最後に押してから8秒（反映の後もしばらく）は、大きな面と拍ランプのまま：見比べて、すぐ押し直せる。
+  clearTimeout(tempoPadTimer);
+  tempoPadTimer=setTimeout(()=>{setTempoPad(false);stopTempoLamp();},8000);
   if(tempoTaps.length<4){
     $('tempoSummary').textContent='曲に合わせて、あと'+(4-tempoTaps.length)+'回以上タップしてください';
     return;
@@ -2079,10 +2118,16 @@ function tapTempo(now){
   const measured=tempoFromTaps(tempoTaps);
   const bpm=Math.max(40,Math.min(240,Math.round(measured.bpm)));
   $('tempoBpm').value=bpm;
+  startTempoLamp(measured.last,bpm);
   $('tempoSummary').textContent=`測定中 ${bpm}BPM（${tempoTaps.length}回・ずれ ±${Math.round(measured.spread)}ms。タップを止めると反映します）`;
   tempoTapTimer=setTimeout(()=>{tempoTaps=[];changeTempo({bpm});},1500);
 }
-$('tempoTap').onpointerdown=event=>{if(event.isPrimary && event.button<=0) tapTempo(event.timeStamp);};
+// 押した時刻は performance.now() と同じ物差しで扱う（拍ランプの点滅に使う）。違う物差しの端末では今の時刻で代える。
+$('tempoTap').onpointerdown=event=>{
+  if(!event.isPrimary || event.button>0) return;
+  const now=performance.now();
+  tapTempo(Math.abs(event.timeStamp-now)<1000?event.timeStamp:now);
+};
 // キーボード（Enter・スペース）で押したときは click だけが届く（detail が0）。
 $('tempoTap').onclick=event=>{if(event.detail===0) tapTempo(performance.now());};
 // Choosing a listed time turns the tempo off.
