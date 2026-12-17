@@ -2165,25 +2165,33 @@ async function opaquePngAsJpeg(file){
 // 長い辺が2560pxを超える写真は、描画用に2560pxへ縮めた JPEG（品質0.92）を使う。書き出し（720×1280）には十分な大きさ。保存される元の素材はそのまま。
 const slideMaxSide=2560;
 const sizeChecked=new WeakSet();
-async function shrunkPhoto(file){
+// 観測用: 縮めた写真の段階ごとの時間（ms）。展開（大きさの読み取りを含む）・縮小描画・JPEG 化・縮めた写真の展開。
+async function shrunkPhoto(file,times=null){
   const url=URL.createObjectURL(file);
+  let at=performance.now();
+  const lap=key=>{const now=performance.now();if(times) times[key]+=now-at;at=now;};
   try{
     // 大きさだけ先に読む（読み込みの完了では全体を展開しない）。
     const image=new Image();
     await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=reject;image.src=url;});
     const width=image.naturalWidth,height=image.naturalHeight,scale=slideMaxSide/Math.max(width,height);
     if(!(scale<1)) return null;
+    await image.decode();
+    lap('decode');
     const canvas=document.createElement('canvas');
     canvas.width=Math.round(width*scale);canvas.height=Math.round(height*scale);
     const context=canvas.getContext('2d');
     context.imageSmoothingEnabled=true;context.imageSmoothingQuality='high';
     context.drawImage(image,0,0,canvas.width,canvas.height);
+    lap('draw');
     const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.92));
     canvas.width=canvas.height=0;
+    lap('encode');
     if(!blob) return null;
     const small=new Image(),smallUrl=URL.createObjectURL(blob);
     small.src=smallUrl;
     try{await small.decode();}finally{URL.revokeObjectURL(smallUrl);}
+    lap('redecode');
     return small.naturalWidth ? small : null;
   }catch{return null;}
   finally{URL.revokeObjectURL(url);}
@@ -2191,6 +2199,7 @@ async function shrunkPhoto(file){
 async function prepareSlidePhotos(list){
   // 返り値: 今回変換を試した PNG の枚数と、縮めた写真の枚数（診断用）。
   let checked=0,shrunk=0;
+  const times={decode:0,draw:0,encode:0,redecode:0};
   for(const file of list){
     if(video(file)) continue;
     // PNG は JPEG にするときに縮める。透明な部分のある PNG は見た目を変えないよう、縮めずにそのまま使う。
@@ -2204,10 +2213,10 @@ async function prepareSlidePhotos(list){
     // シャッフルなどで元の大きさのまま覚えた写真も、ここで縮めたものに差し替える。
     if(sizeChecked.has(file)) continue;
     sizeChecked.add(file);
-    const small=await shrunkPhoto(file);
+    const small=await shrunkPhoto(file,times);
     if(small){slidePhotos.set(file,small);shrunk++;}
   }
-  return {checked,shrunk};
+  return {checked,shrunk,times};
 }
 const video=f=>f.type.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp|avi|mkv)$/i.test(f.name);
 async function waitFor(test){
@@ -3059,7 +3068,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
   pendingEditor=null;
   setBusy(true);
   const diagStart=performance.now(),diagFrame=reel.frame?'先読みした編集画面':'新しい編集画面';
-  let diagReady=0,diagImported=0,diagArranged=0,diagConverted=0,diagPngs={checked:0,shrunk:0},diagFrameReady=false;
+  let diagReady=0,diagImported=0,diagArranged=0,diagConverted=0,diagPngs={checked:0,shrunk:0,times:null},diagFrameReady=false;
   try{
     studio()?.stop(false);
     if(!timed && reel.mode==='shuffle' && reel.files.filter(file=>!video(file)).length<2){
@@ -3139,7 +3148,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
         (reel.diagStills?`（PuyoCollage の待ち ${sec(reel.diagCollageWait)}・${reel.diagCollageOpened||'使い回し'}・写真の仕上げ ${sec(diagArranged-diagStart-reel.diagCollageWait)}（${reel.diagStills}枚`+
           (reel.diagStillDraw!=null?(()=>{const prep=reel.diagStillPrep-reel.diagCollageWait,draw=reel.diagStillDraw,n=reel.diagStills;
             return `：読み込み・準備 ${sec(prep)}・描画と書き出し ${sec(draw)}、1枚あたり ${Math.round(prep/n)}ms・${Math.round(draw/n)}ms`;})():'')+`））`:'')+
-        `・写真の変換 ${sec(diagConverted-diagArranged)}（PNG ${diagPngs.checked}枚・縮小 ${diagPngs.shrunk}枚）・編集画面の待ち ${sec(diagReady-diagConverted)}）`+
+        `・写真の変換 ${sec(diagConverted-diagArranged)}（PNG ${diagPngs.checked}枚・縮小 ${diagPngs.shrunk}枚${(()=>{const t=diagPngs.times,n=diagPngs.shrunk;if(!t||!n) return '';const keys=[['decode','展開'],['draw','縮小描画'],['encode','JPEG 化'],['redecode','縮めた写真の展開']];return '：'+keys.map(([k,l])=>`${l} ${sec(t[k])}`).join('・')+'、1枚あたり '+keys.map(([k])=>Math.round(t[k]/n)+'ms').join('・');})()}）・編集画面の待ち ${sec(diagReady-diagConverted)}）`+
         `・取り込み ${sec(diagImported-diagReady)}・仕上げ ${sec(performance.now()-diagImported)}（${diagFrame}${reel.frame&&diagFrame==='先読みした編集画面'?diagFrameReady?'・開始時に準備済み':'・開始時は読込中':''}）`);
     }
   }catch(error){
