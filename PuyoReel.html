@@ -1409,6 +1409,8 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 <output id="mediaSummary" aria-live="polite"></output>
 <details id="mediaDiag" hidden><summary>診断（?diag=1）</summary><p id="mediaDiagText"></p></details>
 <p id="mediaFeedback" role="status"></p>
+<div id="mediaWaitHost"></div>
+<div id="mediaImportArtwork" hidden></div>
 <div id="mediaPick" hidden><button id="mediaPickShow" type="button" aria-label="選んだ写真の場所へ戻る"><img id="mediaPickImage" alt=""><b id="mediaPickNumber"></b></button><span role="status">選択中：タップした写真のすぐ後ろに移します。もう一度タップで取り消し</span><button id="mediaFront" type="button">先頭へ</button></div>
 <div id="mediaActions">
 <button id="mediaAdd">＋ 素材を追加</button>
@@ -3151,7 +3153,7 @@ function learnWait(key,ms){
   try{localStorage.setItem(waitEtaKey,JSON.stringify(waitEta));}catch{}
 }
 const etaSuffix=seconds=>seconds>5?`・あと約${Math.round(seconds)}秒`:'';
-let waitSession=null,busyDepth=0;
+let waitSession=null,busyDepth=0,waitToken=0;
 function waitBegin(){
   if(waitSession) return;
   waitSession={start:performance.now(),lastMove:performance.now(),stage:'',done:0,total:0,unit:'',rest:0,stageStart:performance.now(),shown:false,failed:false,timer:0,showTimer:0};
@@ -3188,8 +3190,12 @@ function renderWait(force=false){
   const s=waitSession;if(!s) return;
   const band=$('waitBand');
   if(!s.shown){
-    if(!force || $('previewPlayer').hidden || relayState.place) return;
-    s.shown=true;band.hidden=false;
+    // While the media sheet is open, the band lives inside it so it is not hidden under the sheet.
+    const inSheet=mediaSheet.open;
+    if(!force || relayState.place || (!inSheet && $('previewPlayer').hidden)) return;
+    s.shown=true;s.token=++waitToken;
+    (inSheet?$('mediaWaitHost'):$('previewStatus')).append(band);
+    band.hidden=false;
   }
   const stalled=Math.floor((performance.now()-s.lastMove)/1000);
   $('waitText').textContent=s.stage+(s.total>0?` ${s.done} / ${s.total}`:'')+etaSuffix(waitRemain())+
@@ -3204,10 +3210,10 @@ function waitEnd(){
   if(!s.shown){band.hidden=true;return;}
   if(s.failed){
     row.classList.add('failed');
-    setTimeout(()=>{band.hidden=true;row.classList.remove('failed');},1400);
+    setTimeout(()=>{if(waitToken===s.token){band.hidden=true;row.classList.remove('failed');}},1400);
   }else if(canAnimate()){
     row.classList.add('done');
-    setTimeout(()=>{band.hidden=true;row.classList.remove('done');},950);
+    setTimeout(()=>{if(waitToken===s.token){band.hidden=true;row.classList.remove('done');}},950);
   }else band.hidden=true;
 }
 function setBusy(busy){
@@ -3316,11 +3322,15 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     $('status').textContent='準備しています…';
     const restImport=()=>(files.length*waitEta.clip+waitEta.finish)/1000;
     const restAfterScene=()=>(mode==='slideshow'?files.filter(file=>!video(file)).length*waitEta.photo/1000:0)+restImport();
-    reel.onWait=(label,done,total)=>waitStage(label,{done,total,unit:'scene',rest:restAfterScene()});
+    reel.onWait=(label,done,total)=>{
+      waitStage(label,{done,total,unit:'scene',rest:restAfterScene()});
+      if(relayState.place==='media') $('mediaFeedback').textContent=`${label} ${done} / ${total}`+etaSuffix(waitRemain());
+    };
     reel.onWaitMessage=message=>{
       const m=message.match(/(\d+)\s*\/\s*(\d+)/);
       if(m) waitStage('シャッフルを準備しています',{done:+m[1],total:+m[2],unit:'photo',rest:restImport()});
       else waitStage(message,{rest:restImport()});
+      if(relayState.place==='media') $('mediaFeedback').textContent=message+etaSuffix(waitRemain());
     };
     waitStage('準備しています…',{rest:restAfterScene()});
     if(!sameFiles) setImportAnimation(true);
@@ -3337,6 +3347,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     await waitFor(()=>studio(reel));
     diagReady=performance.now();
     $('status').textContent='素材を取り込んでいます…'+etaSuffix(list.length*waitEta.clip/1000+waitEta.finish/1000);
+    if(relayState.place==='media') $('mediaFeedback').textContent=$('status').textContent;
     waitStage('素材を取り込んでいます…',{total:list.length,unit:'clip',rest:waitEta.finish/1000});
     const count=list.filter(f=>!video(f)).length;
     const seconds=Math.max(1.2,Math.min(4,(15+.5*(list.length-1)-2*(list.length-count))/Math.max(1,count)));
@@ -3353,6 +3364,7 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     for(const scene of reel.stillScenes) scene.clipId=clipIds[scene.index];
     updateLiveStills(reel);
     $('status').textContent='プレビューを仕上げています…'+etaSuffix(waitEta.finish/1000);
+    if(relayState.place==='media') $('mediaFeedback').textContent=$('status').textContent;
     waitStage('プレビューを仕上げています…',{unit:'finish'});
     const keepLook=(sameFiles || timed && preview?.timed) && mode===preview.mode && design.id===preview.style.id && $('look').value===currentEdit?.look;
     await applyLook(reel,snapshot?.resolvedLook || (keepLook ? currentEdit.resolvedLook : undefined));
@@ -3433,15 +3445,17 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
 // Loading shows the slime relay: in the resume card while it is prepared, beside the status line
 // when a reel is already shown, or in place of the welcome art on the first pick.
 function setImportAnimation(importing){
-  const demo=$('welcomeSlimes'),relay=$('importSlimes'),host=$('importArtwork');
-  const place=!importing ? '' : $('resumeCard').hasAttribute('aria-busy') ? 'resume' : preview ? 'status' : 'welcome';
+  const demo=$('welcomeSlimes'),relay=$('importSlimes'),host=$('importArtwork'),mediaHost=$('mediaImportArtwork');
+  const place=!importing ? '' : $('resumeCard').hasAttribute('aria-busy') ? 'resume' : mediaSheet.open ? 'media' : preview ? 'status' : 'welcome';
   relayReset(place);
   for(const unit of demo.querySelectorAll('.boing')) unit.classList.remove('boing');
   // "importing" keeps the welcome area shown while the relay runs there.
   demo.classList.toggle('importing',place==='welcome');
   host.hidden=place!=='status';
+  mediaHost.hidden=place!=='media';
   relay.hidden=!place;
   if(place==='resume') $('resumeCard').append(relay);
+  else if(place==='media') mediaHost.append(relay);
   else if(place==='status') host.append(relay);
   else if(place==='welcome') demo.after(relay);
   else{
@@ -3476,6 +3490,7 @@ function relayText(text){
   const place=relayState.place;
   $('importSlimes').querySelector('.relay-count').textContent=place==='welcome'?text:'';
   if(place==='status') $('status').textContent=text?'写真を準備しています '+text:'準備しています…';
+  if(place==='media') $('mediaFeedback').textContent=text?'写真を準備しています '+text:'プレビューを更新しています…';
   if(place==='resume') $('resumeWaitText').textContent=resumeWaitLabel+(text?' '+text:'');
 }
 function relayReset(place=''){
@@ -4624,11 +4639,14 @@ mediaSheet.onclose=()=>{if(!mediaSheet.open){endMediaPress();pickMedia(null);cle
 $('mediaApply').onclick=async()=>{
   if($('mediaApply').disabled || $('mediaFields').disabled) return;
   $('mediaFields').disabled=$('mediaCancel').disabled=true;
+  waitBegin();
   try{
     const rotated=new Map();
+    const rotateTotal=mediaEntries.filter(item=>!item.removed && item.rotation && !video(item.file)).length;
     for(const item of mediaEntries){
       if(item.removed || !item.rotation || video(item.file)) continue;
       $('mediaFeedback').textContent='写真を回転しています… '+(rotated.size+1);
+      waitStage('写真を回転しています',{done:rotated.size+1,total:rotateTotal});
       rotated.set(item.file,await rotatePhoto(item.file,item.rotation));
     }
     const swap=file=>rotated.get(file)||file;
@@ -4648,9 +4666,11 @@ $('mediaApply').onclick=async()=>{
       $('previewPane').focus({preventScroll:true});
     }else{heroFile=preview.hero;$('mediaFeedback').textContent=$('status').textContent;}
   }catch(error){
+    waitFail();
     heroFile=preview.hero;
     $('mediaFeedback').textContent=error.message;
   }finally{
+    if(waitSession) waitEnd();
     $('mediaFields').disabled=$('mediaCancel').disabled=false;
   }
 };
