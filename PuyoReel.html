@@ -1302,6 +1302,7 @@ label:has(>.spring-range){-webkit-tap-highlight-color:transparent}
 </div>
 <label class="filter-lever" for="filterVignette"><span>周辺減光 <output id="filterVignetteValue" for="filterVignette">0</output></span><input id="filterVignette" type="range" min="0" max="100" step="1" value="0"><small>なし<span>強い</span></small></label>
 <label class="filter-lever" for="filterLeak"><span>光漏れ <output id="filterLeakValue" for="filterLeak">0</output></span><input id="filterLeak" type="range" min="0" max="100" step="1" value="0"><small>なし<span>強い</span></small></label>
+<button id="reshuffleLeak" type="button">光漏れの出方を変える</button>
 <label class="filter-lever" for="filterDust"><span>ほこり <output id="filterDustValue" for="filterDust">0</output></span><input id="filterDust" type="range" min="0" max="100" step="1" value="0"><small>なし<span>強い</span></small></label>
 <button id="resetTexture" type="button">このフィルターのおすすめに戻す</button>
 <small>粒子とほこりは素材に、周辺減光と光漏れは画面全体にかかります。粒子・ほこり・光漏れは再生中に動きます。</small>
@@ -1727,7 +1728,7 @@ function jiggleControl(target,duration=720){
 }
 const reelMoods=PuyoReelMoods;
 let filmWeaveStrength='standard';
-let filmWeaveSeed=0x51f15e;
+let filmWeaveSeed=0x51f15e,leakSeed=0x1eac5eed;
 const currentLookId=()=>{try{return studio()?.currentLook?.();}catch{return undefined;}};
 const filmWeaveActive=()=>reelMoods.resolve($('look').value)?.motion==='film' || currentLookId()==='reel_film';
 function syncFilmWeave(){
@@ -1743,7 +1744,7 @@ function filmWeaveFor(time,width,context={}){
   const weave=reelMoods.gateWeave(context.timelineTime??time,{strength:context.mood?.weaveStrength||filmWeaveStrength,
     seed,width,suppressJump:context.suppressJump||context.localTime<.2});
   // The film strip washes its sprocket holes down while a leak is on screen.
-  if(textureSettings?.leak>0) weave.leak=colorFilters.leakLevel?.(context.timelineTime??time,seed)||0;
+  if(textureSettings?.leak>0) weave.leak=colorFilters.leakLevel?.(context.timelineTime??time,context.mood?.leakSeed??leakSeed)||0;
   return weave;
 }
 $('look').append(new Option('✨ おまかせ',''),...reelMoods.moods.map(m=>new Option(m.icon+' '+m.name,m.id)));
@@ -1803,7 +1804,7 @@ function drawMoodSample(canvas,pictures,mood,time,layout,seconds=mood.seconds,fr
   const span=seconds<=.3?0:Math.min(mood.duration,period*.4);
   const p=span?Math.min(1,Math.max(0,(local-(period-span))/span)):0;
   ctx.clearRect(0,0,w,h);ctx.fillStyle='#edf6ff';ctx.fillRect(0,0,w,h);
-  const settings={id:mood.id,layout,animate:canAnimate(),weaveStrength:filmWeaveStrength,weaveSeed:filmWeaveSeed,timelineTime:elapsed,suppressJump:p>0,slots:frame?.slots,frameStyle:frame?.frameStyle};
+  const settings={id:mood.id,layout,animate:canAnimate(),weaveStrength:filmWeaveStrength,weaveSeed:filmWeaveSeed,leakSeed,timelineTime:elapsed,suppressJump:p>0,slots:frame?.slots,frameStyle:frame?.frameStyle};
   const draw=(index,alpha=1)=>{
     ctx.save();ctx.globalAlpha=alpha;
     reelMoods.frame(ctx,w,h,settings,local,seconds,()=>ctx.drawImage(pictures[(index+cycle)%2],0,0,w,h));ctx.restore();
@@ -3183,8 +3184,22 @@ document.addEventListener('fullscreenchange',()=>{
 });
 fullPreview.oncancel=event=>{event.preventDefault();closeFullPreview();};
 $('exitPreview').onclick=closeFullPreview;
+$('reshuffleLeak').onclick=async()=>{
+  leakSeed=Math.floor(Math.random()*4294967296);
+  if(!preview){rememberSettings(reelSettings());$('status').textContent='光漏れの出方を変えました';return;}
+  setBusy(true);
+  try{
+    await applyLook(preview);
+    if(preview.filmstrip) updateLiveFilmstrip(preview,preview.filmstrip,preview.positions);
+    else if(preview.stillScenes?.length) updateLiveStills(preview);
+    await showLook();recordEdit();
+    $('status').textContent='光漏れの出方を変えました';
+  }catch(error){
+    $('status').textContent='光漏れの出方を変えられませんでした。'+error.message;
+  }finally{setBusy(false);}
+};
 async function applyLook(reel=preview,resolvedLook){
-  const name=await studio(reel).look(resolvedLook||$('look').value,reel.mode==='shuffle',{layout:reel.mode,animate:canAnimate(),weaveStrength:filmWeaveStrength,weaveSeed:filmWeaveSeed});
+  const name=await studio(reel).look(resolvedLook||$('look').value,reel.mode==='shuffle',{layout:reel.mode,animate:canAnimate(),weaveStrength:filmWeaveStrength,weaveSeed:filmWeaveSeed,leakSeed});
   if(!name) throw Error('雰囲気を適用できませんでした');
   syncLookChoice();syncFilmWeave();
   return name;
@@ -3447,6 +3462,9 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
   };
   if(snapshot) reel.positions=snapshotPositions(snapshot,reel);
   if(!snapshot && !sameFiles) filmWeaveSeed=Math.floor(Math.random()*4294967296);
+  // A fresh creation gets a new leak pattern; restoring a snapshot (undo,
+  // redo, resume) keeps the pattern the snapshot was saved with.
+  if(!snapshot) leakSeed=Math.floor(Math.random()*4294967296);
   pendingEditor=null;
   setBusy(true);
   const diagStart=performance.now(),diagFrame=reel.frame?'先読みした編集画面':'新しい編集画面';
@@ -5287,7 +5305,7 @@ async function finishFilmstrip(report,signal){
   const film=reelMoods.resolve(studio().currentLook?.()||$('look').value)?.motion==='film' && canAnimate();
   const weaveAt=film?(time,width)=>{
     const weave=reelMoods.gateWeave(time,{strength:filmWeaveStrength,seed:filmWeaveSeed,width,suppressJump:time<.2});
-    if(textureSettings?.leak>0) weave.leak=colorFilters.leakLevel?.(time,filmWeaveSeed)||0;
+    if(textureSettings?.leak>0) weave.leak=colorFilters.leakLevel?.(time,leakSeed)||0;
     return weave;
   }:null;
   preview.recordedFilmstrip ??= await preview.filmstrip.record(preview.positions,report,signal,weaveAt);
@@ -6393,7 +6411,7 @@ async function sampleDesign(play,out=$('styleSample')){
           style:options,photoIds:ids,slotOrder:style.slotOrder,batchSize:style.batchSize,slotSeed:preview.slotSeed});
         // Include a complete first transition even with a three-second interval.
         sampleSeconds=Math.max(3,(Number(style.interval)||1)+1);
-        drawMotion=t=>motion.drawSample(out,t,positions,filmWeaveFor(t,out.width,{mood:{id:style.look,weaveStrength:filmWeaveStrength,weaveSeed:filmWeaveSeed},timelineTime:t,localTime:t}));
+        drawMotion=t=>motion.drawSample(out,t,positions,filmWeaveFor(t,out.width,{mood:{id:style.look,weaveStrength:filmWeaveStrength,weaveSeed:filmWeaveSeed,leakSeed},timelineTime:t,localTime:t}));
       }else{
         const still=await engine.prepareReelStill(photos.slice(0,n),0,ids.slice(0,n),options);
         sampleFrame={slots:still.slots(),frameStyle:still.frameStyle?.()};
@@ -6494,7 +6512,7 @@ function reelSettings(){
     filterIntensity,texture:textureSettings?{...textureSettings}:null,textureManual,legacyTexture,colorOnly,
     seconds:$('seconds').value,shuffle:shuffleSettings.map(select=>select.value),motion:appliedShuffleMotion,sceneMotions:{...sceneMotions},
     tempo:{...tempo},dynamics,stack:stacking,hook:hookKind,flashSeconds,flashSort,flashEase,
-    filmWeave:{strength:filmWeaveStrength,seed:filmWeaveSeed},
+    filmWeave:{strength:filmWeaveStrength,seed:filmWeaveSeed},leakSeed,
     filmstrip:{shape:filmstripShape,dwell:filmstripDwell,edgeText:filmstripEdgeText}
   };
 }
@@ -6510,6 +6528,7 @@ function loadSettings(settings){
   filterIntensity=Number.isFinite(settings.filterIntensity)?Math.max(0,Math.min(200,settings.filterIntensity)):null;
   filmWeaveStrength=['weak','standard','strong'].includes(settings.filmWeave?.strength)?settings.filmWeave.strength:'standard';
   if(Number.isFinite(settings.filmWeave?.seed)) filmWeaveSeed=settings.filmWeave.seed>>>0;
+  if(Number.isFinite(settings.leakSeed)) leakSeed=settings.leakSeed>>>0;
   filmstripShape=settings.filmstrip?.shape==='full'?'full':'peek';
   filmstripDwell=Number.isFinite(settings.filmstrip?.dwell)?Math.max(50,Math.min(90,settings.filmstrip.dwell)):80;
   filmstripEdgeText=typeof settings.filmstrip?.edgeText==='string'?settings.filmstrip.edgeText.slice(0,24):'PUYO 400TX';
@@ -6608,7 +6627,7 @@ async function restoreStillEdit(target){
   if(target.videoRange!==before.videoRange){
     await api.setVideoRange(target.videoRange==='highlights',()=>{});
   }
-  if(target.resolvedLook!==before.resolvedLook || target.look!==before.look){
+  if(target.resolvedLook!==before.resolvedLook || target.look!==before.look || target.leakSeed!==before.leakSeed){
     await applyLook(preview,target.resolvedLook);
     applyTiming();
   }else if(target.seconds!==before.seconds || target.dynamics!==before.dynamics || JSON.stringify(target.sceneMotions)!==JSON.stringify(before.sceneMotions) ||
