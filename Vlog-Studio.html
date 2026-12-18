@@ -7423,11 +7423,36 @@ const getClipPreviewFilter=(clip,fallbackFilter='none',intensity=100)=>{
   const moodCss=clip?._reelColorOnly || PuyoReelFilters.find(filterId) ? '' : getMoodImageFilter();
   return `${css==='none'?'':css} ${moodCss}`.trim() || 'none';
 };// CSS の表示だけでは captureStream にフィルターが入らない。Canvas の画素へ同じ処理を焼き込む。
+// Clips made by PuyoReel carry _reelMood; their color filter rolls the
+// highlights softly (VLOG_SOFT_HIGHLIGHT).
+const vlogReelHighlights=clip=>clip?._reelMood?{softHighlights:true}:null;
 const vlogFilterKinds={brightness:1,contrast:2,saturate:3,sepia:4,grayscale:5,'hue-rotate':6};
 const parseVlogFilter=css=>[...css.matchAll(/url\(#vlog-dark-cinema-(\d+)\)|url\(#vlog-soft-cafe-([0-2])-(\d+)\)|url\(#vlog-recipe-([0-6])-(\d+)\)|(brightness|contrast|saturate|sepia|grayscale|hue-rotate)\((-?[\d.]+)(?:deg)?\)/g)]
   .map(m=>m[1]?[7,Math.max(0,Math.min(2,Number(m[1])/10000))*vlogDarkCinemaMix]:m[2]!==undefined?[8+Number(m[2]),Math.max(0,Math.min(1,Number(m[3])/10000))]:m[4]!==undefined?[20+Number(m[4]),Math.max(0,Math.min(1,Number(m[5])/10000))]:[vlogFilterKinds[m[6]],Number(m[7])]).slice(0,12);
+// PuyoReel works: highlights are not cut at 1 between filter steps; at the
+// end bright yellows and pinks lose 13% saturation and each channel rolls
+// from 0.75 up to the filter's own white point, which lands on 1. A filter
+// that does not push white past 1 keeps its highlights unchanged.
+const VLOG_SOFT_HIGHLIGHT={knee:.75,desat:.13,brightFrom:.55,brightTo:.9,yellow:55,pink:335,hueWidth:40};
+const vlogSoftHighlight=(r,g,b,white)=>{
+  const H=VLOG_SOFT_HIGHLIGHT;
+  const mx=Math.max(r,g,b),mn=Math.min(r,g,b),d=Math.max(mx-mn,1e-6);
+  const h=(mx===r?(((g-b)/d)%6+6)%6:mx===g?(b-r)/d+2:(r-g)/d+4)*60;
+  const near=center=>Math.max(0,1-Math.abs(((h-center+540)%360)-180)/H.hueWidth);
+  const t=Math.max(0,Math.min(1,(Math.min(mx,1)-H.brightFrom)/(H.brightTo-H.brightFrom)));
+  const keep=1-H.desat*Math.max(near(H.yellow),near(H.pink))*t*t*(3-2*t);
+  const l=.213*r+.715*g+.072*b;
+  r=l+(r-l)*keep;g=l+(g-l)*keep;b=l+(b-l)*keep;
+  if(white>1){
+    const uw=(white-H.knee)/(1-H.knee);
+    const roll=v=>v<=H.knee?v:H.knee+(1-H.knee)*(1-Math.pow(Math.max(0,1-(v-H.knee)/(1-H.knee)/uw),uw));
+    r=roll(r);g=roll(g);b=roll(b);
+  }
+  return [r,g,b];
+};
 const vlogFilterColor=(data,i,steps)=>{
   let r=data[i]/255,g=data[i+1]/255,b=data[i+2]/255;
+  const soft=steps.softWhite>0;
   for(const step of steps){
     const kind=step[0],value=step[1];
     if(kind===1){r*=value;g*=value;b*=value;}
@@ -7462,8 +7487,10 @@ const vlogFilterColor=(data,i,steps)=>{
       const nb=m[6]*r+m[7]*g+m[8]*b;
       r=nr;g=ng;b=nb;
     }
-    r=Math.max(0,Math.min(1,r));g=Math.max(0,Math.min(1,g));b=Math.max(0,Math.min(1,b));
+    if(soft){r=Math.max(0,r);g=Math.max(0,g);b=Math.max(0,b);}
+    else{r=Math.max(0,Math.min(1,r));g=Math.max(0,Math.min(1,g));b=Math.max(0,Math.min(1,b));}
   }
+  if(soft && !steps.raw)[r,g,b]=vlogSoftHighlight(r,g,b,steps.softWhite).map(v=>Math.max(0,Math.min(1,v)));
   data[i]=r*255;data[i+1]=g*255;data[i+2]=b*255;
 };
 const createVlogFilterRenderer=()=>{
@@ -7479,8 +7506,22 @@ const createVlogFilterRenderer=()=>{
   gl.attachShader(program,shader(gl.VERTEX_SHADER,`attribute vec2 position; varying vec2 uv;
     void main(){uv=(position+1.0)*0.5;gl_Position=vec4(position,0.0,1.0);}`));
   gl.attachShader(program,shader(gl.FRAGMENT_SHADER,`precision highp float;
-    varying vec2 uv;uniform sampler2D source;uniform vec2 steps[12];uniform int count;
+    varying vec2 uv;uniform sampler2D source;uniform vec2 steps[12];uniform int count;uniform float softWhite;
     ${PuyoReelFilters.glsl}
+    float softNear(float h,float center){return clamp(1.0-abs(mod(h-center+540.0,360.0)-180.0)/${VLOG_SOFT_HIGHLIGHT.hueWidth.toFixed(1)},0.0,1.0);}
+    float softRoll(float v,float uw){
+      float k=${VLOG_SOFT_HIGHLIGHT.knee.toFixed(3)};
+      return v<=k?v:k+(1.0-k)*(1.0-pow(max(0.0,1.0-(v-k)/(1.0-k)/uw),uw));
+    }
+    vec3 softHighlight(vec3 c,float white){
+      float mx=max(c.r,max(c.g,c.b)),mn=min(c.r,min(c.g,c.b)),d=max(mx-mn,1e-6);
+      float h=(mx==c.r?mod((c.g-c.b)/d,6.0):mx==c.g?(c.b-c.r)/d+2.0:(c.r-c.g)/d+4.0)*60.0;
+      float bright=smoothstep(${VLOG_SOFT_HIGHLIGHT.brightFrom.toFixed(3)},${VLOG_SOFT_HIGHLIGHT.brightTo.toFixed(3)},min(mx,1.0));
+      float keep=1.0-${VLOG_SOFT_HIGHLIGHT.desat.toFixed(3)}*max(softNear(h,${VLOG_SOFT_HIGHLIGHT.yellow.toFixed(1)}),softNear(h,${VLOG_SOFT_HIGHLIGHT.pink.toFixed(1)}))*bright;
+      float l=dot(c,vec3(.213,.715,.072));c=vec3(l)+(c-vec3(l))*keep;
+      if(white>1.0){float uw=(white-${VLOG_SOFT_HIGHLIGHT.knee.toFixed(3)})/(1.0-${VLOG_SOFT_HIGHLIGHT.knee.toFixed(3)});c=vec3(softRoll(c.r,uw),softRoll(c.g,uw),softRoll(c.b,uw));}
+      return c;
+    }
     vec3 cinemaStop(float index){
       ${vlogDarkCinemaStops.slice(0,-1).map((stop,i)=>`if(index<${i+.5})return vec3(${stop.join(',')});`).join('\n')}
       return vec3(${vlogDarkCinemaStops[8].join(',')});
@@ -7529,8 +7570,9 @@ const createVlogFilterRenderer=()=>{
           vec3 graded=vec3(softCurve(muted.r,profile,vec3(1.0,0.0,0.0)),softCurve(muted.g,profile,vec3(0.0,1.0,0.0)),softCurve(muted.b,profile,vec3(0.0,0.0,1.0)));
           c=mix(c,graded,v);
         }
-        c=clamp(c,0.0,1.0);
+        c=softWhite>0.0?max(c,0.0):clamp(c,0.0,1.0);
       }
+      if(softWhite>0.0)c=clamp(softHighlight(c,softWhite),0.0,1.0);
       gl_FragColor=vec4(c,sampleColor.a);
     }`));
   gl.linkProgram(program);
@@ -7553,8 +7595,8 @@ const createVlogFilterRenderer=()=>{
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);
   gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,PuyoReelFilters.width,PuyoReelFilters.height,0,gl.RGBA,gl.UNSIGNED_BYTE,PuyoReelFilters.lut());
   gl.uniform1i(gl.getUniformLocation(program,'colorLut'),1);gl.activeTexture(gl.TEXTURE0);gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,true);
-  const count=gl.getUniformLocation(program,'count'),stepsLocation=gl.getUniformLocation(program,'steps[0]');
-  return (canvas,steps)=>{
+  const count=gl.getUniformLocation(program,'count'),stepsLocation=gl.getUniformLocation(program,'steps[0]'),softWhiteLocation=gl.getUniformLocation(program,'softWhite');
+  return (canvas,steps,softWhite=0)=>{
     if(gl.isContextLost())throw new Error('WebGL context lost');
     if(surface.width!==canvas.width||surface.height!==canvas.height){
       vlogExportProfileMeasure('filter.webgl.resize',()=>{
@@ -7564,7 +7606,7 @@ const createVlogFilterRenderer=()=>{
     gl.bindTexture(gl.TEXTURE_2D,texture);
     vlogExportProfileMeasure('filter.webgl.upload',()=>gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,canvas));
     const values=new Float32Array(24);steps.forEach(([kind,value],i)=>{values[i*2]=kind;values[i*2+1]=value;});
-    gl.uniform2fv(stepsLocation,values);gl.uniform1i(count,steps.length);
+    gl.uniform2fv(stepsLocation,values);gl.uniform1i(count,steps.length);gl.uniform1f(softWhiteLocation,softWhite);
     vlogExportProfileMeasure('filter.webgl.drawSubmit',()=>gl.drawArrays(gl.TRIANGLE_STRIP,0,4));
     const target=canvas.getContext('2d');
     vlogExportProfileMeasure('filter.webgl.writeCopy',()=>{
@@ -7595,13 +7637,26 @@ const vlogBackgroundCpuFilterSteps=prepareVlogCpuFilterSteps(
   parseVlogFilter('brightness(0.88) saturate(0.62) sepia(0.06)'));
 let vlogFilterRenderer, vlogFilterFallbackReason=null;
 const vlogRecipeMaskCache=new WeakMap();
-const applyVlogCanvasFilter=(canvas,css,slots=null)=>{
+// The white point of a filter chain: where pure white ends up without the
+// cut at 1, which the soft highlight roll maps back to 1. Only filters that
+// brighten white past 1 and still show it as white get the soft roll (0 =
+// off); a filter that tints its whites, such as a cinema look, keeps its look.
+const vlogFilterWhitePoint=steps=>{
+  const cpuSteps=prepareVlogCpuFilterSteps(steps);
+  const cut=new Float32Array([255,255,255,255]);vlogFilterColor(cut,0,cpuSteps);
+  if(Math.min(cut[0],cut[1],cut[2])<250) return 0;
+  cpuSteps.softWhite=1;cpuSteps.raw=true;
+  const white=new Float32Array([255,255,255,255]);vlogFilterColor(white,0,cpuSteps);
+  const point=Math.max(white[0],white[1],white[2])/255;
+  return point>1.001?point:0;
+};
+const applyVlogCanvasFilter=(canvas,css,slots=null,options=null)=>{
   if(slots?.length && css.includes('url(#vlog-recipe-')){
     let surface=vlogRecipeMaskCache.get(canvas);
     if(!surface){surface=document.createElement('canvas');vlogRecipeMaskCache.set(canvas,surface);}
     if(surface.width!==canvas.width || surface.height!==canvas.height){surface.width=canvas.width;surface.height=canvas.height;}
     const sc=surface.getContext('2d');sc.clearRect(0,0,surface.width,surface.height);sc.drawImage(canvas,0,0);
-    applyVlogCanvasFilter(surface,css);
+    applyVlogCanvasFilter(surface,css,null,options);
     const ctx=canvas.getContext('2d');ctx.save();ctx.filter='none';ctx.beginPath();
     for(const slot of slots)ctx.roundRect(slot.left*canvas.width,slot.top*canvas.height,slot.width*canvas.width,slot.height*canvas.height,(slot.radius||0)*canvas.width);
     ctx.clip();ctx.globalCompositeOperation='copy';ctx.drawImage(surface,0,0);ctx.restore();return;
@@ -7609,6 +7664,7 @@ const applyVlogCanvasFilter=(canvas,css,slots=null)=>{
   return vlogExportProfileMeasure('filter.apply',()=>{
   const steps=parseVlogFilter(css);
   if(!steps.length)return;
+  const softWhite=options?.softHighlights?vlogFilterWhitePoint(steps):0;
   if(vlogFilterRenderer===undefined){
     try{vlogFilterRenderer=createVlogFilterRenderer();}catch(error){
       vlogFilterFallbackReason=String(error?.message||error?.name||'webgl-init-error').slice(0,180);
@@ -7616,7 +7672,7 @@ const applyVlogCanvasFilter=(canvas,css,slots=null)=>{
     }
   }
   if(vlogFilterRenderer){
-    try{vlogFilterRenderer(canvas,steps);vlogExportDrawProfiler?.noteBackend('webgl');return;}
+    try{vlogFilterRenderer(canvas,steps,softWhite);vlogExportDrawProfiler?.noteBackend('webgl');return;}
     catch(error){vlogFilterFallbackReason=String(error?.message||error?.name||'webgl-error').slice(0,180);
       vlogExportDrawProfiler?.noteFallbackError(vlogFilterFallbackReason);vlogFilterRenderer=null;}
   }
@@ -7625,7 +7681,7 @@ const applyVlogCanvasFilter=(canvas,css,slots=null)=>{
   if(vlogFilterRenderer===null)vlogExportDrawProfiler?.noteFallbackError(vlogFilterFallbackReason||'WebGL unavailable');
   const ctx=canvas.getContext('2d');
   const image=vlogExportProfileMeasure('filter.cpu.read',()=>ctx.getImageData(0,0,canvas.width,canvas.height));
-  const cpuSteps=prepareVlogCpuFilterSteps(steps);
+  const cpuSteps=prepareVlogCpuFilterSteps(steps);cpuSteps.softWhite=softWhite;
   vlogExportProfileMeasure('filter.cpu.pixels',()=>applyVlogPixelsFilter(image,cpuSteps));
   vlogExportProfileMeasure('filter.cpu.write',()=>ctx.putImageData(image,0,0));
   });
@@ -7759,7 +7815,7 @@ const drawVlogDarkCinemaMaterial=(ctx,source,x,y,width,height,css,clip=null)=>{
   const surface=document.createElement('canvas');
   surface.width=Math.max(1,Math.ceil(width));surface.height=Math.max(1,Math.ceil(height));
   drawVlogMedia(surface.getContext('2d'),source,clip,0,0,surface.width,surface.height);
-  applyVlogCanvasFilter(surface,css);
+  applyVlogCanvasFilter(surface,css,null,vlogReelHighlights(clip));
   ctx.filter='none';ctx.drawImage(surface,x,y,width,height);
 };
 
@@ -8022,7 +8078,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2026-12-18-v';
+const REEL_STUDIO_BUILD='2026-12-18-x';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -11133,7 +11189,7 @@ const drawVlogSideBySideFrame=(canvas,scene,getMedia,filterId,intensity)=>{
     }
     vlogExportProfileMeasure('material.foregroundDraw',()=>drawVlogMedia(pc,media,child,placement.drawX,placement.drawY,placement.drawWidth,placement.drawHeight));pc.restore();
     if(hasLightCorrection(child._light)){const pixels=pc.getImageData(0,0,pane.width,pane.height);pc.putImageData(correctLightPixels(pixels,child._light),0,0);}
-    applyVlogCanvasFilter(pane,getClipPreviewFilter(child,filterId,intensity));
+    applyVlogCanvasFilter(pane,getClipPreviewFilter(child,filterId,intensity),null,vlogReelHighlights(child));
     vlogExportProfileMeasure('material.composite',()=>bandCtx.drawImage(pane,placement.bandOffset,0));
   });
   ctx.save();ctx.filter='none';ctx.globalAlpha=1;
@@ -11193,7 +11249,7 @@ const drawVlogFloatFrame=(canvas,scene,getMedia,filterId,intensity,local)=>{
   vlogExportProfileMeasure('material.foregroundDraw',()=>drawVlogMedia(bc,bgMedia,bgClip,(bw-bmw*cover)/2,(bh-bmh*cover)/2,bmw*cover,bmh*cover));
   bc.restore();
   if(hasLightCorrection(bgClip._light)){const pixels=bc.getImageData(0,0,bw,bh);bc.putImageData(correctLightPixels(pixels,bgClip._light),0,0);}
-  applyVlogCanvasFilter(bg,getClipPreviewFilter(bgClip,filterId,intensity));
+  applyVlogCanvasFilter(bg,getClipPreviewFilter(bgClip,filterId,intensity),null,vlogReelHighlights(bgClip));
   ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';
   vlogExportProfileMeasure('material.composite',()=>ctx.drawImage(bg,0,0,width,height));
   ctx.fillStyle='rgba(0,0,0,0.18)';ctx.fillRect(0,0,width,height);
@@ -11208,7 +11264,7 @@ const drawVlogFloatFrame=(canvas,scene,getMedia,filterId,intensity,local)=>{
   vlogExportProfileMeasure('material.foregroundDraw',()=>drawVlogMedia(fc,fgMedia,fgClip,0,0,fw,fh));
   fc.restore();
   if(hasLightCorrection(fgClip._light)){const pixels=fc.getImageData(0,0,fw,fh);fc.putImageData(correctLightPixels(pixels,fgClip._light),0,0);}
-  applyVlogCanvasFilter(fg,getClipPreviewFilter(fgClip,filterId,intensity));
+  applyVlogCanvasFilter(fg,getClipPreviewFilter(fgClip,filterId,intensity),null,vlogReelHighlights(fgClip));
   const enter=vlogFloatEntrance(local);
   const cy=height*(scene._splitScreen.floatY==='upper'?VLOG_FLOAT_UPPER_Y:0.5)+height*enter.dy;
   const w=fw*enter.scale,h=fh*enter.scale;
@@ -11534,7 +11590,7 @@ const drawVlogSplitFrame=(canvas,scene,getMedia,filterId='none',intensity=100,lo
     if(hasLightCorrection(child._light)){
       const pixels=pc.getImageData(0,0,width,paneHeight);pc.putImageData(correctLightPixels(pixels,child._light),0,0);
     }
-    applyVlogCanvasFilter(pane,getClipPreviewFilter(child,filterId,intensity));
+    applyVlogCanvasFilter(pane,getClipPreviewFilter(child,filterId,intensity),null,vlogReelHighlights(child));
     vlogExportProfileMeasure('material.composite',()=>ctx.drawImage(pane,0,top));
   });
   if(hasLightCorrection(scene._light)){
@@ -13727,7 +13783,7 @@ function App(){
             outputCtx.restore();
           }
           if(separateTransitionFilters){
-            applyVlogCanvasFilter(outputSurface,getClipPreviewFilter(clip,activeFilterRef.current,filterIntensityRef.current),clip._reelSlots);
+            applyVlogCanvasFilter(outputSurface,getClipPreviewFilter(clip,activeFilterRef.current,filterIntensityRef.current),clip._reelSlots,vlogReelHighlights(clip));
             PuyoReelFilters.grain(outputSurface,clip._reelTexture?.grain,clip._reelSlots,t,
               {size:clip._reelTexture?.grainSize,boost:exportJobRef.current?PuyoReelFilters.exportBoost(exportJobRef.current.stats?.requestedVideoBitrate,clip._reelTexture?.grain,clip._reelTexture?.grainSize):1,strip:vlogReelStrip(clip,lTime)});
             PuyoReelFilters.dust?.(outputSurface,clip._reelTexture?.dust,clip._reelSlots,t,{strip:vlogReelStrip(clip,lTime)});
@@ -14490,7 +14546,7 @@ function App(){
     try{
       vlogExportProfileMeasure('frame.filterEffects',()=>{
         if(!separateTransitionFilters){
-          applyVlogCanvasFilter(c,css);
+          applyVlogCanvasFilter(c,css,null,vlogReelHighlights(activeClip));
           PuyoReelFilters.grain(c,activeClip?._reelTexture?.grain,activeClip?._reelSlots,t,
             {size:activeClip?._reelTexture?.grainSize,boost:exportJobRef.current?PuyoReelFilters.exportBoost(exportJobRef.current.stats?.requestedVideoBitrate,activeClip?._reelTexture?.grain,activeClip?._reelTexture?.grainSize):1,strip:vlogReelStrip(activeClip,localTime)});
           PuyoReelFilters.dust?.(c,activeClip?._reelTexture?.dust,activeClip?._reelSlots,t,{strip:vlogReelStrip(activeClip,localTime)});
@@ -25533,7 +25589,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         const list=clipsRef.current.map(c=>{
           if(c.id!==clipId) return c;
           const next={...c};
-          if(strip) next._reelStrip={interval:strip.interval,dwell:strip.dwell,pulldownDur:strip.pulldownDur||0,shape:strip.shape};
+          if(strip) next._reelStrip={interval:strip.interval,dwell:strip.dwell,pulldownDur:strip.pulldownDur||0,shape:strip.shape,count:strip.count||0};
           else delete next._reelStrip;
           return next;
         });
@@ -25736,7 +25792,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       filterSample(canvas,id,moodId){
         const mood=PuyoReelMoods.resolve(moodId);
         const filter=FILTERS.find(f=>f.id===(id||mood?.filter||'none'));
-        if(filter) applyVlogCanvasFilter(canvas,getClipPreviewFilter({type:'photo',_reelColorOnly:true},filter.id,id?100:(mood?.filterIntensity??100)));
+        if(filter) applyVlogCanvasFilter(canvas,getClipPreviewFilter({type:'photo',_reelColorOnly:true},filter.id,id?100:(mood?.filterIntensity??100)),null,{softHighlights:true});
       },
       async trim(ranges,preferred){
         const cuts=reelCutsRef.current;
