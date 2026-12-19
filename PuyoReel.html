@@ -2444,7 +2444,7 @@ function openFrame(name){
   const el=document.createElement('iframe');
   // The collage build query keeps Safari from reusing a stale PuyoCollage
   // after an update; bump it whenever PuyoCollage.html changes.
-  el.src=name+'.html?puyoReel'+(name==='Vlog-Studio'?'='+reelTab:name==='PuyoCollage'?'&v=2026-12-18-q':'');
+  el.src=name+'.html?puyoReel'+(name==='Vlog-Studio'?'='+reelTab:name==='PuyoCollage'?'&v=2026-12-18-r':'');
   el.title=name;
   // screen-wake-lock: Vlog-Studio keeps the screen on while it exports inside this frame.
   el.allow='web-share; autoplay; screen-wake-lock';
@@ -2816,8 +2816,10 @@ function noteFilmstripDraw(reel,strip,time,context){
   const width=reel.liveCanvas?.width||0;
   let r=d.sizes.get(width);
   if(!r) d.sizes.set(width,r={count:0,last:null,max:null});
-  const e={time,local:context.localTime,timeline:context.timelineTime};
+  let st=null;try{st=reel.photoFrame?.contentWindow?.reelStripStats||null;}catch{}
+  const e={time,local:context.localTime,timeline:context.timelineTime,leaks:st?.leaks,rows:st?.rows};
   r.count++;r.last=e;
+  if(st) r.maxRows=Math.max(r.maxRows||0,st.rows);
   if(!r.max || time>r.max.time) r.max=e;
 }
 function filmstripDiagLines(){
@@ -2837,8 +2839,10 @@ function filmstripDiagLines(){
     }
     return `帯の時刻 ${n(e.time)}秒${where}・クリップ内 ${n(e.local)}秒・タイムライン ${n(e.timeline)}秒`;
   };
-  return [head,...[...d.sizes].flatMap(([width,r])=>[
-    `  幅${width}（${width===540?'プレビュー':'書き出し'}）で描いた回数 ${r.count}`,
+  let rowsOff=null;try{rowsOff=preview?.photoFrame?.contentWindow?.reelLeakRowsOff;}catch{}
+  const leakMode=`  光漏れの描き方: ${rowsOff==null?'-':rowsOff?'1枚の楕円（?leakrows=0・境目の揺れなし）':'行ごと（境目の揺れあり。?leakrows=0 で1枚の楕円にして比べられる）'}`;
+  return [head,leakMode,...[...d.sizes].flatMap(([width,r])=>[
+    `  幅${width}（${width===540?'プレビュー':'書き出し'}）で描いた回数 ${r.count}・光漏れの行数 1回で最大 ${r.maxRows??'-'}行`,
     `    最後に描いた: ${at(r.last)}`,
     `    一番先まで描いた: ${at(r.max)}（帯の長さまで あと ${(s.duration-r.max.time).toFixed(3)}秒）`])];
 }
@@ -2874,7 +2878,7 @@ async function arrangeFilmstrip(reel){
   const photos=orderedFiles(reel).filter(file=>!video(file));
   // A cached older PuyoCollage has no film strip builder. Reload the frame
   // once (the versioned URL fetches the current file) before giving up.
-  const ready=()=>reel.photoFrame.contentWindow?.reelCollageBuild==='2026-12-18-q' && reel.photoFrame.contentWindow.prepareReelFilmStrip;
+  const ready=()=>reel.photoFrame.contentWindow?.reelCollageBuild==='2026-12-18-r' && reel.photoFrame.contentWindow.prepareReelFilmStrip;
   let waited=0;
   while(!ready() && waited<3000){await sleep(50);waited+=50;}
   if(!ready()){
@@ -5458,17 +5462,70 @@ const previewDiag={log:[]};
 function resetPreviewDiag(){
   Object.assign(previewDiag,{frames:0,gapSum:0,gapMax:0,slow:0,last:0,lastMedia:null,paints:0,paintSum:0,paintMax:0,
     plays:new Set(),stalls:[],firstStalls:[],stallKinds:{},waits:[],waitKinds:{},waitTotal:0,waitCount:0,wait:null,
-    shortKinds:{},shortTotal:0,shortCount:0,
+    shortKinds:{},shortTotal:0,shortCount:0,stallCauses:{},lastPerf:0,
     framePerf:null,spanWall:0,spanMedia:0,spanFrame:0,spanBreaks:0,flashPasses:[],flashPass:null});
   const moods=preview?.frame?.contentWindow?.PuyoReelMoods;
   if(moods) moods.stats={};
   try{studio()?.diagVideos?.(true);studio()?.diagStack?.(true);}catch{}
 }
 resetPreviewDiag();
+// ?diag=1: 引っかかりの内訳を調べる見張り。
+// ・8msごとの時計: 引っかかりの間も時計が進んでいれば主スレッドは空いていて、画面の合成（GPU）側で待っている。
+//   時計も止まっていれば主スレッドが何かで塞がっている。
+// ・PuyoReel・Vlog-Studio・PuyoCollage の毎フレームの処理とタイマーにかかった JavaScript の時間を記録する。
+//   主スレッドの止まりのうち、これで説明できない分は記録外（ガベージコレクション・画像の展開・イベント処理など）。
+const hitchProbe={beats:[],calls:[]};
+if(exportDiag) setInterval(()=>{const b=hitchProbe.beats;b.push(performance.now());if(b.length>600)b.splice(0,200);},8);
+function probeWindow(win,label){
+  try{
+    if(!exportDiag || !win || win.__puyoHitchProbe) return;
+    win.__puyoHitchProbe=true;
+    for(const [name,kind] of [['requestAnimationFrame','毎フレーム'],['setTimeout','タイマー'],['setInterval','タイマー']]){
+      const orig=win[name];
+      if(typeof orig!=='function') continue;
+      win[name]=function(callback,...rest){
+        if(typeof callback!=='function') return orig.call(win,callback,...rest);
+        return orig.call(win,function(...args){
+          const start=performance.now();
+          try{return callback.apply(this,args);}
+          finally{const c=hitchProbe.calls;c.push({key:label+'の'+kind,start,end:performance.now()});if(c.length>900)c.splice(0,300);}
+        },...rest);
+      };
+    }
+  }catch{}
+}
+probeWindow(window,'PuyoReel');
+// from〜to（この画面の時計）の間で、時計が最も長く止まった時間と、窓ごとの JavaScript の時間。
+function hitchBreakdown(from,to){
+  let prev=null,blocked=0;
+  for(const b of hitchProbe.beats){
+    if(b<from){prev=b;continue;}
+    if(b>to) break;
+    if(prev!=null) blocked=Math.max(blocked,b-prev);
+    prev=b;
+  }
+  blocked=Math.max(blocked,to-(prev??from));
+  const js={};let jsSum=0;
+  for(const c of hitchProbe.calls){
+    const ms=Math.min(c.end,to)-Math.max(c.start,from);
+    if(ms>0){js[c.key]=(js[c.key]||0)+ms;jsSum+=ms;}
+  }
+  const cause=blocked<30?'主スレッドは空いていた':jsSum>=blocked/2?'JavaScriptで止まっていた':'記録外で止まっていた';
+  return {blocked,js,jsSum,cause};
+}
+// 引っかかった時に最後に描いたフィルム送りの帯：位置・送り中か・ブレ・光漏れの本数と行数。
+function hitchStripText(){
+  const s=preview?.filmstrip,r=preview?.filmstripDiag?.strip===s?preview.filmstripDiag.sizes.get(540)?.last:null;
+  if(!s || !r) return '';
+  let f=null;try{f=preview?.frame?.contentWindow?.PuyoReelFilters||null;}catch{}
+  const plan={interval:s.interval,count:s.sceneCount,shape:s.shape};
+  const o=f?.stripOffset?.(plan,r.time);
+  return `帯 ${r.time.toFixed(2)}秒${o?`・${(o.offset+1).toFixed(2)}枚目${o.pulldown?'（送り中・ブレ '+(f.stripBlur?.(plan,r.time,1080)||0).toFixed(1)+'px）':'（静止）'}`:''}・光漏れ ${r.leaks??'-'}本 ${r.rows??'-'}行`;
+}
 // The Vlog-Studio build this page expects. The offline cache can serve an older editor when the network is slow.
 const expectedStudioBuild='2026-12-18-x';
 // 診断に出す PuyoCollage の期待する版。PuyoCollage を開くところ（?v= と reelCollageBuild の確認）と同じ値にそろえる。
-const expectedCollageBuild='2026-12-18-q';
+const expectedCollageBuild='2026-12-18-r';
 // 診断に出す、Vlog-Studio が読み込んだ lib/puyo-reel-filters.js の期待する版（ライブラリの build と同じ値）。
 const expectedFiltersBuild='2026-12-19-b';
 // A video element's state: readyState 0-4 (2 = the current picture is ready), paused, seeking, position.
@@ -5509,13 +5566,16 @@ function endPreviewWait(){
 }
 function notePreviewFrame(now,api){
   const time=api?.playing() ? api.time?.() : null;
-  if(time==null || !now){endPreviewWait();previewDiag.last=0;previewDiag.lastMedia=null;previewDiag.framePerf=null;previewDiag.playing=false;previewDiag.flashPass=null;return;}
+  if(time==null || !now){endPreviewWait();previewDiag.last=0;previewDiag.lastPerf=0;previewDiag.lastMedia=null;previewDiag.framePerf=null;previewDiag.playing=false;previewDiag.flashPass=null;return;}
   // Count playbacks of this reel since it was built, so a report says which one it covers.
   if(preview && !previewDiag.playing) preview.diagPlays=(preview.diagPlays||0)+1;
   notePreviewFlash(api,time);
   previewDiag.playing=true;
   if(preview) previewDiag.plays.add(preview.diagPlays);
   let framePerf=null;try{framePerf=preview?.frame?.contentWindow?.performance?.now?.()??null;}catch{}
+  probeWindow(preview?.frame?.contentWindow,'Vlog-Studio');
+  probeWindow(preview?.photoFrame?.contentWindow,'PuyoCollage');
+  const perfNow=performance.now();
   if(previewDiag.last){
     const gap=now-previewDiag.last;
     previewDiag.frames++;previewDiag.gapSum+=gap;previewDiag.gapMax=Math.max(previewDiag.gapMax,gap);
@@ -5531,7 +5591,9 @@ function notePreviewFrame(now,api){
             top:draws.reduce((a,b)=>b.ms>(a?.ms??-1)?b:a,null)?.top||null};
         }catch{}
       }
-      const at=describePreviewAt(api,previewDiag.lastMedia),entry={...at,ms:gap,draw,play:preview?.diagPlays||0};
+      const probe=previewDiag.lastPerf?hitchBreakdown(previewDiag.lastPerf,perfNow):null;
+      if(probe) previewDiag.stallCauses[probe.cause]=(previewDiag.stallCauses[probe.cause]||0)+1;
+      const at=describePreviewAt(api,previewDiag.lastMedia),entry={...at,ms:gap,draw,probe,strip:hitchStripText(),play:preview?.diagPlays||0};
       // The newest 8 push out the start of playback, so keep the first 8 as well.
       if(previewDiag.firstStalls.length<8) previewDiag.firstStalls.push(entry);
       keepPreviewEvent(previewDiag.stalls,previewDiag.stallKinds,entry);
@@ -5551,7 +5613,7 @@ function notePreviewFrame(now,api){
       previewDiag.wait.ms+=gap;
     }else endPreviewWait();
   }
-  previewDiag.last=now;previewDiag.lastMedia=time;previewDiag.framePerf=framePerf;
+  previewDiag.last=now;previewDiag.lastMedia=time;previewDiag.framePerf=framePerf;previewDiag.lastPerf=perfNow;
 }
 // 冒頭フラッシュの観測：再生ごと・ループの周ごとに、画面を書き換えた瞬間の再生位置からフラッシュの何コマ目が出たかを数える。
 // フラッシュは1コマ1/30秒なので、再生位置×30がコマ番号になる。
@@ -5618,11 +5680,18 @@ function renderPreviewDiag(){
       return s?.count?`Vlog-Studio の描画（今の再生のみ）: 中央 ${s.p50.toFixed(1)}ms・95% ${s.p95.toFixed(1)}ms・最大 ${s.max.toFixed(0)}ms・33ms超 ${s.over33}回 / ${s.count}回`
         :'Vlog-Studio の描画（今の再生のみ）: まだありません';})(),
     `詰まり（書き換えが50ms超）の内訳: ${kindsText(d.stallKinds)}`,
+    `  詰まりの原因の分け方: ${Object.entries(d.stallCauses||{}).map(([k,v])=>`${k} ${v}回`).join('・')||'なし'}（主スレッドは空いていた＝画面の合成・GPU側の待ち／JavaScriptで止まっていた／記録外で止まっていた＝ガベージコレクション・画像の展開・イベント処理など）`,
     ...(()=>{
       const drawText=e=>!e.draw?'':e.draw.count
         ? ` ／描画 ${e.draw.ms.toFixed(0)}ms・描画の外 ${Math.max(0,e.ms-e.draw.ms).toFixed(0)}ms${e.draw.top?`（${e.draw.top.map(([n,v])=>n+' '+v).join('・')}）`:''}`
         : ` ／描画なし・描画の外 ${e.ms.toFixed(0)}ms`;
-      const line=e=>`  ${e.play?`[${e.play}回目] `:''}${e.text} ${e.ms.toFixed(0)}ms${drawText(e)}${e.wait?` 待ち:${e.wait}`:''}`;
+      const probeText=e=>{
+        const p=e.probe;
+        const js=p?Object.entries(p.js).sort((a,b)=>b[1]-a[1]).filter(([,v])=>v>=1).map(([k,v])=>`${k} ${v.toFixed(0)}`).join('・'):'';
+        const head=p?`${p.cause}（時計の最長の止まり ${p.blocked.toFixed(0)}ms・JS ${p.jsSum.toFixed(0)}ms${js?`：${js}`:''}${p.blocked>=30?`・記録外 ${Math.max(0,p.blocked-p.jsSum).toFixed(0)}ms`:''}）`:'';
+        return head||e.strip?`\n      ${[head,e.strip].filter(Boolean).join(' ／')}`:'';
+      };
+      const line=e=>`  ${e.play?`[${e.play}回目] `:''}${e.text} ${e.ms.toFixed(0)}ms${drawText(e)}${e.wait?` 待ち:${e.wait}`:''}${probeText(e)}`;
       if(d.slow<=8) return d.stalls.map(line);
       const later=d.stalls.filter(e=>!d.firstStalls.includes(e));
       return ['  最初の8件（古い順）:',...d.firstStalls.map(line),
