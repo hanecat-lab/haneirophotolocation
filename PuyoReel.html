@@ -2816,6 +2816,7 @@ function noteFilmstripDraw(reel,strip,time,context){
   const width=reel.liveCanvas?.width||0;
   let r=d.sizes.get(width);
   if(!r) d.sizes.set(width,r={count:0,last:null,max:null});
+  if(exportDiag && exportRunning) exportFrameDiag.pending.push(time);
   let st=null;try{st=reel.photoFrame?.contentWindow?.reelStripStats||null;}catch{}
   const e={time,local:context.localTime,timeline:context.timelineTime,leaks:st?.leaks,rows:st?.rows};
   r.count++;r.last=e;
@@ -5514,6 +5515,83 @@ function hitchBreakdown(from,to){
   const cause=blocked<30?'主スレッドは空いていた':jsSum>=blocked/2?'JavaScriptで止まっていた':'記録外で止まっていた';
   return {blocked,js,jsSum,cause};
 }
+// ?diag=1: 書き出しの1コマずつの観測。Vlog-Studio が canvas から VideoFrame を作るたびに、
+// 描いた絵（canvas）と書き出すコマ（VideoFrame）を 45×80 に縮めて前のコマと比べ、
+// そのコマのために帯を何回・どの時刻で描いたかを記録する。同じ絵が続いた原因が
+// 「同じ絵を描いた」のか「描いた絵と違うコマが書き出された」のかを分ける。
+const exportFrameDiag={frames:[],pending:[],prevCanvas:null,prevFrame:null,thumb:null,done:false};
+function resetExportFrameDiag(){
+  Object.assign(exportFrameDiag,{frames:[],pending:[],prevCanvas:null,prevFrame:null,done:false});
+}
+function exportThumb(source){
+  const c=exportFrameDiag.thumb ||= Object.assign(document.createElement('canvas'),{width:45,height:80});
+  const x=c.getContext('2d',{willReadFrequently:true});
+  x.clearRect(0,0,45,80);x.drawImage(source,0,0,45,80);
+  return x.getImageData(0,0,45,80).data;
+}
+function exportThumbDiff(a,b){
+  if(!a || !b) return null;
+  let sum=0;
+  for(let i=0;i<a.length;i+=4) sum+=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2]);
+  return sum/(a.length/4*3);
+}
+function noteExportFrame(source,frame,init){
+  const d=exportFrameDiag;
+  const canvasThumb=exportThumb(source),frameThumb=exportThumb(frame);
+  d.frames.push({ts:init.timestamp,dur:init.duration,strips:d.pending.length,strip:d.pending.length?d.pending[d.pending.length-1]:null,
+    prevStrip:d.frames.length?d.frames[d.frames.length-1].strip:null,
+    cd:exportThumbDiff(canvasThumb,d.prevCanvas),fd:exportThumbDiff(frameThumb,d.prevFrame),
+    fc:exportThumbDiff(frameThumb,canvasThumb),fp:exportThumbDiff(frameThumb,d.prevCanvas)});
+  d.pending=[];d.prevCanvas=canvasThumb;d.prevFrame=frameThumb;
+}
+function probeVideoFrame(win){
+  try{
+    if(!exportDiag || !win || win.__puyoFrameProbe || typeof win.VideoFrame!=='function') return;
+    win.__puyoFrameProbe=true;
+    const Original=win.VideoFrame;
+    const Probe=function(source,init){
+      const frame=new Original(source,init);
+      try{
+        const canvas=source instanceof win.HTMLCanvasElement || (win.OffscreenCanvas && source instanceof win.OffscreenCanvas);
+        if(canvas && exportRunning && Number.isFinite(init?.timestamp)) noteExportFrame(source,frame,init);
+      }catch{}
+      return frame;
+    };
+    Probe.prototype=Original.prototype;
+    Object.setPrototypeOf(Probe,Original);
+    win.VideoFrame=Probe;
+  }catch{}
+}
+function exportFrameDiagLines(){
+  const d=exportFrameDiag,list=d.frames;
+  if(!list.length) return ['書き出しのコマ: まだ記録がありません（?diag=1 で書き出すと記録します）'];
+  let f=null;try{f=preview?.frame?.contentWindow?.PuyoReelFilters||null;}catch{}
+  const s=preview?.filmstrip;
+  const plan=s?{interval:s.interval,count:s.sceneCount,shape:s.shape}:null;
+  const pull=t=>plan && f?.stripOffset && Number.isFinite(t) ? f.stripOffset(plan,t).pulldown : false;
+  const fps=list[0].dur?Math.round(1e6/list[0].dur):0;
+  const n=v=>v==null?'-':v.toFixed(1);
+  const at=(e,i)=>`${i+1}コマ目 ${(e.ts/1e6).toFixed(3)}秒 帯 ${Number.isFinite(e.strip)?e.strip.toFixed(3):'-'}秒（前 ${Number.isFinite(e.prevStrip)?e.prevStrip.toFixed(3):'-'}秒${pull(e.strip)?'・送り中':''}）`;
+  const diffs=e=>`描いた絵の差 ${n(e.cd)}・書き出したコマの差 ${n(e.fd)}・書き出したコマと描いた絵の差 ${n(e.fc)}・前の描いた絵との差 ${n(e.fp)}`;
+  const idx=list.map((e,i)=>i);
+  const badStrips=idx.filter(i=>list[i].strips!==1);
+  const sameDrawn=idx.filter(i=>i>0 && list[i].cd<.3);
+  const sameFrame=idx.filter(i=>i>0 && list[i].fd<.3);
+  const pullSame=idx.filter(i=>i>0 && (list[i].cd<.3 || list[i].fd<.3) && pull(list[i].strip));
+  const mismatch=idx.filter(i=>list[i].fc>=1);
+  const stripStill=idx.filter(i=>i>0 && Number.isFinite(list[i].strip) && list[i].strip===list[i].prevStrip);
+  const head=i=>i.slice(0,8);
+  return [
+    `書き出しのコマ（直近の書き出し）: ${list.length}コマ・${fps}fps（差は 45×80 に縮めた絵の画素の平均差 0〜255）`,
+    `  帯を描いた回数が1コマに1回でない: ${badStrips.length}コマ${badStrips.length?'（'+head(badStrips).map(i=>`${i+1}コマ目 ${list[i].strips}回`).join('・')+'）':''}`,
+    `  帯の時刻が前のコマと同じ: ${stripStill.length}コマ${stripStill.length?'（'+head(stripStill).map(i=>`${i+1}コマ目`).join('・')+'）':''}`,
+    `  前のコマと同じ絵（差0.3未満）: 描いた絵 ${sameDrawn.length}コマ・書き出したコマ ${sameFrame.length}コマ`,
+    `  送り中なのに前のコマと同じ絵: ${pullSame.length}コマ`,
+    ...head(pullSame).map(i=>`    ${at(list[i],i)} ／${diffs(list[i])}`),
+    `  書き出したコマが描いた絵と違う（差1以上）: ${mismatch.length}コマ（前の描いた絵との差が0に近ければ、1つ前の絵が書き出された）`,
+    ...head(mismatch).map(i=>`    ${at(list[i],i)} ／${diffs(list[i])}`)
+  ];
+}
 // 引っかかった時に最後に描いたフィルム送りの帯：位置・送り中か・ブレ・光漏れの本数と行数。
 function hitchStripText(){
   const s=preview?.filmstrip,r=preview?.filmstripDiag?.strip===s?preview.filmstripDiag.sizes.get(540)?.last:null;
@@ -5670,6 +5748,7 @@ function renderPreviewDiag(){
     api?`質感ライブラリの版: ${filtersBuild||'印なし'}${filtersBuild===expectedFiltersBuild?'（期待どおり）':`（期待 ${expectedFiltersBuild}。古い版です）`}`
       :'質感ライブラリの版: プレビューがまだありません',
     ...filmstripDiagLines(),
+    ...exportFrameDiagLines(),
     `再生中の画面書き換え: ${d.frames?(1000/(d.gapSum/d.frames)).toFixed(1):'-'}fps（間隔 平均 ${ms(d.gapSum,d.frames)}ms・最大 ${d.gapMax.toFixed(0)}ms・50ms超 ${d.slow}回 / ${d.frames}回）`,
     `再生の進み: 実時間の ${d.spanWall?(d.spanMedia/d.spanWall*100).toFixed(0):'-'}%（再生位置 ${(d.spanMedia/1000).toFixed(2)}秒 / 実時間 ${(d.spanWall/1000).toFixed(2)}秒・区切り ${d.spanBreaks}回。100%未満ならプレビューが遅れている）`,
     `  同じ区間の埋め込み画面の時計: ${(d.spanFrame/1000).toFixed(2)}秒`,
@@ -5954,6 +6033,7 @@ async function exportInReel(){
   let settled=false,seen=false,failure=null,idleAfter=0;
   exportLiveInfo={start:performance.now(),polls:0,settled:false,failure:null,cancelAt:0};
   $('exportLive').hidden=!exportDiag;
+  if(exportDiag){resetExportFrameDiag();probeVideoFrame(preview?.frame?.contentWindow);}
   Promise.resolve(api.exportMovie(exportQuality)).catch(error=>{failure=error;exportLiveInfo.failure=String(error?.message||error);})
     .finally(()=>{settled=true;exportLiveInfo.settled=true;});
   let moved='',movedAt=performance.now(),cancelSince=0;
