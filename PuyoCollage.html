@@ -4546,18 +4546,68 @@ async function prepareReelShuffle(files,{count,interval,motion,style={},photoIds
   return withMotion(motion);
 }
 if(reelMode) window.prepareReelShuffle=prepareReelShuffle;
+// 「編集」で渡す動画（と、録画を選んだ書き出し）を、0秒から1/30秒ずつ描いてエンコードして作る。
+// 実時間の録画は、録画の始まりの遅れで動きが早まり、同じ絵が続くコマや止まった最後のコマが出るため。
+// 共通の部品 lib/export-mp4.js を使う。使えない端末（WebCodecs・部品の読み込み・形式）では null を返し、
+// 呼び出し側が今までの録画に進む。PuyoReel の URL に ?recordengine=realtime で今までの録画を選べる（比べる用）。
+async function recordReelFrames(draw,canvas,len,onProgress,signal,label,stats){
+  let realtime=false;
+  try{realtime=new URLSearchParams(window.parent.location.search).get('recordengine')==='realtime';}catch{}
+  if(realtime){stats.fallback='?recordengine=realtime';return null;}
+  let writer;
+  try{
+    const {createMp4Writer}=await import('./lib/export-mp4.js');
+    writer=await createMp4Writer({width:canvas.width,height:canvas.height,fps:30,bitrate:5000000});
+  }catch{stats.fallback='module-load';return null;}
+  if(!writer.ok){stats.fallback=writer.reason;return null;}
+  Object.assign(stats,{method:'1コマずつ',codec:writer.videoCodec});
+  const fps=30,frameCount=Math.max(1,Math.round(len*fps)),started=performance.now();
+  const aborted=()=>{ if(signal?.aborted) throw Error('書き出しを中止しました。'); };
+  let lastSecond=-1;
+  try{
+    for(let index=0;index<frameCount;index++){
+      aborted();
+      // 画面が隠れている間は進めず、戻ったら続きのコマから作る（Vlog-Studio の書き出しと同じ）。
+      if(document.hidden){
+        await new Promise(resolve=>{const poll=setInterval(()=>{ if(!document.hidden || signal?.aborted){clearInterval(poll);resolve();} },500);});
+        aborted();
+      }
+      const drawStart=performance.now();
+      draw(index/fps);
+      stats.drawMax=Math.max(stats.drawMax,performance.now()-drawStart);
+      await writer.addFrame(canvas,index);
+      stats.ticks=index+1;
+      const second=Math.floor(index/fps);
+      if(second!==lastSecond){
+        lastSecond=second;
+        onProgress(label+'を作成中 '+second+' / '+Math.round(len)+'秒');
+      }
+      // 続けて描くと画面が固まるので、数コマごとに処理を譲る（中止ボタンも効くように）。
+      if(index%4===3) await new Promise(resolve=>setTimeout(resolve,0));
+    }
+    aborted();
+    const {blob}=await writer.finish();
+    stats.totalMs=performance.now()-started;
+    return blob;
+  }catch(error){
+    writer.cancel();
+    throw error;
+  }
+}
 async function recordReelShuffle(plan,len,onProgress,signal){
   const canvas=document.createElement('canvas');
   canvas.width=720;
   canvas.height=1280;
   const ctx=canvas.getContext('2d');
+  const draw=time=>shuffleMovieDrawFrame(ctx,canvas.width,canvas.height,plan,time);
+  draw(0);
+  // ?diag=1 の観測用: 作り方と、録画なら描く間隔が空いた時刻と長さ。
+  const recordStats=window.reelStripRecordStats={kind:'シャッフル',method:'実時間の録画',startedAt:Date.now(),len,ticks:0,last:null,sum:0,max:0,drawMax:0,gaps:[]};
+  const framed=await recordReelFrames(draw,canvas,len,onProgress,signal,'シャッフル',recordStats);
+  if(framed) return new File([framed],'puyo-shuffle.mp4',{type:'video/mp4'});
   const codecs=['video/mp4;codecs=avc1.42001f','video/mp4','video/webm;codecs=vp8','video/webm'];
   const mimeType=codecs.find(type=>window.MediaRecorder?.isTypeSupported(type));
   if(!mimeType || !canvas.captureStream) throw Error('このブラウザでは動画を作成できません');
-  const draw=time=>shuffleMovieDrawFrame(ctx,canvas.width,canvas.height,plan,time);
-  draw(0);
-  // ?diag=1 の観測用: フィルム送りの録画と同じく、描く間隔が空いた時刻と長さ。
-  const recordStats=window.reelStripRecordStats={kind:'シャッフル',startedAt:Date.now(),len,ticks:0,last:null,sum:0,max:0,drawMax:0,gaps:[]};
   const stream=canvas.captureStream(30);
   let raf,onAbort;
   try{
@@ -4958,19 +5008,21 @@ async function prepareReelFilmStrip(files,{interval=1.6,dwell=.8,shape='peek',pu
     record:(positions,onProgress,signal,weaveAt)=>recordReelFilmStrip({...plan,reelPositions:positions,reelWeaveAt:weaveAt},len,onProgress,signal)
   };
 }
-if(reelMode){window.prepareReelFilmStrip=prepareReelFilmStrip;window.reelCollageBuild='2026-12-18-t';window.reelStripStats=filmStripStats;window.reelLeakRowsOff=filmStripLeakRowsOff;}
+if(reelMode){window.prepareReelFilmStrip=prepareReelFilmStrip;window.reelCollageBuild='2026-12-18-u';window.reelStripStats=filmStripStats;window.reelLeakRowsOff=filmStripLeakRowsOff;}
 async function recordReelFilmStrip(plan,len,onProgress,signal){
   const canvas=document.createElement('canvas');
   canvas.width=720;
   canvas.height=1280;
   const ctx=canvas.getContext('2d');
+  const draw=time=>drawFilmStripFrame(ctx,canvas.width,canvas.height,{...plan,reelWeave:plan.reelWeaveAt?.(time,canvas.width)},time);
+  draw(0);
+  // ?diag=1 の観測用: 作り方と、録画なら描く間隔が空いた時刻と長さ（空くと同じ絵が続くコマになる）。
+  const recordStats=window.reelStripRecordStats={kind:'フィルム',method:'実時間の録画',startedAt:Date.now(),len,ticks:0,last:null,sum:0,max:0,drawMax:0,gaps:[]};
+  const framed=await recordReelFrames(draw,canvas,len,onProgress,signal,'フィルム',recordStats);
+  if(framed) return new File([framed],'puyo-filmstrip.mp4',{type:'video/mp4'});
   const codecs=['video/mp4;codecs=avc1.42001f','video/mp4','video/webm;codecs=vp8','video/webm'];
   const mimeType=codecs.find(type=>window.MediaRecorder?.isTypeSupported(type));
   if(!mimeType || !canvas.captureStream) throw Error('このブラウザでは動画を作成できません');
-  const draw=time=>drawFilmStripFrame(ctx,canvas.width,canvas.height,{...plan,reelWeave:plan.reelWeaveAt?.(time,canvas.width)},time);
-  draw(0);
-  // ?diag=1 の観測用: 実時間の録画で、描く間隔が空いた時刻と長さ（空くと同じ絵が続くコマになる）。
-  const recordStats=window.reelStripRecordStats={kind:'フィルム',startedAt:Date.now(),len,ticks:0,last:null,sum:0,max:0,drawMax:0,gaps:[]};
   const stream=canvas.captureStream(30);
   let raf,onAbort;
   try{
