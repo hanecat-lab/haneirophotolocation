@@ -6943,6 +6943,9 @@ const VLOG_BUILD_LABEL='12/11-3';
 // 観測用: URL に ?zoomdiag=1 を付けると、プレビューの左上に拡大まわりの状態を出す。
 const ZOOM_DIAG=(()=>{try{return new URLSearchParams(location.search).get('zoomdiag')==='1';}catch{return false;}})();
 const EXPORT_FRAME_ENGINE=(()=>{try{return new URLSearchParams(location.search).get('exportengine')!=='realtime';}catch{return true;}})();
+// 比べる用: ?seekpad=1（PuyoReel の中では PuyoReel の URL に付けてもよい）で、1コマずつの書き出しで素材を読む位置を0.002秒後ろにする。
+// コマの境目ちょうどを読むと1つ前のコマが出る端末があるかを確かめるため。既定は今までどおり（0秒）。
+const EXPORT_SEEK_PAD=(()=>{try{const on=search=>new URLSearchParams(search).get('seekpad')==='1';return on(location.search)||(window.parent!==window&&on(window.parent.location.search))?0.002:0;}catch{return 0;}})();
 // 書き出しの新方式（WebCodecs で1コマずつエンコード）の可否を実機で決めるため、使える機能を調べて診断に出す。
 const VLOG_CODEC_PROBE={done:false};
 (async()=>{
@@ -8078,7 +8081,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2026-12-18-x';
+const REEL_STUDIO_BUILD='2026-12-18-y';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -18123,14 +18126,39 @@ function App(){
         const seekTimes=[];
         // 速さの内訳を測る（書き出しの動きは変えない）。
         const speedTimes={draw:[],frameCreate:[],encodeCall:[],encodeQueueWait:[]};
-        const settleVideo=(video,time)=>new Promise(resolve=>{
-          if(!video.seeking && Math.abs(video.currentTime-time)<0.0005 && video.readyState>=2){ resolve(false); return; }
-          let done=false;
-          const finish=()=>{ if(done) return; done=true; clearTimeout(timer); video.removeEventListener('seeked',onSeeked); resolve(true); };
+        // 素材から実際に読めたコマの記録（診断用・書き出しの動きは変えない）。読もうとした時刻と、
+        // 出たコマの時刻（requestVideoFrameCallback の mediaTime）を比べ、前のコマと同じコマ・飛んだコマを数える。
+        const landing=job.stats.seekLanding={seekPad:EXPORT_SEEK_PAD,frames:0,measured:0,noSeek:0,unmeasured:0,sameAsPrev:0,skipped:0,
+          wantMinusShownMs:{ahead:0,'0-5':0,'5-30':0,'30+':0},samples:[]};
+        const landingPrev=new Map();
+        const noteLanding=(clipId,index,want,mediaTime,seeked)=>{
+          landing.frames++;
+          const prev=landingPrev.get(clipId);
+          if(!seeked || typeof mediaTime!=='number'){
+            landing[seeked?'unmeasured':'noSeek']++;
+            landingPrev.set(clipId,seeked?null:(prev?{index,mediaTime:prev.mediaTime}:null));
+            return;
+          }
+          landing.measured++;
+          const diff=(want-mediaTime)*1000;
+          landing.wantMinusShownMs[diff<-1?'ahead':diff<5?'0-5':diff<30?'5-30':'30+']++;
+          let kind=null;
+          if(prev && prev.index===index-1){
+            if(Math.abs(mediaTime-prev.mediaTime)<0.0005){ landing.sameAsPrev++; kind='same'; }
+            else if(mediaTime-prev.mediaTime>1.5/exportFps){ landing.skipped++; kind='skip'; }
+          }
+          if(kind && landing.samples.length<12) landing.samples.push({frame:index,kind,want:+want.toFixed(4),shown:+mediaTime.toFixed(4),prevShown:+prev.mediaTime.toFixed(4)});
+          landingPrev.set(clipId,{index,mediaTime});
+        };
+        const settleVideo=(video,time,note)=>new Promise(resolve=>{
+          const tell=(mediaTime,seeked)=>{ try{ note?.(mediaTime,seeked); }catch{} };
+          if(!video.seeking && Math.abs(video.currentTime-time)<0.0005 && video.readyState>=2){ tell(null,false); resolve(false); return; }
+          let done=false,landed=null;
+          const finish=()=>{ if(done) return; done=true; clearTimeout(timer); video.removeEventListener('seeked',onSeeked); tell(landed,true); resolve(true); };
           const onSeeked=()=>{
             if(typeof video.requestVideoFrameCallback==='function'){
               const fallback=setTimeout(finish,120);
-              try{ video.requestVideoFrameCallback(()=>{ clearTimeout(fallback); finish(); }); }catch{ clearTimeout(fallback); finish(); }
+              try{ video.requestVideoFrameCallback((now,meta)=>{ clearTimeout(fallback); landed=meta?.mediaTime; finish(); }); }catch{ clearTimeout(fallback); finish(); }
             }else finish();
           };
           const timer=setTimeout(finish,3000);
@@ -18190,7 +18218,8 @@ function App(){
             if(!video) return null;
             if(!video.paused) try{ video.pause(); }catch{}
             const time=(clip.trimStart||0)+Math.max(0,t-clip.timelineStart)*vlogClipSourceRate(clip);
-            return settleVideo(video,Math.min(Math.max(0,(video.duration||Infinity)-0.001),time));
+            const end=Math.max(0,(video.duration||Infinity)-0.001);
+            return settleVideo(video,Math.min(end,time+EXPORT_SEEK_PAD),(mediaTime,seeked)=>noteLanding(clip.id,index,Math.min(end,time),mediaTime,seeked));
           }));
           seekTimes.push(performance.now()-seekStart);
           if(index===0){
