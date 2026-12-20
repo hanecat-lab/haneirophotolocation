@@ -1572,7 +1572,7 @@ body:has(#s-cull.cc-photo-focus.cc-focus-zoomed) .cc-focus-zoom-nav { display: i
       <div class="actions"><button id="saveResultBtn" class="primary" type="button">結果をJSON保存</button><button id="importResultBtn" type="button">結果を読み込む</button></div>
       <div id="resultReport" class="source-note" role="status"></div>
     </div>
-    <div class="export-section"><b>選んだ写真を書き出す</b><p>選択時にブラウザが受け取ったファイルを、再圧縮せずZIPにまとめます。原本の画質を超える書き出しはできません。</p>
+    <div class="export-section"><b>選んだ写真を書き出す</b><p>選択時にブラウザが受け取ったファイルを、再圧縮せずZIPにまとめます。パソコンでは、ZIPにせずフォルダへ直接コピーすることもできます。原本の画質を超える書き出しはできません。</p>
       <fieldset id="exportTimeScopeOptions" class="export-time-scope" hidden><legend>写真の保存対象</legend><label><input type="radio" name="exportTimeScope" value="current" checked> この時間帯の写真</label><label><input type="radio" name="exportTimeScope" value="all"> 読み込んだ全写真</label></fieldset>
       <label><input id="exportHeld" type="checkbox"> 保留も含める</label>
       <label><input id="exportUnreviewed" type="checkbox"> 未確認も含める</label>
@@ -5106,6 +5106,7 @@ function refreshExportFiles(){
   $('exportFileSummary').textContent=fs.length+'ファイル・'+fmtBytes(fs.reduce((s,x)=>s+x.f.file.size,0))+'。大きなセットは約100MBまたは200ファイルごとに分けます。';
   $('zipBatches').textContent='';
   batches.forEach((batch,i)=>{const button=document.createElement('button');button.type='button';button.className='primary';button.textContent=batches.length===1?'採用写真のZIPを作る':'ZIP '+(i+1)+' / '+batches.length+' を作る';button.onclick=()=>makeExportZip(batch,i,batches.length);$('zipBatches').appendChild(button);});
+  if(fs.length&&'showDirectoryPicker' in window){const button=document.createElement('button');button.type='button';button.textContent='フォルダへ書き出す（圧縮なし）';button.title='ZIPにせず、選んだフォルダへ撮影日ごとにコピーします';button.onclick=()=>exportToFolder(fs);$('zipBatches').appendChild(button);}
   if(!fs.length)$('exportFileSummary').textContent='採用した写真がありません。「残す」で採用するか、保留・未確認を含めてください。';
 }
 $('exportHeld').onchange=refreshExportFiles;$('exportUnreviewed').onchange=refreshExportFiles;
@@ -5165,6 +5166,38 @@ async function makeExportZip(batch,index,count){
     $('zipShare').hidden=!shareable;
   }catch(e){releaseZipAfterFailure();$('zipStatus').textContent='書き出せませんでした: '+(e.message||e)+'。枚数を減らして選び直すか、JSONで結果を保存してください。';}
   finally{zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;}
+}
+// 2026-12-20: PC only. Copy the same files as the ZIP into <folder>/<date>/ without compression; originals stay as they are.
+async function exportToFolder(entries){
+  if(zipBuilding||!entries.length)return;
+  let root;
+  try{root=await pickDirectoryWithId('cardcull-export','readwrite');}
+  catch(e){if(e.name!=='AbortError')$('zipStatus').textContent='フォルダを開けませんでした: '+(e.message||e);return;}
+  releaseZip();zipBuilding=true;
+  for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=true;
+  $('exportBack').disabled=true;$('exportHeld').disabled=true;$('exportUnreviewed').disabled=true;
+  document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=true);
+  const res={copied:0,skipped:0,renamed:0,failed:[]};let bytes=0;
+  try{
+    for(let i=0;i<entries.length;i++){
+      const {g,f}=entries[i],file=f.file;
+      $('zipStatus').textContent=(i+1)+' / '+entries.length+'ファイル・'+fmtBytes(bytes)+'コピー済み　'+f.name;
+      try{
+        const dir=await root.getDirectoryHandle(g.date,{create:true});
+        let base=f.name.replace(/[\\/\u0000-\u001f]/g,'_');if(!base||base==='.'||base==='..')base='photo';
+        const dot=base.lastIndexOf('.'),stem=dot>0?base.slice(0,dot):base,ext=dot>0?base.slice(dot):'';
+        let name=base,n=1,same=false,old;
+        while((old=await exists(dir,name))){if(old.size===file.size){same=true;break;}name=stem+'_'+(n++)+ext;}
+        if(same){res.skipped++;continue;}
+        const handle=await dir.getFileHandle(name,{create:true});let w,ok=false;
+        try{w=await handle.createWritable();for(let pos=0;pos<file.size;pos+=1024*1024)await w.write(await file.slice(pos,pos+1024*1024).arrayBuffer());await w.close();
+          if((await handle.getFile()).size!==file.size)throw new Error('コピー後のサイズが一致しません');ok=true;}
+        finally{if(!ok){try{await w?.abort();}catch(e){}try{await dir.removeEntry(name);}catch(e){}}}
+        res.copied++;if(name!==base)res.renamed++;bytes+=file.size;
+      }catch(e){res.failed.push(f.name+'（'+(e.message||e)+'）');}
+    }
+    $('zipStatus').textContent=root.name+' へ '+res.copied+'ファイル（'+fmtBytes(bytes)+'）をコピーしました。'+(res.skipped?'同名・同サイズで既にある '+res.skipped+'ファイルは飛ばしました。':'')+(res.renamed?'名前が重なった '+res.renamed+'ファイルは番号を付けました。':'')+(res.failed.length?'失敗 '+res.failed.length+'件: '+res.failed.slice(0,5).join('、')+(res.failed.length>5?' ほか':''):'');
+  }finally{zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;}
 }
 function releaseZipAfterFailure(){if(zipURL)URL.revokeObjectURL(zipURL);zipURL=null;zipBlob=null;$('zipReady').hidden=true;}
 $('zipDiscard').onclick=releaseZip;
