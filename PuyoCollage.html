@@ -2739,13 +2739,10 @@ function downscale(dataUrl,maxEdge=1600){
 // 長辺を 1600 -> 1400 -> 1200 と下げる。1200px・0.72が下限で、それでも
 // 超えたらそれ以上は落とさずに受け入れる（二重圧縮で画質を捨てない）。
 // 元がJPEGで既に小さく(約380KB以下・長辺1600以下)なら再圧縮せず原画のまま保存する。
-// 観測用: JPEG に圧縮した回数（PuyoReel の診断で写真ごとの回数を出す）。
-let trayEncodeCount=0;
-// 観測用: PuyoReel の写真の仕上げの間だけ、段階ごとの時間を足す（展開・軽い形式化・縮小・圧縮・データ化）。
-let trayTimes=null;
-const trayTime=(key,start)=>{if(trayTimes) trayTimes[key]+=performance.now()-start;};
+// 観測用: PuyoReel の写真の仕上げでは、写真ごとの記録（times）に段階ごとの時間と圧縮した回数を足す。
+// 何枚かを同時に仕上げるので、記録は共有せず写真ごとに渡す。
+const trayTime=(times,key,start)=>{if(times) times[key]+=performance.now()-start;};
 function _trayCanvasToBlob(c,q){
-  trayEncodeCount++;
   return new Promise(res=>{
     try{
       if(c.toBlob){ c.toBlob(b=>res(b),'image/jpeg',q); return; }
@@ -2759,7 +2756,7 @@ function _trayBlobToDataUrl(blob){
 function _trayFileToDataUrl(file){
   return new Promise((resolve,reject)=>{ const r=new FileReader(); r.onload=()=>resolve(r.result); r.onerror=reject; r.readAsDataURL(file); });
 }
-async function _trayCompressWithDraw(drawFn,origW,origH){
+async function _trayCompressWithDraw(drawFn,origW,origH,times=null){
   const TARGET=400*1024;
   let edge=1600, quality=0.88, lastBlob=null, lastW=origW, lastH=origH;
   // 同じ寸法の再圧縮では描画済みの画素を使う。
@@ -2777,11 +2774,12 @@ async function _trayCompressWithDraw(drawFn,origW,origH){
         try{ x.imageSmoothingEnabled=true; x.imageSmoothingQuality='high'; }catch(e){}
         const drawStart=performance.now();
         try{ drawFn(x,w,h); }catch(e){ return null; }
-        trayTime('draw',drawStart);
+        trayTime(times,'draw',drawStart);
       }
       const encodeStart=performance.now();
       const blob=await _trayCanvasToBlob(c,quality);
-      trayTime('encode',encodeStart);
+      trayTime(times,'encode',encodeStart);
+      if(times) times.encodes++;
       if(!blob) return null;
       lastBlob=blob;
       if(blob.size<=TARGET) break;
@@ -2793,25 +2791,25 @@ async function _trayCompressWithDraw(drawFn,origW,origH){
   if(!lastBlob) return null;
   const dataStart=performance.now();
   const src=await _trayBlobToDataUrl(lastBlob);
-  trayTime('dataUrl',dataStart);
+  trayTime(times,'dataUrl',dataStart);
   return {src:src, sizeKB:lastBlob.size/1024, w:lastW, h:lastH};
 }
-async function compressTrayFile(file,forReel=false,onDecoded){
+async function compressTrayFile(file,forReel=false,onDecoded,times=null){
   const origKB=(file&&file.size?file.size:0)/1024;
   // 1) createImageBitmap 経路（EXIFの向きも正しく扱える）
   try{
     if(typeof createImageBitmap==='function'){
       const decodeStart=performance.now();
       const bmp=await createImageBitmap(file,{imageOrientation:'from-image'});
-      trayTime('decode',decodeStart);
+      trayTime(times,'decode',decodeStart);
       try{
         const ow=bmp.width, oh=bmp.height;
         onDecoded?.(bmp);
         if(forReel){
           try{
             const bitmapStart=performance.now();
-            const image=await makeReelBitmap(bmp);
-            trayTime('bitmap',bitmapStart);
+            const image=await makeReelBitmap(bmp,times);
+            trayTime(times,'bitmap',bitmapStart);
             if(image) return {image};
           }catch{} // Reuse the decoded source for the compressed fallback.
         }
@@ -2819,10 +2817,10 @@ async function compressTrayFile(file,forReel=false,onDecoded){
         if(file.type==='image/jpeg' && file.size<=380*1024 && Math.max(ow,oh)<=1600){
           const keptStart=performance.now();
           const origUrl=await _trayFileToDataUrl(file);
-          trayTime('dataUrl',keptStart);
+          trayTime(times,'dataUrl',keptStart);
           return {src:origUrl, sizeKB:origKB, w:ow, h:oh, kept:true};
         }
-        const out=await _trayCompressWithDraw((x,w,h)=>{ x.drawImage(bmp,0,0,w,h); }, ow, oh);
+        const out=await _trayCompressWithDraw((x,w,h)=>{ x.drawImage(bmp,0,0,w,h); }, ow, oh, times);
         if(out) return {src:out.src, sizeKB:out.sizeKB, w:out.w, h:out.h, kept:false};
       }finally{ try{ bmp.close(); }catch(e){} }
     }
@@ -4358,15 +4356,14 @@ let reelBitmapPixels=0;
 const reelPhotoStats=[];
 // 観測用: 渡された File の物ごとの番号（同じ名前でも別の File か、同じ File の読み直しかを分ける）。
 const reelFileIds=new WeakMap();let reelFileNext=0;
-let reelBitmapResult='none';
-async function makeReelBitmap(source){
+async function makeReelBitmap(source,times=null){
   // Bound non-evictable storage. For larger selections the existing compressed
   // format lets the browser discard decoded pixels under memory pressure.
   const scale=Math.min(1,1600/Math.max(source.width,source.height));
   const w=Math.max(1,Math.round(source.width*scale));
   const h=Math.max(1,Math.round(source.height*scale));
-  if(reelBitmapPixels+w*h>16*1024*1024){reelBitmapResult='budget';return null;}
-  reelBitmapResult='error';
+  if(reelBitmapPixels+w*h>16*1024*1024){if(times) times.bitmapResult='budget';return null;}
+  if(times) times.bitmapResult='error';
   const canvas=document.createElement('canvas');
   canvas.width=w;canvas.height=h;
   reelBitmapPixels+=w*h;
@@ -4377,22 +4374,25 @@ async function makeReelBitmap(source){
     ctx.imageSmoothingQuality='high';
     ctx.drawImage(source,0,0,w,h);
     const bitmap=await createImageBitmap(canvas);
-    reelBitmapResult='ok';
+    if(times) times.bitmapResult='ok';
     return bitmap;
   }catch(error){
     reelBitmapPixels-=w*h;
     throw error;
   }finally{canvas.width=canvas.height=0;}
 }
+// 写真の仕上げを同時に進める枚数。重さの大半は元の写真の展開（ブラウザが裏で進める）なので、
+// メモリ 8GB 以上・CPU 8 以上を報告する端末では4枚まで同時に進める。それ以外（メモリを報告しない
+// iPhone の Safari を含む）は1枚ずつ。2026-12-16 に iPhone の枠付きスライドショーで3枚同時を試した
+// ときは縮まなかった（表側の処理が中心だったため）。
+const REEL_PHOTO_PARALLEL=navigator.deviceMemory>=8 && navigator.hardwareConcurrency>=8 ? 4 : 1;
 async function readReelPhoto(file){
-  const start=performance.now(),encodes=trayEncodeCount;
-  reelBitmapResult='none';
-  trayTimes={decode:0,bitmap:0,draw:0,encode:0,dataUrl:0};
-  let photo;
-  try{photo=await compressTrayFile(file,true);}finally{var times=trayTimes;trayTimes=null;}
+  const start=performance.now();
+  const times={decode:0,bitmap:0,draw:0,encode:0,dataUrl:0,encodes:0,bitmapResult:'none'};
+  const photo=await compressTrayFile(file,true,undefined,times);
   if(!reelFileIds.has(file)) reelFileIds.set(file,++reelFileNext);
-  const stat={wall:Date.now(),name:file.name,obj:reelFileIds.get(file),route:photo?.image?'bitmap':photo?.kept?'kept':'jpeg',reason:reelBitmapResult,
-    encodes:trayEncodeCount-encodes,kb:photo?.sizeKB??null,ms:0,decodeMs:0,times};
+  const stat={wall:Date.now(),name:file.name,obj:reelFileIds.get(file),route:photo?.image?'bitmap':photo?.kept?'kept':'jpeg',reason:times.bitmapResult,
+    encodes:times.encodes,kb:photo?.sizeKB??null,ms:0,decodeMs:0,times,parallel:REEL_PHOTO_PARALLEL};
   reelPhotoStats.push(stat);
   if(reelPhotoStats.length>200) reelPhotoStats.shift();
   if(photo?.image){stat.ms=performance.now()-start;return photo.image;}
@@ -4410,6 +4410,21 @@ async function buildReelPhotoPlan(files,columns,photoIds,onProgress,cachedImages
   let layout=puyoAreas(columns);
   const images=new Map();
   const names=new Map();
+  // 余裕のある端末では、まだ仕上げていない写真を先に何枚か同時に仕上げ始める。順番と結果の受け取りは下の繰り返しのまま。
+  // 失敗した写真は控えから外し、下の繰り返しでもう一度読んで、そこで失敗を知らせる。
+  if(REEL_PHOTO_PARALLEL>1){
+    const todo=files.filter((file,index)=>!cachedImages?.get(photoIds[index]) && !reelPhotos.has(file));
+    let next=0;
+    await Promise.all(Array.from({length:Math.min(REEL_PHOTO_PARALLEL,todo.length)},async()=>{
+      while(next<todo.length){
+        const file=todo[next++];
+        if(reelPhotos.has(file)) continue;
+        const job=readReelPhoto(file);
+        reelPhotos.set(file,job);
+        try{await job;}catch{reelPhotos.delete(file);}
+      }
+    }));
+  }
   for(const [index,file] of files.entries()){
     const id=photoIds[index];
     let image=cachedImages?.get(id);
@@ -5104,7 +5119,7 @@ async function prepareReelFilmStrip(files,{interval=1.6,dwell=.8,shape='peek',pu
     record:(positions,onProgress,signal,weaveAt)=>recordReelFilmStrip({...plan,reelPositions:positions,reelWeaveAt:weaveAt},len,onProgress,signal)
   };
 }
-if(reelMode){window.prepareReelFilmStrip=prepareReelFilmStrip;window.reelCollageBuild='2026-12-20-e';window.reelStripStats=filmStripStats;window.reelPhotoStats=reelPhotoStats;}
+if(reelMode){window.prepareReelFilmStrip=prepareReelFilmStrip;window.reelCollageBuild='2026-12-20-f';window.reelStripStats=filmStripStats;window.reelPhotoStats=reelPhotoStats;}
 async function recordReelFilmStrip(plan,len,onProgress,signal){
   const canvas=document.createElement('canvas');
   canvas.width=720;
