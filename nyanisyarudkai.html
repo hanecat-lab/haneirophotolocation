@@ -5244,6 +5244,15 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
             <small>速いタイムだけベストを更新します。ゴーストは含みません。過去のコース・走行ルールの記録も保管します。</small>
             <small id="timeTransferStatus" role="status" aria-live="polite">別の端末でも、このJSONファイルを読み込んで引き継げます。</small>
           </div>
+          <div id="backupSettings" class="animationSettings" role="group" aria-labelledby="backupTitle">
+            <span id="backupTitle" class="cameraSettingsTitle">すべての記録のバックアップ</span>
+            <small>タイム・ゴースト(自分と友達)・ミッション・鈴・ノーミス・猫・設定を、1つのファイルにまとめます。</small>
+            <button id="btnBackupExport" type="button">すべてをバックアップする</button>
+            <button id="btnBackupImport" type="button">バックアップから復元する</button>
+            <input id="backupImportFile" type="file" accept=".json,application/json" hidden>
+            <small>復元すると、今の記録はバックアップの時の状態に置き換わります(足し合わせません)。</small>
+            <small id="backupStatus" role="status" aria-live="polite">機種変更の前などに書き出しておくと、別の端末でそのまま続きから遊べます。</small>
+          </div>
           <div id="animationSettings" class="animationSettings">
 <div id="cameraSettings" class="cameraSettings" role="group" aria-labelledby="cameraSettingsTitle" aria-describedby="cameraSettingHint">
  <span id="cameraSettingsTitle" class="cameraSettingsTitle">カメラ</span>
@@ -30633,6 +30642,90 @@ async function importTimeFile(file){
 document.getElementById('btnTimeExport').addEventListener('click',exportTimeFile);
 document.getElementById('btnTimeImport').addEventListener('click',()=>document.getElementById('timeImportFile').click());
 document.getElementById('timeImportFile').addEventListener('change',event=>{const file=event.target.files?.[0];event.target.value='';if(file)importTimeFile(file);});
+/* すべての記録のバックアップ：このアプリの localStorage と、ゴーストの保存場所(IndexedDB の runs・friends)を1つのJSONにまとめる。
+   ゴーストは中身をそのまま(型付き配列は型名と生のバイトをgzip+base64で)入れるので、復元しても1コマも変わらない。
+   復元は「置き換え」：バックアップにある鍵を書き、このアプリ専用の記録(nyanisyarudkai_)で、バックアップに無いものは消す。
+   ゴーストの保存場所は2つとも空にしてから入れ直す。途中で失敗したら localStorage を元に戻す。終わったらページを読み直して全部の設定を反映する */
+const BACKUP_FORMAT='nyanisyarud-backup',BACKUP_VERSION=1,BACKUP_FILE_MAX=200*1024*1024;
+const BACKUP_EXTRA_KEYS=new Set(['minimapMode','minimapArrow','irohaAssistMode','driveMode','chaseJudgeDetail','brakeFeedbackEnabled']);
+const BACKUP_TYPED={Float32Array,Float64Array,Int8Array,Int16Array,Int32Array,Uint8Array,Uint8ClampedArray,Uint16Array,Uint32Array};
+let backupBusy=false;
+function backupKey(key){return typeof key==='string'&&(key.startsWith('nyanisyarud')||key.startsWith('nekoD_')||key.startsWith('nextDrivingGuide:')||BACKUP_EXTRA_KEYS.has(key));}
+function backupStatus(text){const el=document.getElementById('backupStatus');if(el)el.textContent=text;}
+function setBackupBusy(value){backupBusy=value;document.getElementById('btnBackupExport').disabled=value;document.getElementById('btnBackupImport').disabled=value;}
+async function backupEncode(value){
+  if(ArrayBuffer.isView(value)&&!(value instanceof DataView)){
+    const name=value.constructor.name;if(!BACKUP_TYPED[name])throw new Error('backup type');
+    let bytes=new Uint8Array(value.buffer,value.byteOffset,value.byteLength),gz=false;
+    if(ghostCanGzip&&bytes.length>256){bytes=await ghostGzip(bytes,true);gz=true;}
+    return {$typed:name,gz,b64:bytesToBase64(bytes)};
+  }
+  if(Array.isArray(value)){const out=[];for(const v of value)out.push(await backupEncode(v));return out;}
+  if(value&&typeof value==='object'){const out={};for(const [k,v]of Object.entries(value))out[k]=await backupEncode(v);return out;}
+  return value;
+}
+async function backupDecode(value){
+  if(Array.isArray(value)){const out=[];for(const v of value)out.push(await backupDecode(v));return out;}
+  if(value&&typeof value==='object'){
+    if(typeof value.$typed==='string'){
+      const Type=BACKUP_TYPED[value.$typed];if(!Type||typeof value.b64!=='string')throw new Error('backup type');
+      let bytes=base64ToBytes(value.b64);if(value.gz){if(!ghostCanGzip)throw new Error('backup gzip');bytes=await ghostGzip(bytes,false);}
+      if(bytes.byteLength%Type.BYTES_PER_ELEMENT)throw new Error('backup size');
+      return new Type(bytes.buffer.slice(bytes.byteOffset,bytes.byteOffset+bytes.byteLength));
+    }
+    const out={};for(const [k,v]of Object.entries(value))out[k]=await backupDecode(v);return out;
+  }
+  return value;
+}
+function backupLocalSnapshot(){const out={};for(let i=0;i<localStorage.length;i++){const key=localStorage.key(i);if(backupKey(key))out[key]=localStorage.getItem(key);}return out;}
+async function collectBackup(){
+  const local=backupLocalSnapshot(),idb={};
+  for(const store of ['runs','friends'])idb[store]=await backupEncode(await ghostStoreAll(store));
+  return {format:BACKUP_FORMAT,version:BACKUP_VERSION,appVersion:APP_VERSION,handling:HANDLING_REVISION,exportedAt:Date.now(),local,idb};
+}
+async function exportBackupFile(){
+  if(backupBusy)return;setBackupBusy(true);backupStatus('バックアップを作成中…');
+  try{
+    const payload=await collectBackup(),keys=Object.keys(payload.local).length,runs=payload.idb.runs.length,friends=payload.idb.friends.length;
+    const date=new Date(),stamp=date.getFullYear()+'-'+String(date.getMonth()+1).padStart(2,'0')+'-'+String(date.getDate()).padStart(2,'0');
+    const file=new File([JSON.stringify(payload)],'nyanisyarud-backup-'+stamp+'.json',{type:'application/json'});
+    const done=`バックアップしました(記録と設定 ${keys}項目・自分のゴースト ${runs}本・友達 ${friends}人)。`;
+    if(navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file],title:'にゃにしゃるどのバックアップ'});backupStatus(done);return;}catch(error){if(error?.name==='AbortError'){backupStatus('バックアップをやめました。');return;}}}
+    const url=URL.createObjectURL(file),link=document.createElement('a');link.href=url;link.download=file.name;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),10000);backupStatus(done);
+  }catch(e){backupStatus('バックアップを作れませんでした。記録はそのままです。');}finally{setBackupBusy(false);}
+}
+async function restoreBackup(payload){
+  if(payload?.format!==BACKUP_FORMAT||payload.version!==BACKUP_VERSION||!payload.local||typeof payload.local!=='object'||Array.isArray(payload.local)||!payload.idb||!Array.isArray(payload.idb.runs)||!Array.isArray(payload.idb.friends))throw new Error('not a backup');
+  const local=Object.entries(payload.local).filter(([k,v])=>backupKey(k)&&typeof v==='string');
+  const runs=await backupDecode(payload.idb.runs),friends=await backupDecode(payload.idb.friends);
+  if(!runs.every(r=>r&&typeof r.key==='string')||!friends.every(f=>f&&typeof f.name==='string'))throw new Error('backup ghost');
+  const before=backupLocalSnapshot(),incoming=new Set(local.map(([k])=>k));
+  const restoreLocal=()=>{for(const key of Object.keys(backupLocalSnapshot()))if(!(key in before))try{localStorage.removeItem(key);}catch{}for(const [k,v]of Object.entries(before))try{localStorage.setItem(k,v);}catch{}};
+  try{
+    for(const [k,v]of local)localStorage.setItem(k,v);
+    for(const key of Object.keys(before))if(key.startsWith('nyanisyarudkai_')&&!incoming.has(key))localStorage.removeItem(key);
+    const db=await openGhostDB();
+    await new Promise((resolve,reject)=>{const tx=db.transaction(['runs','friends'],'readwrite'),r=tx.objectStore('runs'),f=tx.objectStore('friends');
+      r.clear();f.clear();for(const run of runs)r.put(run);for(const friend of friends)f.put(friend);
+      tx.oncomplete=()=>resolve();tx.onerror=tx.onabort=()=>reject(tx.error||new Error('ghost storage'));});
+  }catch(error){restoreLocal();throw error;}
+  return {keys:local.length,runs:runs.length,friends:friends.length};
+}
+async function importBackupFile(file){
+  if(backupBusy)return;
+  if(gameState==='racing'){backupStatus('走行中は復元できません。メニューに戻ってから復元してください。');return;}
+  setBackupBusy(true);backupStatus('バックアップを読み込み中…');
+  let payload;
+  try{if(!file||file.size>BACKUP_FILE_MAX)throw new Error('backup size');payload=JSON.parse(await file.text());if(payload?.format!==BACKUP_FORMAT)throw new Error('not a backup');}
+  catch(e){backupStatus('バックアップのファイルとして読めませんでした。');setBackupBusy(false);return;}
+  const when=Number.isFinite(payload.exportedAt)?new Date(payload.exportedAt).toLocaleString():'日時不明';
+  if(!confirm(`${when} のバックアップで、今の記録・ゴースト・設定をすべて置き換えます。よろしいですか？`)){backupStatus('復元をやめました。');setBackupBusy(false);return;}
+  try{const out=await restoreBackup(payload);backupStatus(`復元しました(記録と設定 ${out.keys}項目・自分のゴースト ${out.runs}本・友達 ${out.friends}人)。読み直します…`);setTimeout(()=>location.reload(),800);}
+  catch(e){backupStatus('復元できませんでした。今の記録はそのままです。');setBackupBusy(false);}
+}
+document.getElementById('btnBackupExport').addEventListener('click',exportBackupFile);
+document.getElementById('btnBackupImport').addEventListener('click',()=>document.getElementById('backupImportFile').click());
+document.getElementById('backupImportFile').addEventListener('change',event=>{const file=event.target.files?.[0];event.target.value='';if(file)importBackupFile(file);});
 
 async function exportGhostFile(){
   const name=cleanGhostName(document.getElementById('ghostShareName').value);
