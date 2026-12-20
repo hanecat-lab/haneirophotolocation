@@ -5507,6 +5507,33 @@ $('send').onclick=()=>{
 $('handoffClose').onclick=()=>$('handoffSheet').close();
 // コラージュの1画面ずつを、Vlog-Studio が描く動画の1コマ（フィルター込み）として JPEG（1080×1920）にする。共有メニューはタップの直後にしか開けないため、シートを開いたときに先に作っておく。
 let collageImages=null,collageImageJob=0;
+// 書き出した画像を1つのフォルダーにまとめる ZIP（無圧縮）。中のファイルは folder/ の下に入るので、開くと1つのフォルダーになる。
+const zipCrcTable=Array.from({length:256},(_,n)=>{for(let k=0;k<8;k++) n=n&1?0xedb88320^(n>>>1):n>>>1;return n>>>0;});
+async function collageZip(folder,files){
+  const encoder=new TextEncoder(),local=[],central=[];
+  let offset=0;
+  const now=new Date();
+  const time=(now.getHours()<<11)|(now.getMinutes()<<5)|(now.getSeconds()>>1);
+  const day=((now.getFullYear()-1980)<<9)|((now.getMonth()+1)<<5)|now.getDate();
+  for(const file of files){
+    const bytes=new Uint8Array(await file.arrayBuffer()),name=encoder.encode(folder+'/'+file.name);
+    let crc=0xffffffff;
+    for(let i=0;i<bytes.length;i++) crc=zipCrcTable[(crc^bytes[i])&255]^(crc>>>8);
+    crc=(crc^0xffffffff)>>>0;
+    const head=new Uint8Array(30),h=new DataView(head.buffer);
+    h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x800,true);h.setUint16(10,time,true);h.setUint16(12,day,true);
+    h.setUint32(14,crc,true);h.setUint32(18,bytes.length,true);h.setUint32(22,bytes.length,true);h.setUint16(26,name.length,true);
+    local.push(head,name,bytes);
+    const entry=new Uint8Array(46),c=new DataView(entry.buffer);
+    c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x800,true);c.setUint16(12,time,true);c.setUint16(14,day,true);
+    c.setUint32(16,crc,true);c.setUint32(20,bytes.length,true);c.setUint32(24,bytes.length,true);c.setUint16(28,name.length,true);c.setUint32(42,offset,true);
+    central.push(entry,name);
+    offset+=head.length+name.length+bytes.length;
+  }
+  const size=central.reduce((sum,part)=>sum+part.byteLength,0),end=new Uint8Array(22),e=new DataView(end.buffer);
+  e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,size,true);e.setUint32(16,offset,true);
+  return new File([...local,...central,end],folder+'.zip',{type:'application/zip'});
+}
 async function prepareCollageImages(){
   const job=++collageImageJob;
   const scenes=preview?.mode==='collage' ? (preview.stillScenes||[]).filter(scene=>scene.clipId!=null).sort((a,b)=>a.index-b.index) : [];
@@ -5528,39 +5555,65 @@ async function prepareCollageImages(){
       files.push(new File([image],`puyo-collage-${stamp}-${String(i+1).padStart(2,'0')}.jpg`,{type:'image/jpeg'}));
       note.textContent=`画像を用意しています… ${i+1} / ${scenes.length}`;
     }
-    collageImages=files;
-    button.textContent=`コラージュ ${files.length}枚を画像で保存`;
-    note.textContent='1画面ずつ、動画の1コマ（フィルター込み）を JPEG（1080×1920）で保存します。';
+    const folder='puyo-collage-'+stamp;
+    // 保存先フォルダーを選べないブラウザでは ZIP にまとめる。共有メニューはタップの直後にしか開けないため、ここで先に作る。
+    const zip='showDirectoryPicker' in window ? null : await collageZip(folder,files);
+    if(job!==collageImageJob) return;
+    collageImages={folder,files,zip};
+    button.textContent=`コラージュ ${files.length}枚をフォルダーに保存`;
+    note.textContent=zip
+      ? `1画面ずつ、動画の1コマ（フィルター込み）を JPEG（1080×1920）にして、ZIP 1つ（開くとフォルダー「${folder}」）で保存します。`
+      : `1画面ずつ、動画の1コマ（フィルター込み）を JPEG（1080×1920）にします。保存先を選ぶと、その中にフォルダー「${folder}」を作ってまとめて保存します。`;
     button.disabled=false;
   }catch(error){
     if(job===collageImageJob) note.textContent='画像を作れませんでした：'+(error?.message||error);
   }
 }
 $('collageSaveButton').onclick=async()=>{
-  const files=collageImages;
-  if(!files?.length) return;
+  const saving=collageImages;
+  if(!saving?.files.length) return;
+  const {folder,files,zip}=saving;
   const note=$('collageSaveNote');
+  // 保存先フォルダーを選べるブラウザ（PC の Chrome・Edge）: 選んだ場所に新しいフォルダーを作って書き込む。
+  if(!zip){
+    let parent;
+    try{parent=await window.showDirectoryPicker({id:'puyo-collage',mode:'readwrite'});}
+    catch(error){
+      if(error?.name!=='AbortError') note.textContent='保存先を開けませんでした：'+(error?.message||error);
+      return;
+    }
+    try{
+      const dir=await parent.getDirectoryHandle(folder,{create:true});
+      for(const [i,file] of files.entries()){
+        const writable=await (await dir.getFileHandle(file.name,{create:true})).createWritable();
+        await writable.write(file);
+        await writable.close();
+        note.textContent=`保存しています… ${i+1} / ${files.length}`;
+      }
+      note.textContent=`「${parent.name}」の中のフォルダー「${folder}」に ${files.length}枚を保存しました。`;
+    }catch(error){
+      note.textContent='保存できませんでした：'+(error?.message||error);
+    }
+    return;
+  }
   const mobile=/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.maxTouchPoints>1 && /Mac/i.test(navigator.platform)) ||
     matchMedia('(pointer: coarse)').matches;
-  if(mobile && navigator.share && navigator.canShare?.({files})){
+  if(mobile && navigator.share && navigator.canShare?.({files:[zip]})){
     try{
-      await navigator.share({files});
-      note.textContent='保存しました。「画像を保存」を選んだ場合は写真アプリに入っています。';
+      await navigator.share({files:[zip]});
+      note.textContent='共有メニューを閉じました。「ファイルに保存」を選んだ場合は、保存した ZIP を開くとフォルダーになります。';
     }catch(error){
       if(error?.name!=='AbortError') note.textContent='共有メニューを開けませんでした。もう一度押してください。';
     }
     return;
   }
-  for(const file of files){
-    const url=URL.createObjectURL(file);
-    const link=Object.assign(document.createElement('a'),{href:url,download:file.name});
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(()=>URL.revokeObjectURL(url),60000);
-    await new Promise(resolve=>setTimeout(resolve,300));
-  }
-  note.textContent=mobile ? '「ファイル」アプリの「ダウンロード」に保存しました（写真アプリには入りません）。' : 'ダウンロードに保存しました。';
+  const url=URL.createObjectURL(zip);
+  const link=Object.assign(document.createElement('a'),{href:url,download:zip.name});
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+  note.textContent=(mobile ? '「ファイル」アプリの「ダウンロード」に' : 'ダウンロードに')+`「${zip.name}」を保存しました。開くとフォルダーになります。`;
 };
 function leaveHandoff(exporting){
   try{localStorage.setItem(qualityPref,exportQuality);}catch{}
