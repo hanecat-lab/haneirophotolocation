@@ -4736,6 +4736,55 @@ function filmStripBlur(plan,time,W){
   return FILM_PULL.blurMax*Math.min(1,speed/(3/FILM_PULL.pull))*W/1080;
 }
 let filmStripLayer=null;
+// Gate edge (1080 basis): the picture fades into the frame line over about
+// 6px, the fade wanders gently along each edge (fixed per frame, like a filed
+// camera gate) and the corners are slightly rounded.
+const FILM_GATE={radius:8,depth:6,wander:.5,alpha:.85};
+// The four edge fades of one frame, drawn once per size and frame and kept.
+const filmGateEdges=new Map();
+function filmGateEdge(W,w,h,photoIndex){
+  const key=W+':'+w+':'+h+':'+photoIndex;
+  let e=filmGateEdges.get(key);
+  if(e) return e;
+  if(filmGateEdges.size>48) filmGateEdges.clear();
+  const G=FILM_GATE,u=W/1080,d=G.depth*u,dMax=Math.ceil(d*(1+G.wander))+1;
+  const step=Math.max(1,Math.round(2*u));
+  const ph=[1,2,3,4].map(i=>filmStripHash(photoIndex,60+i)*Math.PI*2);
+  const wander=(t,p)=>1+G.wander*(Math.sin(t*2*Math.PI/900+p)*.6+Math.sin(t*2*Math.PI/260+p*1.7)*.4);
+  const strip=(len,p,flip,vertical)=>{
+    const c=document.createElement('canvas');c.width=vertical?dMax:len;c.height=vertical?len:dMax;
+    const x=c.getContext('2d');
+    for(let i=0;i<len;i+=step){
+      const dd=d*wander(i/u,p),from=flip?dMax:0,to=flip?dMax-dd:dd;
+      const g=vertical?x.createLinearGradient(from,0,to,0):x.createLinearGradient(0,from,0,to);
+      g.addColorStop(0,`rgba(20,16,12,${G.alpha})`);g.addColorStop(1,'rgba(20,16,12,0)');
+      x.fillStyle=g;
+      if(vertical) x.fillRect(flip?dMax-dd:0,i,dd,step); else x.fillRect(i,flip?dMax-dd:0,step,dd);
+    }
+    return c;
+  };
+  e={dMax,top:strip(w,ph[0],false,false),bottom:strip(w,ph[1],true,false),left:strip(h,ph[2],false,true),right:strip(h,ph[3],true,true)};
+  filmGateEdges.set(key,e);
+  return e;
+}
+// The picture area of one frame: a rectangle with slightly rounded corners.
+function filmGatePath(c,x,y,w,h,W){
+  c.beginPath();
+  if(c.roundRect) c.roundRect(x,y,w,h,FILM_GATE.radius*W/1080); else c.rect(x,y,w,h);
+}
+// Refocus after each stop (1080 basis): right after the strip settles the
+// picture is about 4px soft and sharpens over 0.15 s, as the film settles in
+// the gate. Every stop, including the one the loop wraps into at 0 s.
+const FILM_FOCUS={px:4,dur:.15};
+function filmStripFocus(plan,time,W){
+  const P=FILM_PULL,interval=plan.interval,total=P.pre+P.pull+P.settle;
+  const hold=interval-total*Math.min(1,interval/total);
+  const dur=Math.min(FILM_FOCUS.dur,hold);
+  if(!(dur>0)) return 0;
+  const ft=Math.max(0,time||0),local=ft-Math.floor(ft/interval)*interval;
+  if(local>=dur) return 0;
+  return FILM_FOCUS.px*W/1080*Math.pow(1-local/dur,2);
+}
 // ?diag=1 の観測用: 直前に描いた帯の光漏れの数と行数。
 const filmStripStats={leaks:0,rows:0};
 function drawFilmStripFrame(ctx,W,H,plan,time){
@@ -4797,9 +4846,11 @@ function drawStripScene(ctx,W,H,plan,time,shift,blurPx=0){
   // strip never shows a gap at the edges.
   const margin=Math.ceil(W*.04);
   ctx.fillStyle=`rgb(${22+Math.round(14*leakWash)},${18+Math.round(8*leakWash)},${14+Math.round(2*leakWash)})`;ctx.fillRect(-margin,-margin,W+2*margin,H+2*margin);
-  // While the strip moves, the photos are drawn to a layer and blurred
-  // inside their frames; frame lines, holes and print stay sharp.
-  const blurOn=blurPx>=1;
+  // While the strip moves, and while it refocuses after a stop, the photos
+  // are drawn to a layer and blurred inside their frames; frame lines, holes
+  // and print stay sharp.
+  const focusPx=blurPx<1?filmStripFocus(plan,time,W):0;
+  const blurOn=blurPx>=1||focusPx>=.3;
   let pctx=ctx;
   if(blurOn){
     if(!filmStripLayer||filmStripLayer.width!==W||filmStripLayer.height!==H){
@@ -4819,8 +4870,11 @@ function drawStripScene(ctx,W,H,plan,time,shift,blurPx=0){
     if(image){
       shown.push(top);
       const pos=plan.reelPositions?.get?.(id)||{x:50,y:50,zoom:100};
-      pctx.save();pctx.beginPath();pctx.rect(frameX,top,frameW,frameH);pctx.clip();
+      pctx.save();filmGatePath(pctx,frameX,top,frameW,frameH,W);pctx.clip();
       drawCover(pctx,image,frameX,top,frameW,frameH,pos.x??50,pos.y??50,pos.zoom??100,0);
+      const edge=filmGateEdge(W,frameW,frameH,photoIndex);
+      pctx.drawImage(edge.top,frameX,top);pctx.drawImage(edge.bottom,frameX,top+frameH-edge.dMax);
+      pctx.drawImage(edge.left,frameX,top);pctx.drawImage(edge.right,frameX+frameW-edge.dMax,top);
       pctx.restore();
       if(baked&&bakedA>0){
         const bf=baked.profile.frames[photoIndex];
@@ -4830,7 +4884,7 @@ function drawStripScene(ctx,W,H,plan,time,shift,blurPx=0){
         const bb=Math.max(0,Math.min(255,baked.profile.color[2]-btemp*22));
         // Faint burns stay inside the picture, so the gaps between frames
         // stay black unless the main leak below actually falls on them.
-        pctx.save();pctx.beginPath();pctx.rect(frameX,top,frameW,frameH);pctx.clip();
+        pctx.save();filmGatePath(pctx,frameX,top,frameW,frameH,W);pctx.clip();
         pctx.globalCompositeOperation='screen';
         const burnAlpha=baked.profile.edgeBurn*bakedA*1.6;
         let burnGrad;
@@ -4862,7 +4916,15 @@ function drawStripScene(ctx,W,H,plan,time,shift,blurPx=0){
     for(const top of shown) ctx.rect(frameX,top,frameW,frameH);
     ctx.clip();ctx.setTransform(1,0,0,1,0,0);
     ctx.drawImage(filmStripLayer,0,0);
-    const n=Math.max(3,Math.min(9,Math.ceil(blurPx/2)+1));
+    if(focusPx>=.3){
+      // Defocus: the sharp layer averaged with copies on two rings around it.
+      let weight=1;
+      for(const [r,m] of [[focusPx,8],[focusPx/2,4]]) for(let i=0;i<m;i++){
+        const angle=2*Math.PI*(i+(m===4?.5:0))/m;
+        weight++;ctx.globalAlpha=1/weight;ctx.drawImage(filmStripLayer,Math.cos(angle)*r,Math.sin(angle)*r);
+      }
+    }
+    const n=focusPx>=.3?0:Math.max(3,Math.min(9,Math.ceil(blurPx/2)+1));
     for(let i=0,weight=1;i<n;i++){
       const dy=-blurPx/2+blurPx*i/(n-1);
       if(Math.abs(dy)<.01) continue;
@@ -5002,7 +5064,7 @@ async function prepareReelFilmStrip(files,{interval=1.6,dwell=.8,shape='peek',pu
     record:(positions,onProgress,signal,weaveAt)=>recordReelFilmStrip({...plan,reelPositions:positions,reelWeaveAt:weaveAt},len,onProgress,signal)
   };
 }
-if(reelMode){window.prepareReelFilmStrip=prepareReelFilmStrip;window.reelCollageBuild='2026-12-18-v';window.reelStripStats=filmStripStats;}
+if(reelMode){window.prepareReelFilmStrip=prepareReelFilmStrip;window.reelCollageBuild='2026-12-20-a';window.reelStripStats=filmStripStats;}
 async function recordReelFilmStrip(plan,len,onProgress,signal){
   const canvas=document.createElement('canvas');
   canvas.width=720;
