@@ -529,7 +529,7 @@ function ynFlowCard(p){
   G('ol',{className:'yn-flow-steps',children:YN_FLOW_STEPS.map((name,i)=>D('li',{'aria-current':(p.loaded&&!p.ready?-1:p.loaded?state.step:0)===i?'step':undefined,children:`${i+1} ${name}`},name))}),
   D('p',{className:'yn-flow-hint',role:'status',children:state.hint}),
   p.note&&D('p',{className:'yn-flow-note',role:'alert',children:p.note}),
-  p.loaded&&G('div',{className:`yn-flow-actions ${!p.ready?'yn-flow-actions-awaiting':''}`,children:[button(state.label,state.action,true,state.action==='none'||!!state.disabled,true),p.ready&&(state.action==='auto'?button('＋ 顔を追加（自分で囲む）','add',false,p.busy):state.saved?button('もう一度保存','save',false,p.busy):state.other==='review'?button('大きく確認','review',false,p.busy):state.other==='paint'?button('手描きで隠す','paint',false,p.busy):button(p.automaticReady?'自動で顔を探す':p.aiFailed?'顔を探すAIを読み込めませんでした':'自動で顔を探す · 準備中','auto',false,p.busy||!p.automaticReady))]}),
+  (p.loaded||p.busy)&&G('div',{className:`yn-flow-actions ${!p.ready?'yn-flow-actions-awaiting':''}`,children:[button(state.label,state.action,true,state.action==='none'||!!state.disabled,true),p.ready&&(state.action==='auto'?button('＋ 顔を追加（自分で囲む）','add',false,p.busy):state.saved?button('もう一度保存','save',false,p.busy):state.other==='review'?button('大きく確認','review',false,p.busy):state.other==='paint'?button('手描きで隠す','paint',false,p.busy):button(p.automaticReady?'自動で顔を探す':p.aiFailed?'顔を探すAIを読み込めませんでした':'自動で顔を探す · 準備中','auto',false,p.busy||!p.automaticReady))]}),
   !p.busy&&state.action!=='add'&&state.action!=='auto'&&state.action!=='reload'&&p.ready&&button('＋ 別の顔を追加','add'),
   p.faces.length>0&&G('div',{className:'yn-face-summary',children:[D('span',{children:`指定した顔：${p.faces.length}つ · 追従待ち：${p.pending.reduce((n,g)=>n+g.faces.length,0)}つ`}),button('顔の一覧を開く','list',false,p.busy)]}),
   p.selectedFace&&G('div',{className:'yn-selected-face',children:[p.selectedFace.face.thumbnail&&D('img',{src:p.selectedFace.face.thumbnail,alt:`選択中の顔${p.selectedFace.face.id}`}),D('span',{children:`選択中：顔${p.selectedFace.face.id} · 対象${p.selectedFace.group.id}`}),button('この場面の位置を直す','repair',false,p.busy)]}),
@@ -912,7 +912,7 @@ async function ynFrameAudio(MP4Box,url,duration,begin,log){
 }
 // A photo is edited as a 1-second still video (long side up to 1920) so that finding, drawing and tracking work unchanged; it is saved from the photo itself.
 const YN_PHOTO_AT=.51;
-async function ynPhotoToVideo(photo){
+async function ynPhotoToVideo(photo,job){
  if(typeof VideoEncoder!=='function'||typeof VideoFrame!=='function')throw Error('このブラウザでは写真を開けません。ブラウザかOSを新しくしてからお試しください。');
  let Muxer,ArrayBufferTarget;try{({Muxer,ArrayBufferTarget}=await import('https://esm.sh/mp4-muxer@5.1.3'))}catch{throw Error('写真を開く準備ができませんでした。通信を確かめて、もう一度選んでください。')}
  const scale=Math.min(1,1920/Math.max(photo.width,photo.height)),even=v=>Math.max(2,Math.round(v*scale/2)*2),W=even(photo.width),H=even(photo.height),fps=30,canvas=document.createElement('canvas');
@@ -921,8 +921,9 @@ async function ynPhotoToVideo(photo){
  if(!cfg)throw Error('このブラウザでは写真を開けません。');
  const target=new ArrayBufferTarget(),muxer=new Muxer({target,fastStart:'in-memory',video:{codec:cfg.mux,width:W,height:H,frameRate:fps}});let bad=null;
  const enc=new VideoEncoder({output:(chunk,meta)=>muxer.addVideoChunk(chunk,meta),error:e=>{bad=bad||e}});enc.configure(cfg.c);
- for(let i=0;i<fps&&!bad;i++){const frame=new VideoFrame(canvas,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});enc.encode(frame,{keyFrame:i%5===0});frame.close();while(enc.encodeQueueSize>4&&!bad)await new Promise(r=>setTimeout(r,4))}
- if(!bad)await enc.flush();if(bad)throw Error('写真を開く準備ができませんでした。');enc.close();muxer.finalize();return new Blob([target.buffer],{type:'video/mp4'});
+ job.close=()=>{try{enc.close()}catch{}};
+ for(let i=0;i<fps&&!bad&&!job.stopped;i++){const frame=new VideoFrame(canvas,{timestamp:Math.round(i*1e6/fps),duration:Math.round(1e6/fps)});enc.encode(frame,{keyFrame:i%5===0});frame.close();while(enc.encodeQueueSize>4&&!bad&&!job.stopped)await new Promise(r=>setTimeout(r,4))}
+ if(job.stopped)return null;if(!bad)await enc.flush();if(bad)throw Error('写真を開く準備ができませんでした。');enc.close();muxer.finalize();return new Blob([target.buffer],{type:'video/mp4'});
 }
 // True when the picture differs from the original somewhere under the mask. Where a canvas cannot be made (too large for the device) the composer hands back the original.
 function ynPhotoHidden(out,photo,mask){
@@ -2241,14 +2242,17 @@ E.useEffect(()=>{
 },[Ot,qn,ut,ynEdit]);
 // At most 12.6 million pixels: larger canvases can fail on phones.
 const ynOpenPhoto=async file=>{
- ynBusy.current=true;ynSetSingleBusy(true);ynSetFlowNote('写真を準備しています…');const url=URL.createObjectURL(file);let video=null,photo=null,note='';
+ ynBusy.current=true;ynCancel.current=false;ynSetSingleBusy(true);ynSetFlowNote('写真を準備しています…');const url=URL.createObjectURL(file);let video=null,photo=null,note='';
+ // Any step may never answer on a device; 中止 or 30 seconds ends the wait, so that the buttons come back.
+ const job={stopped:false,close:null},t0=performance.now();let timer=0;
+ const end=new Promise((_,reject)=>{timer=setInterval(()=>{if(ynCancel.current)reject(Error('写真の準備を中止しました。'));else if(performance.now()-t0>30000)reject(Error('写真の準備が終わらなかったため、止めました。もう一度選んでください。続くときは、ページを読み込み直すか、小さくした写真で試してください。'))},200)});end.catch(()=>{});
  try{
-  let img;try{img=await ynLoadImage(url)}catch{throw Error('この写真を開けませんでした。JPEGかPNGの写真を選んでください。')}
+  let img;try{img=await Promise.race([ynLoadImage(url),end])}catch(error){if(ynCancel.current||performance.now()-t0>30000)throw error;throw Error('この写真を開けませんでした。JPEGかPNGの写真を選んでください。')}
   const w=img.naturalWidth,h=img.naturalHeight,k=Math.min(1,Math.sqrt(12600000/(w*h)));photo=document.createElement('canvas');photo.width=Math.round(w*k);photo.height=Math.round(h*k);
   const ctx=photo.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,photo.width,photo.height);ctx.imageSmoothingQuality='high';ctx.drawImage(img,0,0,photo.width,photo.height);
   if(k<1)note=`大きな写真のため、${photo.width}×${photo.height}に縮めて開きました。`;
-  video=await ynPhotoToVideo(photo);
- }catch(error){note=error.message;video=null}finally{URL.revokeObjectURL(url);ynBusy.current=false;ynSetSingleBusy(false)}
+  video=await Promise.race([ynPhotoToVideo(photo,job),end]);
+ }catch(error){note=error.message;video=null}finally{clearInterval(timer);job.stopped=true;if(!video)job.close?.();URL.revokeObjectURL(url);ynBusy.current=false;ynSetSingleBusy(false)}
  if(video)ynTakeFile(file,video,photo);ynSetFlowNote(note);
 };
 const ynSavePhoto=async()=>{
