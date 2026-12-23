@@ -11,6 +11,7 @@
 | ファイル | できること | 元にした実装 | 使っているアプリ |
 |---|---|---|---|
 | `lib/export-mp4.js` | 描いたコマを1枚ずつエンコードして MP4（音つきも可）にする | `Vlog-Studio.html`（なめらか書き出し）、`bokasi.html`（`ynFrameExport`） | なし（新しいアプリ向け） |
+| `lib/opencv-4.9.0.js` | 画像の動きを追う（OpenCV 4.9.0 の配布物そのまま、約10MB） | `bokasi.html` に埋め込んでいたもの | `bokasi.html`（追従を始める時に読み込む） |
 
 ### lib/export-mp4.js
 
@@ -50,6 +51,7 @@ const {blob,stats}=await w.finish();
 | Event Flow（`./`・`index.html`・`event.html`・アイコン・manifest）、`Vlog-Studio.html`、`bokasi.html` | `event-flow-shell-v2`。? 以降は無視して1件 | まずネット。3秒で返らなければ保存してある版を出し、ネットの分は裏で受け取って保存する |
 | Vlog-Studio と bokasi が読み込む外部の部品（esm.sh・jsdelivr・Google Fonts・tailwind・storage.googleapis.com・tfhub.dev・kaggle） | `offline-cdn-v1` | 保存してある版を先に使う |
 | Google Fonts のフォント本体（fonts.gstatic.com） | `offline-cdn-v1` | 保存してある版を先に使う。iPhone では読み込んだページが分からないことがあるため、ページに関係なく保存する（ほかのアプリのフォントも入る） |
+| `lib/opencv-4.9.0.js`（bokasi の追従の部品） | `offline-cdn-v1` | 保存してある版を先に使う。bokasi を開いた後に裏で受け取る。版を変える時はファイル名も変える |
 | ほかのアプリのファイル | 保存しない | `sw.js` は関わらない |
 
 - `Vlog-Studio.html` と `bokasi.html` も `sw.js` を登録する（Event Flow を開いたことがない端末でも効くように）。
