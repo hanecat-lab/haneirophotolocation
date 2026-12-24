@@ -729,6 +729,7 @@ const MAP_BASES=[
   {id:'osm',  label:'海外', url:'https://tile.openstreetmap.org/{z}/{x}/{y}.png', max:19, by:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>'},
 ];
 const spotKey=r=>String(r.spotId||r.id);
+const isImported=fid=>String(fid||'').startsWith('import_'); // ほかの人から取り込んだフォルダー
 function MapView({th,records,folders,onOpenDay,inputSt,anim}){
   const box=useRef(null), map=useRef(null), tiles=useRef(null), pins=useRef(null), me=useRef(null), sizes=useRef(new Map()), lineMonth=useRef(null), lastSpot=useRef(null);
   const [ready,setReady]=useState(false), [failed,setFailed]=useState(false), [tileErr,setTileErr]=useState(false);
@@ -1137,7 +1138,12 @@ function App({persisted}){
   const [fx,setFx]       = useState(null);
   const [dayFx,setDayFx] = useState(null);
   useEffect(()=>{ lsSet('photo-loc-anim',anim?'on':'off'); if(!anim){setFx(null);setDayFx(null);} },[anim]);
-  useEffect(()=>{ if(!fx) return; const t=setTimeout(()=>setFx(null),3050); return ()=>clearTimeout(t); },[fx]);
+  useEffect(()=>{
+    if(!fx) return;
+    const end=()=>setFx(null), t=setTimeout(end,3050);
+    window.addEventListener('pointerdown',end); // 画面に触れたら待たずに片付け、補足の入力を始められるようにする
+    return ()=>{ clearTimeout(t); window.removeEventListener('pointerdown',end); };
+  },[fx]);
   useEffect(()=>{ if(!dayFx) return; const t=setTimeout(()=>setDayFx(null),620); return ()=>clearTimeout(t); },[dayFx]);
   function playRecordFx(rec,kind,count){
     if(!anim) return;
@@ -1158,7 +1164,9 @@ function App({persisted}){
         setView('record');
         setSelFolder(null);
         setSelDate(null);
+        setCard(null);
       }
+      if(weatherDay.current!==toYMD(new Date())) setWeather(null);
       lsSet(LS_KEY, Date.now());
     }
 
@@ -1256,34 +1264,31 @@ function App({persisted}){
     if(!d?.on) return;
     dragEnded.current=true; setTimeout(()=>{dragEnded.current=false;},50);
     setDragTab(null);
-    if(apply&&d.id&&d.id!==view){ setView(d.id);setLocErr(null);setOkMsg(null); }
+    if(apply&&d.id&&d.id!==view){ setView(d.id);setLocErr(null); }
     else placeMark.current(anim);
   }
 
   // record form
   const [memo,setMemo]         = useState('');
-  const [tgtFolder,setTgtFolder] = useState(()=>{
-    const saved = localStorage.getItem('photo-loc-last-folder');
-    return saved || null;
-  });
-  const setTgtFolderAndSave = (fid)=>{
-    setTgtFolder(fid);
-    if(fid) lsSet('photo-loc-last-folder', fid);
-  };
+  const [tgtFolder,setTgtFolder] = useState(null); // null=自動（近くの記録に合わせる）。選んだ時は次の1件だけに使う
+  const [card,setCard]           = useState(null); // 記録した直後の補足カード {id,raw,target,count,memo,undone}
   const [locating,setLocating] = useState(false);
   const [locErr,setLocErr]     = useState(null);
-  const [okMsg,setOkMsg]       = useState(null);
 
   // gps position for map preview
   const [gpsPos,setGpsPos] = useState(null);
 
   // weather
-  const [weather,setWeather] = useState(()=>localStorage.getItem('photo-loc-weather')||null);
+  // 天気は選んだ日のうちだけ引き継ぐ
+  const weatherDay = useRef(toYMD(new Date()));
+  const [weather,setWeather] = useState(()=>localStorage.getItem('photo-loc-weather-day')===weatherDay.current&&localStorage.getItem('photo-loc-weather')||null);
   const [showWeatherPicker,setShowWeatherPicker] = useState(false);
   const [editWeatherId,setEditWeatherId]         = useState(null); // record id being weather-edited
 
   // 
   useEffect(()=>{
+    weatherDay.current=toYMD(new Date());
+    lsSet('photo-loc-weather-day',weatherDay.current);
     if(weather) lsSet('photo-loc-weather',weather);
     else localStorage.removeItem('photo-loc-weather');
   },[weather]);
@@ -1304,7 +1309,6 @@ function App({persisted}){
   const [editingVisitCount,setEditingVisitCount] = useState(null);
   const [editingDateTime,setEditingDateTime]     = useState(null);
   const [showManualInput,setShowManualInput]     = useState(false);
-  const [nearbyModal,setNearbyModal]             = useState(null); // {lat,lng,place,records:[]}
   const [showAllFolderStats,setShowAllFolderStats] = useState(false);
   const [ownerFilter,setOwnerFilter]               = useState('all'); // 'all' | 'mine' | person name
   const [searchQuery,setSearchQuery]               = useState('');
@@ -1569,32 +1573,15 @@ function App({persisted}){
   }
 
   // record ops
-  const saveRecord = useCallback(()=>{
-    setLocating(true);setLocErr(null);setOkMsg(null);
+  function saveRecord(){
+    setLocating(true);setLocErr(null);
     if(!navigator.geolocation){setLocErr('このブラウザは位置情報に対応していません');setLocating(false);return;}
     navigator.geolocation.getCurrentPosition(
-      async pos=>{
+      pos=>{
         const now=new Date();
-        const fid=tgtFolder||folders[0]?.id||null;
-        if(fid) lsSet('photo-loc-last-folder', fid);
-        const lat=pos.coords.latitude, lng=pos.coords.longitude;
-
-        const rec={id:Date.now(),folderId:fid,date:toYMD(now),time:fmt(now),
-          lat,lng,accuracy:Math.round(pos.coords.accuracy),
-          memo:buildMemoWithWeather(memo.trim(),weather),weather,place:null,placePending:true,
-          visitCount:inputVisitCount>1?inputVisitCount:null};
-
-        // 100m以内の既存記録を検索
-        const nearby = records.filter(r=>distKm(lat,lng,r.lat,r.lng)*1000<=50);
-        if(nearby.length>0){
-          setNearbyModal({rec, nearby});
-          setGpsPos({lat,lng,acc:Math.round(pos.coords.accuracy)});
-          setLocating(false);
-          return;
-        }
-
-        setGpsPos({lat,lng,acc:Math.round(pos.coords.accuracy)});
-        commitRecord(rec);
+        const lat=pos.coords.latitude, lng=pos.coords.longitude, accuracy=Math.round(pos.coords.accuracy);
+        setGpsPos({lat,lng,acc:accuracy});
+        addRecordRef.current({date:toYMD(now),time:fmt(now),lat,lng,accuracy});
         setLocating(false);
       },
       err=>{
@@ -1603,23 +1590,135 @@ function App({persisted}){
       },
       {enableHighAccuracy:true,timeout:12000}
     );
-  },[memo,tgtFolder,folders,records,weather,inputVisitCount,anim]);
+  }
 
-  // 記録を1件加え、入力欄を元に戻す（通常・新しい場所・再訪・座標入力で共通）
-  function commitRecord(rec,revisit){
-    if(revisit) setRecords(p=>[rec,...p.map(r=>r.id===revisit.target.id?{...r,spotId:rec.spotId}:r)]);
-    else setRecords(p=>[rec,...p]);
-    setMemo('');setInputVisitCount(1);
+  // 位置と日時から記録を1件加え、補足カードを開く（現在地・座標入力で共通）。
+  // 50m以内に別の日の記録があれば再訪、500m以内に記録があればそのフォルダーを、先に選んでおく。
+  function addRecord(at){
+    const has=id=>folders.some(f=>f.id===id);
+    const near=records.filter(r=>!isImported(r.folderId))
+      .map(r=>({r,m:distKm(at.lat,at.lng,r.lat,r.lng)*1000})).filter(x=>x.m<=500).sort((a,b)=>a.m-b.m);
+    const same=near.filter(x=>x.m<=50), target=same[0]?.r||null;
+    const revisit=!!target&&!same.some(x=>x.r.date===at.date);
+    const folderId=has(tgtFolder)?tgtFolder:near.find(x=>has(x.r.folderId))?.r.folderId||baseFolder()?.id||null;
+    if(has(tgtFolder)) lsSet('photo-loc-last-folder',tgtFolder);
+    const today=toYMD(new Date()), w=weatherDay.current===today&&at.date===today?weather:null; // 過去の日時を入れた時は今日の天気を付けない
+    const raw={lat:at.lat,lng:at.lng,visitCount:inputVisitCount>1?inputVisitCount:null};
+    const c={id:Date.now(),raw,target,dist:same[0]&&Math.round(same[0].m),count:target?nextVisit(target):null,memo:memo.trim()};
+    const rec=asVisit({...at,id:c.id,folderId,memo:buildMemoWithWeather(c.memo,w),weather:w},c,revisit);
+    setRecords(p=>[rec,...linkSpot(p,c,revisit)]);
+    setCard(c);
+    setMemo('');setInputVisitCount(1);setTgtFolder(null);
     lsSet('photo-loc-last-record', Date.now());
     navigator.storage?.persist?.().catch(()=>{});
-    const fn=folders.find(f=>f.id===rec.folderId)?.name||'未分類';
-    setOkMsg(revisit?`🔄 再訪を記録しました（${rec.visitCount}回目） → ${fn}`:`📍 記録しました → ${fn}`);
     playRecordFx(rec,revisit?'revisit':'new',rec.visitCount);
+  }
+  const addRecordRef=useRef(null); addRecordRef.current=addRecord; // 現在地を待つ間に変えた入力も使う
+  // 近くに記録がない時のフォルダー（前に自分で選んだもの）
+  function baseFolder(){
+    const last=localStorage.getItem('photo-loc-last-folder');
+    return folders.find(f=>f.id===last)||folders.find(f=>!isImported(f.id))||folders[0];
+  }
+  // 記録を「再訪」または「別の場所」の形にする
+  function asVisit(r,c,revisit){
+    const {spotId,place,placePending,...rest}=r, t=c.target;
+    if(!revisit) return {...rest,...c.raw,place:null,placePending:true};
+    return {...rest,lat:t.lat,lng:t.lng,place:t.place||null,...(t.place?{}:{placePending:true}),spotId:t.spotId||t.id,visitCount:c.count};
+  }
+  function linkSpot(list,c,revisit){
+    return revisit?list.map(r=>r.id===c.target.id?{...r,spotId:r.spotId||r.id}:r):list;
+  }
+  // 補足カードからの変更
+  function editCard(fn){ setRecords(p=>p.map(r=>r.id===card.id?fn(r):r)); }
+  function setCardVisit(revisit){ setRecords(p=>linkSpot(p,card,revisit).map(r=>r.id===card.id?asVisit(r,card,revisit):r)); }
+  function setCardMemo(text){ setCard(c=>({...c,memo:text})); editCard(r=>({...r,memo:buildMemoWithWeather(text,r.weather)})); }
+  function setCardWeather(id){
+    const r=records.find(x=>x.id===card.id), w=r.weather===id?null:id;
+    editCard(x=>({...x,weather:w,memo:buildMemoWithWeather(x.memo,w)}));
+    if(r.date===toYMD(new Date())) setWeather(w); // 同じ日の次の記録にも使う
+  }
+  function setCardFolder(fid){ editCard(r=>({...r,folderId:fid})); lsSet('photo-loc-last-folder',fid); }
+  function undoCard(){ setCard({...card,undone:records.find(r=>r.id===card.id)}); deleteRecord(card.id); setFx(null); }
+  function redoCard(){ const r=card.undone; setRecords(p=>[r,...p]); setCard({...card,undone:null}); }
+  // 前に使った短いメモ。よく使う順、同じ回数なら新しい順
+  function memoChoices(){
+    const n=new Map();
+    records.forEach(r=>{
+      if(r.id===card?.id||isImported(r.folderId)) return;
+      const t=memoBody(r.memo).trim();
+      if(t&&t.length<=20&&!t.includes('\n')) n.set(t,(n.get(t)||0)+1);
+    });
+    return [...n].sort((a,b)=>b[1]-a[1]).slice(0,6).map(x=>x[0]);
+  }
+  // 最近使ったフォルダーを前に出す。選び直しても並びが動かないよう、この記録は数えない
+  function folderChoices(cur){
+    const ids=[...new Set([...records.filter(r=>r.id!==card.id).map(r=>r.folderId),...folders.map(f=>f.id)])];
+    const all=ids.map(id=>folders.find(f=>f.id===id)).filter(f=>f&&(f.id===cur||!isImported(f.id)));
+    const i=all.findIndex(f=>f.id===cur);
+    if(i>4) all.splice(4,0,all.splice(i,1)[0]);
+    return all;
   }
   // 同じ場所の記録のうち、いちばん大きい訪問回数の次
   function nextVisit(target){
     const key=spotKey(target);
     return Math.max(...records.filter(r=>spotKey(r)===key).map(r=>r.visitCount||1))+1;
+  }
+
+  function renderCard(){
+    const chip=on=>({background:on?th.accentBg:'none',border:`1px solid ${on?th.accent:th.cardBorder}`,borderRadius:18,
+      color:on?th.accent:th.text,padding:'8px 13px',fontSize:13,cursor:'pointer',fontFamily:'inherit',maxWidth:'100%',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'});
+    const box={borderRadius:12,background:th.cardBg,border:`1px solid ${th.accentBorder}`,padding:16,display:'flex',flexDirection:'column',gap:14};
+    const label=t=>h('div',{style:{fontSize:11,color:th.textSub,letterSpacing:2,marginBottom:8}},t);
+    const row={display:'flex',flexWrap:'wrap',gap:7};
+    if(card.undone) return h('div',{style:{...box,flexDirection:'row',alignItems:'center'}},
+      h('div',{style:{flex:1,fontSize:13,color:th.text}},'記録を取り消しました'),
+      h('button',{onClick:redoCard,style:chip(false)},'元に戻す'),
+      h('button',{onClick:()=>setCard(null),style:chip(true)},'閉じる'));
+    const r=records.find(x=>x.id===card.id);
+    if(!r) return null;
+    const revisit=!!card.target&&r.spotId!=null, fols=folderChoices(r.folderId), shown=fols.slice(0,5), rest=fols.slice(5), memos=memoChoices();
+    return h('div',{style:box,role:'group','aria-label':'記録の補足'},
+      h('div',{style:{display:'flex',alignItems:'center',gap:10}},
+        h('div',{role:'status',style:{flex:1,minWidth:0,fontSize:14,color:th.accent}},revisit?`🔄 再訪を記録しました（${r.visitCount}回目）`:'📍 記録しました',
+          h('div',{style:{fontSize:11,color:th.textSub,marginTop:3}},r.date+' '+r.time+(r.place?' · '+r.place:''))),
+        h('button',{onClick:()=>setCard(null),style:{...chip(true),flexShrink:0}},'完了')
+      ),
+      card.target&&h('div',null,
+        label(`${card.dist}m先に ${card.target.date} の記録があります`),
+        h('div',{style:row},
+          h('button',{onClick:()=>setCardVisit(true),'aria-pressed':revisit,style:chip(revisit)},`🔄 再訪（${card.count}回目）`),
+          h('button',{onClick:()=>setCardVisit(false),'aria-pressed':!revisit,style:chip(!revisit)},'📍 別の場所'))
+      ),
+      fols.length>0&&h('div',null,
+        label('フォルダー'),
+        h('div',{style:row},
+          shown.map(f=>h('button',{key:f.id,onClick:()=>setCardFolder(f.id),'aria-pressed':f.id===r.folderId,style:chip(f.id===r.folderId)},
+            h('span',{style:{display:'inline-block',width:8,height:8,borderRadius:4,background:f.color,marginRight:6}}),f.name)),
+          rest.length>0&&h('select',{'aria-label':'ほかのフォルダー',value:'',onChange:e=>setCardFolder(e.target.value),
+            style:{...chip(false),width:92,fontSize:16,padding:'5px 10px',appearance:'none'}},
+            h('option',{value:''},'ほか…'),rest.map(f=>h('option',{key:f.id,value:f.id},f.name))))
+      ),
+      h('div',null,
+        label('天気'),
+        h('div',{style:{display:'grid',gridTemplateColumns:'repeat(5,1fr)',gap:5}},
+          WEATHERS.map(w=>h('button',{key:w.id,onClick:()=>setCardWeather(w.id),'aria-pressed':r.weather===w.id,
+            style:{background:r.weather===w.id?th.accentBg:'none',border:`1px solid ${r.weather===w.id?th.accent:'transparent'}`,borderRadius:10,
+              padding:'5px 0',cursor:'pointer',fontFamily:'inherit',color:r.weather===w.id?th.accent:th.textSub,fontSize:10}},
+            h('div',{style:{fontSize:22,lineHeight:1.25}},w.icon),w.label)))
+      ),
+      h('div',null,
+        label('メモ'),
+        memos.length>0&&h('div',{style:{...row,marginBottom:9}},
+          memos.map(t=>{
+            const parts=card.memo.split('、').filter(Boolean), on=parts.includes(t);
+            return h('button',{key:t,'aria-pressed':on,style:chip(on),
+              onClick:()=>setCardMemo((on?parts.filter(x=>x!==t):[...parts,t]).join('、'))},t);
+          })),
+        h('textarea',{value:card.memo,onChange:e=>setCardMemo(e.target.value),rows:2,'aria-label':'メモ',
+          placeholder:'場所の名前や撮影メモ...',style:{...inputSt,resize:'none'}})
+      ),
+      h('button',{onClick:undoCard,style:{alignSelf:'flex-start',background:'none',border:'none',color:th.textSub,fontSize:12,padding:'6px 0',cursor:'pointer',fontFamily:'inherit',textDecoration:'underline'}},'この記録を取り消す')
+    );
   }
 
   function deleteRecord(id){ setRecords(p=>p.filter(r=>r.id!==id)); }
@@ -1686,7 +1785,7 @@ function App({persisted}){
   async function saveManualRecord(){
     const input = manualCoords.trim();
     if(!input) return;
-    setLocating(true); setLocErr(null); setOkMsg(null);
+    setLocating(true); setLocErr(null);
 
     const coords = parseCoords(input);
     if(!coords){
@@ -1695,13 +1794,9 @@ function App({persisted}){
     }
 
     const now = manualDateTime ? new Date(manualDateTime) : new Date();
-    const fid=tgtFolder||folders[0]?.id||null;
-    const rec={id:Date.now(),folderId:fid,date:toYMD(now),time:fmt(now),
-      lat:coords.lat,lng:coords.lng,accuracy:null,memo:buildMemoWithWeather(memo.trim(),weather),weather,place:null,placePending:true,
-      visitCount:inputVisitCount>1?inputVisitCount:null};
     setGpsPos({lat:coords.lat,lng:coords.lng,acc:null});
     setManualCoords(''); setManualDateTime(''); setShowManualInput(false);
-    commitRecord(rec);
+    addRecordRef.current({date:toYMD(now),time:fmt(now),lat:coords.lat,lng:coords.lng,accuracy:null});
     setLocating(false);
   }
 
@@ -2177,57 +2272,6 @@ function App({persisted}){
       )
     ),
 
-    // nearby records modal
-    nearbyModal && h(Modal,{title:'近くに記録があります',onClose:()=>setNearbyModal(null),th},
-      h('div',{style:{fontSize:12,color:th.text,marginBottom:12,lineHeight:1.7,opacity:0.8}},
-        '50m以内に',nearbyModal.nearby.length,'件の記録があります。',h('br'),
-        '新しく記録するか、同じ場所への再訪として記録しますか？'
-      ),
-      h('div',{style:{marginBottom:14,maxHeight:180,overflowY:'auto'}},
-        nearbyModal.nearby.slice(0,5).map(r=>{
-          const fol=folders.find(f=>f.id===r.folderId);
-          const dist=Math.round(distKm(nearbyModal.rec.lat,nearbyModal.rec.lng,r.lat,r.lng)*1000);
-          return h('div',{key:r.id,style:{padding:'8px 10px',borderRadius:8,
-            background:th.cardBg,border:`1px solid ${th.cardBorder}`,marginBottom:6}},
-            h('div',{style:{display:'flex',justifyContent:'space-between',alignItems:'center',gap:8}},
-              h('div',{style:{flex:1,minWidth:0}},
-                r.place&&h('div',{style:{fontSize:12,color:th.accent,fontWeight:500}},r.place),
-                h('div',{style:{fontSize:10,color:th.textMuted}},
-                  r.date+' · '+dist+'m先'+(r.visitCount?' · '+r.visitCount+'回目':''))
-              ),
-              fol&&h('span',{style:{fontSize:10,color:fol.color,background:fol.color+'22',
-                border:`1px solid ${fol.color}44`,borderRadius:4,padding:'1px 5px',flexShrink:0}},fol.name)
-            )
-          );
-        })
-      ),
-      h('div',{style:{display:'flex',flexDirection:'column',gap:8}},
-        h('button',{
-          onClick:()=>{
-            setGpsPos({lat:nearbyModal.rec.lat,lng:nearbyModal.rec.lng,acc:nearbyModal.rec.accuracy});
-            commitRecord(nearbyModal.rec);
-            setNearbyModal(null);
-          },
-          style:{background:th.accentBg,border:`1px solid ${th.accentBorder}`,borderRadius:10,
-            color:th.accent,padding:'12px',fontSize:14,cursor:'pointer',fontFamily:'inherit'}},
-          '📍 新しい場所として記録'
-        ),
-        h('button',{
-          onClick:()=>{
-            const target = nearbyModal.nearby[0];
-            const {placePending,...rec}=nearbyModal.rec;
-            commitRecord({...rec,folderId:target.folderId,lat:target.lat,lng:target.lng,
-              place:target.place||null,...(target.place?{}:{placePending:true}),
-              spotId:target.spotId||target.id,visitCount:nextVisit(target)},{target});
-            setNearbyModal(null);
-          },
-          style:{background:'none',border:`1px solid ${th.cardBorder}`,borderRadius:10,
-            color:th.textSub,padding:'12px',fontSize:14,cursor:'pointer',fontFamily:'inherit'}},
-          '🔄 同じ場所への再訪（'+nextVisit(nearbyModal.nearby[0])+'回目）'
-        )
-      )
-    ),
-
     // weather picker modal
     showWeatherPicker && h(Modal,{title:'天気を選択',onClose:()=>setShowWeatherPicker(false),th},
       h('div',{style:{display:'grid',gridTemplateColumns:'repeat(5,1fr)',gap:8,marginBottom:16}},
@@ -2353,7 +2397,7 @@ function App({persisted}){
       h('div',{ref:markRef,'aria-hidden':true,style:{position:'absolute',borderRadius:6,background:th.tabActive,opacity:0}}),
       [['folders','📁 フォルダー'],['search','🔍 探す'],['calendar','📅 カレンダー'],['map','🗺 地図'],['record','📍 記録']].map(([id,label])=>{
         const active = view===id;
-        return h('button',{key:id,'data-tab':id,'aria-current':active?'page':undefined,onClick:()=>{setView(id);setLocErr(null);setOkMsg(null);},style:{
+        return h('button',{key:id,'data-tab':id,'aria-current':active?'page':undefined,onClick:()=>{setView(id);setLocErr(null);},style:{
           flex:'1 1 auto',
           display:'flex',flexDirection:'column',alignItems:'center',gap:3,
           padding:'8px 0',
@@ -3244,24 +3288,23 @@ function App({persisted}){
           // error / success
           locErr&&h('div',{style:{width:'100%',padding:'8px 12px',borderRadius:8,
             background:'rgba(255,80,80,0.08)',border:'1px solid rgba(255,80,80,0.25)',
-            color:'#ff9090',fontSize:12,textAlign:'center'}},'⚠ '+locErr),
-          okMsg&&h('div',{style:{width:'100%',padding:'8px 12px',borderRadius:8,
-            background:th.accentBg,border:`1px solid ${th.accentBorder}`,
-            color:th.accent,fontSize:12,textAlign:'center'}},okMsg)
+            color:'#ff9090',fontSize:12,textAlign:'center'}},'⚠ '+locErr)
         ),
 
-        // --  --
-        h('div',{style:{borderRadius:12,background:th.cardBg,border:`1px solid ${th.cardBorder}`,
+        // 記録した直後は、入力欄の代わりに補足カードを出す
+        card ? renderCard() : h('div',{style:{borderRadius:12,background:th.cardBg,border:`1px solid ${th.cardBorder}`,
           padding:'16px',display:'flex',flexDirection:'column',gap:14}},
 
           // folder
           h('div',null,
             h('label',{style:{fontSize:11,color:th.textSub,letterSpacing:2,display:'block',marginBottom:8}},'保存先フォルダー'),
-            h('select',{value:tgtFolder||'',onChange:e=>setTgtFolderAndSave(e.target.value||null),
+            h('select',{value:tgtFolder||'',onChange:e=>setTgtFolder(e.target.value||null),
               style:{...inputSt,appearance:'none',cursor:'pointer'}},
-              folders.map(f=>h('option',{key:f.id,value:f.id},f.name)),
-              folders.length===0&&h('option',{value:''},'フォルダーなし')
-            )
+              h('option',{value:''},folders.length?'自動で選ぶ':'フォルダーなし'),
+              folders.map(f=>h('option',{key:f.id,value:f.id},f.name))
+            ),
+            !tgtFolder&&folders.length>0&&h('div',{style:{fontSize:11,color:th.textSub,marginTop:6,lineHeight:1.6}},
+              `近くの記録と同じフォルダー。なければ「${baseFolder().name}」`)
           ),
 
           // memo
