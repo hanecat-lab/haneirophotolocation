@@ -1031,6 +1031,7 @@ body.readonly-source #topbar.glass.compact > .topbar-row{flex-shrink:0 !importan
 .refine-tool-section + .refine-tool-section{border-top:1px solid var(--glass-b);padding-top:9px}
 .refine-tool-section h3{margin:0;color:var(--accent);font-size:.82rem}
 .refine-tool-section button{border-radius:14px;padding:8px 12px}
+.import-details-dialog details.refine-fold{display:block;margin:0}.refine-fold summary{color:var(--accent);font-size:.82rem;font-weight:700;min-height:44px;box-sizing:border-box;padding:13px 0}.refine-fold button{margin-bottom:6px}
 .refine-subtle button{background:transparent;min-height:40px;font-size:.85rem}
 .refine-tool-section.refine-end-section{margin-top:10px;border-top:2px solid rgba(240,163,90,.45)}.refine-end-section h3{color:#ffc58a}
 .refine-tool-section button.refine-end{border-color:rgba(240,163,90,.8);color:#ffd2a6;background:rgba(240,163,90,.08)}.refine-tool-section button.refine-end:hover{background:rgba(240,163,90,.16)}
@@ -5187,7 +5188,12 @@ function refreshExportFiles(){
   $('exportFileSummary').textContent=fs.length+'ファイル・'+fmtBytes(fs.reduce((s,x)=>s+x.f.file.size,0))+'。大きなセットは約100MBまたは200ファイルごとに分けます。';
   $('zipBatches').textContent='';
   batches.forEach((batch,i)=>{const button=document.createElement('button');button.type='button';button.className='primary';button.textContent=batches.length===1?'残した写真のZIPを作る':'ZIP '+(i+1)+' / '+batches.length+' を作る';button.onclick=()=>makeExportZip(batch,i,batches.length);$('zipBatches').appendChild(button);});
-  if(fs.length&&'showDirectoryPicker' in window){const button=document.createElement('button');button.type='button';button.textContent='フォルダへ書き出す（圧縮なし）';button.title='ZIPにせず、選んだフォルダへ撮影日ごとにコピーします';button.onclick=()=>exportToFolder(fs);$('zipBatches').appendChild(button);}
+  if(fs.length&&'showDirectoryPicker' in window){
+    const add=(label,title,root)=>{const button=document.createElement('button');button.type='button';button.textContent=label;button.title=title;button.onclick=()=>exportToFolder(fs,root);$('zipBatches').appendChild(button);};
+    const last=lastExportFolder?.root,name=last?.name||'前回のフォルダ';
+    if(last)add('「'+(name.length>16?name.slice(0,15)+'…':name)+'」へ書き出す（圧縮なし）','前回と同じフォルダ「'+name+'」へ、撮影日ごとにコピーします',last);
+    add(last?'別のフォルダを選ぶ':'フォルダへ書き出す（圧縮なし）','ZIPにせず、選んだフォルダへ撮影日ごとにコピーします',null);
+  }
   if(!fs.length)$('exportFileSummary').textContent='残した写真がありません。「残す」を選ぶか、保留・未確認を含めてください。';
 }
 $('exportHeld').onchange=refreshExportFiles;$('exportUnreviewed').onchange=refreshExportFiles;
@@ -5249,12 +5255,26 @@ async function makeExportZip(batch,index,count){
   finally{zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;}
 }
 // 2026-12-20: PC only. Copy the same files as the ZIP into <folder>/<date>/ without compression; originals stay as they are.
-let lastExportFolder=null;
-async function exportToFolder(entries){
+let lastExportFolder=null; // {root,dates}: kept in IndexedDB so the folder survives a reload
+kvGet('exportFolder').then(saved=>{
+  if(lastExportFolder||!saved?.root?.getDirectoryHandle||!Array.isArray(saved.dates))return;
+  lastExportFolder=saved;$('exportFolderView').hidden=false;
+  if($('s-export').classList.contains('on'))refreshExportFiles();
+});
+// After a reload the browser asks for permission again. Returns '' when usable, otherwise the reason to show.
+async function exportFolderProblem(root,mode){
+  try{
+    if(root.queryPermission&&(await root.queryPermission({mode}))!=='granted'&&(await root.requestPermission({mode}))!=='granted')
+      return 'フォルダ「'+root.name+'」の使用が許可されませんでした。もう一度押して許可するか、「別のフォルダを選ぶ」を押してください。';
+    await root.values().next();return '';
+  }catch(e){return e.name==='NotFoundError'?'前回のフォルダ「'+root.name+'」が見つかりません。移動や削除をした場合は、「別のフォルダを選ぶ」を押してください。':'前回のフォルダを開けませんでした: '+(e.message||e);}
+}
+async function exportToFolder(entries,root=null){
   if(zipBuilding||!entries.length)return;
-  let root;
-  try{root=await pickDirectoryWithId('cardcull-export','readwrite');}
+  if(root){const problem=await exportFolderProblem(root,'readwrite');if(problem){$('zipStatus').textContent=problem;return;}}
+  else try{root=await pickDirectoryWithId('cardcull-export','readwrite');}
   catch(e){if(e.name!=='AbortError')$('zipStatus').textContent='フォルダを開けませんでした: '+(e.message||e);return;}
+  if(zipBuilding)return; // a second click while the permission prompt was open
   releaseZip();zipBuilding=true;
   for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=true;
   $('exportBack').disabled=true;$('exportHeld').disabled=true;$('exportUnreviewed').disabled=true;
@@ -5263,7 +5283,7 @@ async function exportToFolder(entries){
   const total=entries.reduce((sum,x)=>sum+x.f.file.size,0)||1,ctl=new AbortController(),bar=$('exportFolderProgress'),cancel=$('exportFolderCancel');
   const paint=()=>{bar.value=Math.min(1,doneBytes/total);};
   bar.value=0;bar.hidden=false;cancel.hidden=false;cancel.disabled=false;cancel.onclick=()=>{cancel.disabled=true;ctl.abort();};
-  lastExportFolder={root,dates:[...new Set(entries.map(x=>x.g.date))].sort()};$('exportFolderView').hidden=false;
+  lastExportFolder={root,dates:[...new Set(entries.map(x=>x.g.date))].sort()};$('exportFolderView').hidden=false;void kvSet('exportFolder',lastExportFolder);
   try{
     for(let i=0;i<entries.length&&!ctl.signal.aborted;i++){
       const {g,f}=entries[i],file=f.file;
@@ -5283,7 +5303,7 @@ async function exportToFolder(entries){
       }catch(e){if(e.name==='AbortError')break;res.failed.push(f.name+'（'+(e.message||e)+'）');}
     }
     $('zipStatus').textContent=(ctl.signal.aborted?'書き出しを中止しました。途中のファイルは残していません。':'')+root.name+' へ '+res.copied+'ファイル（'+fmtBytes(bytes)+'）をコピーしました。'+(res.skipped?'同名・同サイズで既にある '+res.skipped+'ファイルは飛ばしました。':'')+(res.renamed?'名前が重なった '+res.renamed+'ファイルは番号を付けました。':'')+(res.failed.length?'失敗 '+res.failed.length+'件: '+res.failed.slice(0,5).join('、')+(res.failed.length>5?' ほか':''):'');
-  }finally{bar.hidden=true;cancel.hidden=true;cancel.onclick=null;zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;}
+  }finally{bar.hidden=true;cancel.hidden=true;cancel.onclick=null;zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;refreshExportFiles();}
 }
 // Show the written date folders inside the app; a web page cannot open Explorer/Finder.
 const exportFolderURLs=[];let exportFolderObserver=null,exportFolderItems=[],exportPhotoAt=-1,exportPhotoHintTimer=0;
@@ -5293,7 +5313,10 @@ function exportFolderURL(item){
 }
 function closeExportFolderView(){if($('exportPhotoViewer').open)$('exportPhotoViewer').close();exportFolderObserver?.disconnect();exportFolderObserver=null;exportFolderItems=[];for(const u of exportFolderURLs)URL.revokeObjectURL(u);exportFolderURLs.length=0;$('exportFolderBody').textContent='';}
 async function openExportFolderView(){
-  if(!lastExportFolder)return;
+  if(!lastExportFolder||$('exportFolderDialog').open)return;
+  const problem=await exportFolderProblem(lastExportFolder.root,'read');
+  if(problem){$('zipStatus').textContent=problem;return;}
+  if($('exportFolderDialog').open)return;
   closeExportFolderView();
   const {root,dates}=lastExportFolder,body=$('exportFolderBody');
   const viewable=/\.(jpe?g|png|webp|gif|avif)$/i;
@@ -7988,7 +8011,8 @@ $('refineMoreBtn').onclick=()=>{
   const pass=refineSection(refineMore,'選別結果を渡す・戻す');
   refineAction(pass,'📤 ② PCに選別結果を渡す',openHandoffConfirm,!allGroups.length||prepRunning,null,'写真は含みません。PCで原本をコピーするときに使います');
   refineOriginal(pass,'importResultBtn','📥 選別結果を読み込む','以前保存した選別をこの写真に戻します');
-  const data=refineSection(refineMore,'読み込んだデータ');data.body.classList.add('refine-subtle');
+  const box=document.createElement('details'),summary=document.createElement('summary');box.className='refine-tool-section refine-subtle refine-fold';summary.textContent='読み込んだデータ・取り込み画面';
+  box.append(summary);refineMore.body.append(box);const data={dialog:refineMore.dialog,body:box};
   refineOriginal(data,'showImportReportBtn','🗂 取り込み結果');
   if(readOnlySession()){refineOriginal(data,'manageLoadedPhotosBtn','🗂 読み込んだ写真を整理');if(!$('showAddedPhotosBtn').hidden)refineOriginal(data,'showAddedPhotosBtn',importOnlyKeys?'🗂 全写真に戻る':'🗂 前回追加した写真を見る');}
   refineOriginal(data,'showStorageInfoBtn','🗂 読み込みデータと保存容量');refineOriginal(data,'closeBtn','↩ 取り込み画面・設定へ');refineMore.dialog.showModal();
