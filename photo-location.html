@@ -103,6 +103,7 @@
   @keyframes flagDrop{0%{opacity:0;transform:translateY(-190px) rotate(8deg);}20%{opacity:1;}66%{transform:translateY(3px) scale(1.1,.86);}82%{transform:translateY(-3px) rotate(-7deg);}92%{transform:rotate(3deg);}100%{opacity:1;transform:none;}}
   @keyframes flagWave{0%,100%{transform:none;}18%{transform:skewY(-20deg) scaleX(.82);}38%{transform:skewY(14deg);}58%{transform:skewY(-9deg) scaleX(.93);}78%{transform:skewY(5deg);}}
   /* 行けた時: 旗が回って撮影地のピンに変わる */
+  .sun-tag span{position:absolute;transform:translate(-50%,-50%);white-space:nowrap;color:#fff;font-size:11px;line-height:1;padding:4px 6px;border-radius:9px;}
   .to-pin{position:relative;width:40px;height:44px;flex-shrink:0;}
   .to-pin>*{position:absolute;left:3px;bottom:2px;}
   .to-pin .flag{display:none;}
@@ -819,8 +820,51 @@ async function photoThumb(file){
   finally{ img.removeAttribute('src'); URL.revokeObjectURL(url); }
 }
 // -- 行ってみたい所 --------------------------------------
-// 記録とは別に {id,name,memo,lat,lng,place} で持つ。カレンダーや訪問回数には入れない
-const okWishes=list=>(Array.isArray(list)?list:[]).filter(w=>w&&Number.isFinite(w.lat)&&Number.isFinite(w.lng));
+// 記録とは別に {id,name,memo,lat,lng,place,date,months,what} で持つ。訪問回数には入れない
+// date=行く日('2026-04-03') months=見頃の月([3,4]) what=見頃のもの('桜')
+const okWishes=list=>(Array.isArray(list)?list:[]).filter(w=>w&&Number.isFinite(w.lat)&&Number.isFinite(w.lng)).map(w=>({...w,
+  date:/^\d{4}-\d\d-\d\d$/.test(w.date)?w.date:'',
+  months:Array.isArray(w.months)?[...new Set(w.months)].filter(m=>Number.isInteger(m)&&m>=1&&m<=12).sort((a,b)=>a-b):[],
+  what:typeof w.what==='string'?w.what:''}));
+// 見頃の月を「3〜4月」「12〜1月」のようにまとめる
+function monthsLabel(months=[]){
+  if(!months.length) return '';
+  if(months.length===12) return '一年中';
+  const has=m=>months.includes((m+11)%12+1), out=[];
+  months.filter(m=>!has(m-1)).forEach(m=>{ let e=m; while(has(e+1)) e++; out.push(e===m?`${m}`:`${m}〜${(e+11)%12+1}`); });
+  return out.join('・')+'月';
+}
+const seasonLabel=w=>w.months?.length?'見頃 '+[w.what,monthsLabel(w.months)].filter(Boolean).join(' '):'';
+const dayLabel=d=>`${Number(d.slice(5,7))}月${Number(d.slice(8))}日(${WEEKDAYS[new Date(d+'T12:00:00').getDay()]})`;
+// 開いた時に知らせるもの: 7日以内の予定と、今月か2週間以内に始まる見頃
+function wishNews(wishes,now){
+  const today=toYMD(now), noon=d=>new Date(d+'T12:00:00').getTime(), soon=new Date(now.getFullYear(),now.getMonth(),now.getDate()+14);
+  const m0=now.getMonth()+1, m1=soon.getMonth()+1, out=[];
+  wishes.forEach(w=>{
+    const left=w.date?Math.round((noon(w.date)-noon(today))/86400000):-1;
+    if(left>=0&&left<=7) out.push({w,key:`${w.id}-${w.date}`,rank:left,text:`📅 ${dayLabel(w.date)}・${left?`あと${left}日`:'今日'}`});
+    else if(left<0&&w.months?.includes(m0)) out.push({w,key:`${w.id}-${today.slice(0,7)}`,rank:100,text:`🌸 今が見頃（${[w.what,monthsLabel(w.months)].filter(Boolean).join(' ')}）`});
+    else if(left<0&&m1!==m0&&w.months?.includes(m1)) out.push({w,key:`${w.id}-${toYMD(soon).slice(0,7)}-soon`,rank:101,text:`🌱 もうすぐ見頃（${[w.what,monthsLabel(w.months)].filter(Boolean).join(' ')}）`});
+  });
+  return out.sort((a,b)=>a.rank-b.rank);
+}
+// 行く日の太陽: 日の出・日の入りと、低い光の時間（太陽の高さ -6〜6度）、方角（北から時計回りの度）
+function sunPlan(date,lat,lng){
+  const R=Math.PI/180, noonAt=new Date(date+'T12:00:00'), n=noonAt.getTime()/86400000+2440587.5-2451545;
+  const L=280.46+.9856474*n, g=(357.528+.9856003*n)*R, lon=(L+1.915*Math.sin(g)+.02*Math.sin(2*g))*R, e=(23.439-4e-7*n)*R;
+  const dec=Math.asin(Math.sin(e)*Math.sin(lon)), ra=Math.atan2(Math.cos(e)*Math.sin(lon),Math.cos(lon))/R;
+  const eot=4*((((L-ra)%360)+540)%360-180), mid=720-eot-4*lng-noonAt.getTimezoneOffset();
+  const hm=m=>{ const t=((Math.round(m)%1440)+1440)%1440; return String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0'); };
+  const half=alt=>{ const c=(Math.sin(alt*R)-Math.sin(lat*R)*Math.sin(dec))/(Math.cos(lat*R)*Math.cos(dec)); return Math.abs(c)>1?null:Math.acos(c)/R*4; };
+  const h0=half(-.833), hi=half(6), lo=half(-6);
+  if(h0===null) return {none:lat*dec>0?'この日は太陽が沈みません':'この日は太陽が昇りません'};
+  const az=Math.acos(Math.max(-1,Math.min(1,(Math.sin(dec)-Math.sin(lat*R)*Math.sin(-.833*R))/(Math.cos(lat*R)*Math.cos(-.833*R)))))/R;
+  return {rise:hm(mid-h0),set:hm(mid+h0),riseAz:az,setAz:360-az,dawn:lo===null?null:hm(mid-lo),dusk:lo===null?null:hm(mid+lo),
+    mornEnd:hi===null?null:hm(mid-hi),eveStart:hi===null?null:hm(mid+hi),arrive:hm(mid+(hi===null?0:hi)-30),
+    otherZone:Math.abs(lng/15+noonAt.getTimezoneOffset()/60)>2};
+}
+const DIRS=['北','北北東','北東','東北東','東','東南東','南東','南南東','南','南南西','南西','西南西','西','西北西','北西','北北西'];
+const dirLabel=a=>DIRS[Math.round(a/22.5)%16];
 const wishName=w=>w.name||w.place||'名前なしの場所';
 const wishFlag=on=>`<svg viewBox="0 0 34 38" width="34" height="38"><path d="M8 36V4" stroke="${on?'#1a1814':'#fff'}" stroke-width="6" stroke-linecap="round"/><path class="cloth" d="M8 4H29L23 11.5L29 19H8Z" fill="#d8452e" stroke="${on?'#1a1814':'#fff'}" stroke-width="2.5" stroke-linejoin="round"/><path d="M8 36V4" stroke="#d8452e" stroke-width="2.5" stroke-linecap="round"/></svg>`;
 // 入力を読み分ける。位置が分かれば {lat,lng,name}、分からなければ探す言葉 {query}、どちらもなければ {error}
@@ -871,7 +915,7 @@ function CountUp({to,anim}){
   },[to,anim]);
   return v.toLocaleString();
 }
-function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,onDeleteWish,parseCoords}){
+function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,onPatchWish,onDeleteWish,parseCoords,focusWish,onFocused}){
   const box=useRef(null), map=useRef(null), tiles=useRef(null), pins=useRef(null), me=useRef(null), sizes=useRef(new Map()), lineMonth=useRef(null), lastSpot=useRef(null);
   const [ready,setReady]=useState(false), [failed,setFailed]=useState(false), [tileErr,setTileErr]=useState(false);
   const [base,setBase]=useState(()=>MAP_BASES.some(b=>b.id===localStorage.getItem('photo-loc-map'))?localStorage.getItem('photo-loc-map'):'pale');
@@ -883,7 +927,7 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
   const [pos,setPos]=useState(null), [posMsg,setPosMsg]=useState('');
   const flags=useRef(null), aim=useRef(null);      // aim=地図の真ん中に合わせた正確な位置。指で動かしたら消す
   const [wishSel,setWishSel]=useState(null);
-  const [form,setForm]=useState(null);             // 行ってみたい所の入力 {id,name,memo}
+  const [form,setForm]=useState(null);             // 行ってみたい所の入力 {id,name,memo,what,months}
   const [query,setQuery]=useState(''), [found,setFound]=useState(null), [findMsg,setFindMsg]=useState(''), [finding,setFinding]=useState(false);
   const findRun=useRef(0);
   const dropped=useRef(null);                      // 保存したばかりの旗 {id,at}
@@ -964,7 +1008,7 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
   function openForm(w){
     setPlaying(false); setSel(null); setWishSel(null);
     setQuery(''); setFound(null); setFindMsg(''); setFinding(false); findRun.current++;
-    setForm(w?{id:w.id,name:w.name||'',memo:w.memo||''}:{id:null,name:'',memo:''});
+    setForm(w?{id:w.id,name:w.name||'',memo:w.memo||'',what:w.what||'',months:w.months||[]}:{id:null,name:'',memo:'',what:'',months:[]});
     aim.current=null; if(w) aimAt(w,Math.max(15,map.current.getZoom()));
     showMap();
   }
@@ -991,7 +1035,7 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
   }
   function saveForm(){
     const c=aim.current||map.current.getCenter().wrap();
-    const id=onSaveWish({id:form.id,name:form.name.trim(),memo:form.memo.trim(),lat:c.lat,lng:c.lng});
+    const id=onSaveWish({id:form.id,name:form.name.trim(),memo:form.memo.trim(),what:form.what.trim(),months:form.months,lat:c.lat,lng:c.lng});
     if(anim&&!form.id) dropped.current={id,at:performance.now()};
     closeForm(); setWishSel(id); moveTo(c.lat,c.lng,map.current.getZoom(),80); showMap();
   }
@@ -1176,6 +1220,32 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
   }
   const near=pos?spots.map(s=>({s,km:distKm(pos.lat,pos.lng,s.last.lat,s.last.lng)})).sort((a,b)=>a.km-b.km).slice(0,3):[];
   const selWish=wishes.find(w=>w.id===wishSel);
+  const plan=selWish?.date&&!form&&!inTrip?sunPlan(selWish.date,selWish.lat,selWish.lng):null;
+  // 行く日の、日の出と日の入りの方角を旗から線で出す
+  useEffect(()=>{
+    if(!ready||!plan||plan.none) return;
+    const m=map.current, g=L.layerGroup().addTo(m);
+    const draw=()=>{
+      g.clearLayers();
+      const z=m.getZoom(), o=m.project([selWish.lat,selWish.lng],z);
+      [[plan.riseAz,'#e08a00','日の出 '+plan.rise],[plan.setAz,'#c03a2b','日の入り '+plan.set]].forEach(([a,color,text])=>{
+        const end=k=>m.unproject(o.add([Math.sin(a*Math.PI/180)*k,-Math.cos(a*Math.PI/180)*k]),z), line=[[selWish.lat,selWish.lng],end(104)];
+        L.polyline(line,{color:'#fff',weight:7,opacity:.85,interactive:false}).addTo(g);
+        L.polyline(line,{color,weight:3.5,interactive:false}).addTo(g);
+        L.marker(end(116),{interactive:false,keyboard:false,icon:L.divIcon({className:'sun-tag',html:`<span style="background:${color}">${text}</span>`,iconSize:[0,0]})}).addTo(g);
+      });
+    };
+    draw(); m.on('zoomend',draw);
+    return ()=>{ m.off('zoomend',draw); g.remove(); };
+  },[ready,selWish?.id,selWish?.date,selWish?.lat,selWish?.lng,!!plan]);
+  // お知らせやカレンダーから来た時は、その旗を開く
+  useEffect(()=>{
+    if(!ready||!focusWish) return;
+    const w=wishes.find(x=>x.id===focusWish);
+    if(w) pickWish(w);
+    onFocused();
+  },[ready,focusWish]);
+  const planBox=useRef(null);
   const wishList=wishes.map(w=>({w,km:pos?distKm(pos.lat,pos.lng,w.lat,w.lng):null})).sort((a,b)=>pos?a.km-b.km:b.w.id-a.w.id);
   const nameOf=s=>s.recs.map(r=>r.memo&&r.memo.replace(/\n?--- 天気:.*$/s,'').trim().split('\n')[0]).find(Boolean)||s.last.place||'名前なしの場所';
   const tripAt=trip&&trip.phase==='stay'?trip.stops[trip.i]:null;
@@ -1227,10 +1297,12 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
             h('div',{style:{fontSize:12,color:th.textSub,marginTop:3}},
               ['行ってみたい所',selWish.name&&selWish.place,pos&&fmtDist(distKm(pos.lat,pos.lng,selWish.lat,selWish.lng))].filter(Boolean).join(' · '))),
           h('button',{onClick:()=>setWishSel(null),'aria-label':'場所カードを閉じる',style:{background:'none',border:'none',color:th.textSub,fontSize:22,lineHeight:1,width:36,height:36,flexShrink:0}},'×')),
+        (selWish.date||selWish.months?.length>0)&&h('div',{style:{fontSize:12,color:th.accent,marginTop:6}},[selWish.date&&'📅 '+dayLabel(selWish.date),seasonLabel(selWish)].filter(Boolean).join(' · ')),
         selWish.memo&&h('div',{style:{fontSize:13,color:th.text,lineHeight:1.6,marginTop:8,whiteSpace:'pre-wrap',overflowWrap:'anywhere'}},selWish.memo),
         h('div',{style:{display:'flex',gap:6,flexWrap:'wrap',marginTop:10}},
           h('a',{href:`https://www.google.com/maps?q=${selWish.lat},${selWish.lng}`,target:'_blank',
             style:{...btn(false),color:th.accent,textDecoration:'none',display:'flex',alignItems:'center'}},'Googleマップ'),
+          h('button',{onClick:()=>planBox.current?.scrollIntoView({block:'nearest',behavior:anim?'smooth':'auto'}),style:btn(false)},'📅 計画'),
           h('button',{onClick:()=>openForm(selWish),style:btn(false)},'編集'),
           h('button',{onClick:()=>onDeleteWish(selWish),style:{...btn(false),color:'#c04040'}},'削除'))),
       !ready&&h('div',{style:{position:'absolute',inset:0,display:'flex',flexDirection:'column',gap:12,alignItems:'center',justifyContent:'center',fontSize:13,color:th.textSub}},
@@ -1250,6 +1322,26 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
           [...new Set(sheet.recs.map(r=>r.date))].slice(0,12).map(d=>h('button',{key:d,onClick:e=>onOpenDay(d,e.currentTarget),
             style:{...btn(false),fontFamily:'DM Mono',fontSize:12,padding:'0 10px',height:36}},d.replace(/-/g,'/')))))
     ),
+    selWish&&!form&&!inTrip&&h('div',{ref:planBox,role:'group','aria-label':'行く日の計画',style:{...card,display:'flex',flexDirection:'column',gap:10,border:`1px solid ${th.accentBorder}`}},
+      h('div',{style:{fontSize:14,color:th.accent,overflowWrap:'anywhere'}},`📅「${wishName(selWish)}」に行く日`),
+      h('div',{style:{display:'flex',gap:8}},
+        h('input',{type:'date',value:selWish.date||'','aria-label':'行く日',onChange:e=>onPatchWish(selWish.id,{date:e.target.value}),style:{...inputSt,flex:1,minWidth:0,minHeight:42,WebkitAppearance:'none',colorScheme:isDark(th.bg)?'dark':'light'}}),
+        selWish.date&&h('button',{onClick:()=>onPatchWish(selWish.id,{date:''}),style:{...btn(false),height:'auto',flexShrink:0}},'日を消す')),
+      !plan?h('div',{style:{fontSize:12,color:th.textSub,lineHeight:1.6}},'日を選ぶと、日の出・日の入りの時刻と方角、夕方の光の時間が出ます。'+(seasonLabel(selWish)?`（${seasonLabel(selWish)}）`:''))
+      :plan.none?h('div',{style:{fontSize:13,color:th.text}},plan.none)
+      :h(React.Fragment,null,
+        h('div',{style:{display:'grid',gridTemplateColumns:'1fr 1fr',gap:8}},
+          [['日の出',plan.rise,plan.riseAz,'#e08a00'],['日の入り',plan.set,plan.setAz,'#c03a2b']].map(([t,at,a,c])=>h('div',{key:t,style:{borderLeft:`4px solid ${c}`,paddingLeft:9}},
+            h('div',{style:{fontSize:11,color:th.textSub}},t),
+            h('div',{style:{fontFamily:'DM Mono',fontSize:20,color:th.text}},at),
+            h('div',{style:{fontSize:12,color:th.textSub}},`${dirLabel(a)}（${Math.round(a)}°）`)))),
+        h('div',{style:{fontSize:13,color:th.text,lineHeight:1.9}},
+          [['夜明け前の空',plan.dawn,plan.rise],['朝の低い光',plan.rise,plan.mornEnd],['夕方の低い光',plan.eveStart,plan.set],['日没後の空',plan.set,plan.dusk]].filter(x=>x[1]&&x[2]).map(([t,a,b])=>
+            h('div',{key:t,style:{display:'flex',justifyContent:'space-between'}},t,h('span',{style:{fontFamily:'DM Mono'}},a+' 〜 '+b)))),
+        plan.eveStart&&h('div',{style:{fontSize:12,color:th.accent,lineHeight:1.6}},`夕方に撮るなら、30分前の ${plan.arrive} までに着くと準備できます。`),
+        selWish.months?.length>0&&!selWish.months.includes(Number(selWish.date.slice(5,7)))&&h('div',{style:{fontSize:12,color:'#c05a3a'}},`⚠ ${seasonLabel(selWish)} とは違う月です`),
+        plan.otherZone&&h('div',{style:{fontSize:12,color:th.textSub}},'時刻は、現地ではなくこの端末の時間帯です。'),
+        h('div',{style:{fontSize:11,color:th.textSub}},'山や建物で太陽が隠れることは計算に入っていません。'))),
     tileErr&&h('div',{style:{fontSize:12,color:th.textSub}},'地図の画像を読み込めない所があります。ピンはそのまま使えます。'),
     h('div',{style:{display:'flex',gap:8,flexWrap:'wrap'}},
       MAP_BASES.map(b=>h('button',{key:b.id,onClick:()=>setBase(b.id),'aria-pressed':base===b.id,style:btn(base===b.id)},b.label)),
@@ -1268,7 +1360,13 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
           p.name,h('div',{style:{fontSize:11,color:th.textSub,marginTop:2}},p.area))),
         h('div',{style:{fontSize:10,color:th.textSub,marginTop:4}},'検索: © OpenStreetMap contributors')),
       h('input',{value:form.name,onChange:e=>setForm({...form,name:e.target.value}),'aria-label':'名前',placeholder:'名前（なくても保存できます）',style:inputSt}),
-      h('textarea',{value:form.memo,onChange:e=>setForm({...form,memo:e.target.value}),rows:2,'aria-label':'メモ',placeholder:'撮りたいもの、行きたい時期など',style:{...inputSt,resize:'none'}}),
+      h('textarea',{value:form.memo,onChange:e=>setForm({...form,memo:e.target.value}),rows:2,'aria-label':'メモ',placeholder:'撮りたいもの、行き方など',style:{...inputSt,resize:'none'}}),
+      h('div',{role:'group','aria-label':'見頃の月'},
+        h('div',{style:{fontSize:12,color:th.textSub,marginBottom:6}},'見頃の月（選ぶと、近づいた時に記録タブで知らせます）'),
+        h('div',{style:{display:'grid',gridTemplateColumns:'repeat(6,1fr)',gap:5}},
+          [...Array(12)].map((_,i)=>{ const m=i+1, on=form.months.includes(m);
+            return h('button',{key:m,'aria-pressed':on,onClick:()=>setForm({...form,months:on?form.months.filter(x=>x!==m):[...form.months,m].sort((a,b)=>a-b)}),style:{...btn(on),padding:0}},m+'月'); }))),
+      form.months.length>0&&h('input',{value:form.what,onChange:e=>setForm({...form,what:e.target.value}),'aria-label':'見頃のもの',placeholder:'見頃のもの（桜、紅葉など）',style:inputSt}),
       h('div',{style:{display:'flex',gap:8}},
         h('button',{onClick:closeForm,style:btn(false)},'やめる'),
         h('button',{onClick:saveForm,style:{...btn(true),flex:1}},'この位置で保存')))
@@ -1291,7 +1389,7 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,on
           style:{display:'flex',width:'100%',gap:8,alignItems:'center',background:'none',border:'none',color:th.text,fontSize:13,padding:'9px 0',textAlign:'left'}},
           h('span',{style:{flex:1,minWidth:0}},
             h('span',{style:{display:'block',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},wishName(w)),
-            (w.memo||(w.name&&w.place))&&h('span',{style:{display:'block',fontSize:11,color:th.textSub,marginTop:2,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},w.memo||w.place)),
+            (w.date||w.months?.length>0||w.memo||(w.name&&w.place))&&h('span',{style:{display:'block',fontSize:11,color:th.textSub,marginTop:2,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},[w.date&&'📅 '+dayLabel(w.date),seasonLabel(w),w.memo||(w.name&&w.place)].filter(Boolean).join(' · '))),
           km!==null&&h('span',{style:{fontFamily:'DM Mono',fontSize:12,color:th.accent}},fmtDist(km)))))),
 
     !form&&!trip&&near.length>0&&h('div',{style:card},
@@ -1480,6 +1578,10 @@ function App({persisted}){
   const [records,setRecords] = useState(persisted?.records || []);
   const [bgColor,setBgColor] = useState(persisted?.bgColor || '#faf6ef');
   const [wishes,setWishes]   = useState(()=>okWishes(persisted?.wishes)); // 行ってみたい所
+  const [focusWish,setFocusWish] = useState(null); // 地図を開いた時に出す旗
+  const [hiddenNews,setHiddenNews] = useState(()=>{ try{ return JSON.parse(localStorage.getItem('photo-loc-wish-hidden'))||[]; }catch{ return []; } });
+  function hideNews(keys){ const n=[...hiddenNews,...keys].slice(-200); setHiddenNews(n); lsSet('photo-loc-wish-hidden',JSON.stringify(n)); }
+  function openWish(id){ setFocusWish(id); setView('map'); }
 
   // persist on change  lastActive 
   const [saveFailed,setSaveFailed] = useState(false);
@@ -2958,7 +3060,7 @@ function App({persisted}){
 
       //  SEARCH 
       view==='map' && h(MapView,{th,records,folders,onOpenDay:openDayFromMap,inputSt,anim,
-        wishes,onSaveWish:saveWish,parseCoords,onDeleteWish:w=>setConfirm({type:'wish',id:w.id,message:`「${wishName(w)}」を\n行ってみたい所から削除しますか？`})}),
+        wishes,onSaveWish:saveWish,onPatchWish:(id,ch)=>{setWishes(p=>p.map(w=>w.id===id?{...w,...ch}:w));afterRecord();},focusWish,onFocused:()=>setFocusWish(null),parseCoords,onDeleteWish:w=>setConfirm({type:'wish',id:w.id,message:`「${wishName(w)}」を\n行ってみたい所から削除しますか？`})}),
 
       view==='search' && h('div',null,
         // iOSfontSize16px
@@ -3490,17 +3592,19 @@ function App({persisted}){
               const isToday=ymd===today;
               const recs=byDate[ymd]||[];
               const hasRec=recs.length>0;
+              const planned=wishes.filter(w=>w.date===ymd);
               const col=(firstDay+i)%7;
               const dotClr=hasRec?(folders.find(f=>f.id===recs[0].folderId)?.color||th.accent):null;
               const hasFav=hasRec&&recs.some(r=>r.fav);
-              return h('div',{key:day,className:`cal-day${hasRec?' has':''}`,
-                onClick:e=>hasRec&&openDay(ymd,e.currentTarget),
+              return h('div',{key:day,className:`cal-day${hasRec||planned.length?' has':''}`,
+                onClick:e=>hasRec?openDay(ymd,e.currentTarget):planned.length&&openWish(planned[0].id),
                 style:{background:isToday?th.accentBg:'transparent'}},
                 h('span',{style:{fontSize:13,fontFamily:'DM Mono',fontWeight:isToday?500:300,
                   color:isToday?th.accent:col===0?th.sun:col===6?th.sat:th.textSub}},day),
                 hasRec&&(hasFav
                   ? h('span',{style:{fontSize:9,lineHeight:1}},'⭐')
-                  : h('div',{className:'dot',style:{background:dotClr}}))
+                  : h('div',{className:'dot',style:{background:dotClr}})),
+                planned.length>0&&h('span',{role:'img','aria-label':'行く予定: '+planned.map(wishName).join('、'),style:{fontSize:10,lineHeight:1}},'🚩')
               );
             })
           );}}),
@@ -3541,7 +3645,7 @@ function App({persisted}){
               );
             })()
           ),
-          h('div',{style:{marginTop:8,fontSize:11,color:th.textFaint,textAlign:'center'}},'● のある日付をタップすると詳細が見られます')
+          h('div',{style:{marginTop:8,fontSize:11,color:th.textFaint,textAlign:'center'}},'● のある日付をタップすると詳細が見られます'+(wishes.some(w=>w.date)?'。🚩 は行く予定の日です':''))
         ),
 
         // detail
@@ -3782,6 +3886,16 @@ function App({persisted}){
 
       //  RECORD 
       view==='record' && h('div',{style:{width:'100%',display:'flex',flexDirection:'column',gap:16}},
+
+        // 行く日と見頃のお知らせ（記録した直後のカードがある時は出さない）
+        !card&&(news=>news.length>0&&h('div',{role:'group','aria-label':'行ってみたい所のお知らせ',style:{display:'flex',alignItems:'flex-start',gap:4,padding:'6px 6px 6px 14px',borderRadius:12,background:th.cardBg,border:`1px solid ${th.accentBorder}`}},
+          h('div',{style:{flex:1,minWidth:0}},
+            news.slice(0,3).map(n=>h('button',{key:n.key,onClick:()=>openWish(n.w.id),style:{display:'block',width:'100%',background:'none',border:'none',color:th.text,textAlign:'left',padding:'7px 0',fontFamily:'inherit'}},
+              h('span',{style:{display:'block',fontSize:12,color:th.accent}},n.text),
+              h('span',{style:{display:'block',fontSize:14,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',marginTop:2}},wishName(n.w)))),
+            news.length>3&&h('button',{onClick:()=>setView('map'),style:{background:'none',border:'none',color:th.textSub,fontSize:12,padding:'6px 0',fontFamily:'inherit'}},`ほか${news.length-3}か所（地図の一覧で見る）`)),
+          h('button',{onClick:()=>hideNews(news.map(n=>n.key)),'aria-label':'お知らせを閉じる',style:{background:'none',border:'none',color:th.textSub,fontSize:20,lineHeight:1,width:40,height:40,flexShrink:0}},'×')
+        ))(wishNews(wishes,new Date()).filter(n=>!hiddenNews.includes(n.key))),
 
         // --  --
         h('div',{style:{
