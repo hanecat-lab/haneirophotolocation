@@ -1599,6 +1599,19 @@
       // マネキンのGLBは非同期で届く。届くまでは手続き生成の簡易マネキンを表示し、
       // 読み込めたら登録済みのグループの中身だけを差し替える。失敗時は簡易マネキンが残る。
       let mannequinTemplate = null; const personGroups = [];
+      // applySceneCameraTransform() から基本経路を参照するときだけ true。再帰を止める。
+      let resolvingBaseTransform = false;
+      // シーン別の動きを個別に書いてあるショット。ここに無いものは基本経路の動きを相対で持ち込む。
+      const SCENE_TUNED_MOVES = ['dolly-in', 'dolly-out', 'truck-left', 'truck-right', 'low-detail', 'skyward-tilt'];
+      function isSceneTunedMove(move, scene) {
+        return SCENE_TUNED_MOVES.includes(move.id) || move.id === 'lead-walk';
+      }
+      // 真上を注視点にすると、注視点がカメラ高さを跨いだ瞬間に視線が真下から真上へ180度飛ぶ。
+      // ピッチ角で振ることで、下から上まで連続して回す。
+      function skywardTiltTarget(THREE, position, u) {
+        const pitch = THREE.MathUtils.lerp(-.14, 1.45, u); const reach = 6;
+        return new THREE.Vector3(position.x, position.y + Math.sin(pitch) * reach, position.z - Math.cos(pitch) * reach);
+      }
       // 実機でしか起きない読み込み失敗を切り分けるための記録。?diag=1 で画面に出す。
       const mannequinDiag = { loader: null, url: '', load: 'pending', detail: '', fetch: '未実行' };
       let drag = {
@@ -1941,7 +1954,39 @@
         if (state.activeScene === 'architecture') return { position, target };
         const anchors = sceneCameraAnchors[state.activeScene]; const anchor = anchors?.[activeLensKey()] || anchors?.main;
         if (!anchor) return { position, target };
+        // 規則を書いていないショットは、アンカーで上書きすると動きが丸ごと消える。
+        // ただし差分をそのまま足すと、回りこみが直線移動になって被写体が枠から出る。
+        // 注視点まわりの「振れ角・距離の比・高さの差」として持ち込み、シーンの被写体を回る形にする。
+        let carry = null;
+        if (!isSceneTunedMove(move, state.activeScene)) {
+          resolvingBaseTransform = true;
+          let base0 = null;
+          try { base0 = getCameraTransform(0); } finally { resolvingBaseTransform = false; }
+          if (base0) {
+            const from = base0.position.clone().sub(base0.target);
+            const to = position.clone().sub(target);
+            const radiusFrom = Math.hypot(from.x, from.z), radiusTo = Math.hypot(to.x, to.z);
+            carry = {
+              yaw: Math.atan2(to.x, to.z) - Math.atan2(from.x, from.z),
+              radiusFrom,
+              radiusRatio: radiusFrom > 1e-4 ? radiusTo / radiusFrom : 1,
+              riseCamera: to.y - from.y,
+              riseTarget: target.y - base0.target.y
+            };
+          }
+        }
         position.copy(anchor.position); target.copy(anchor.target);
+        if (carry) {
+          const offset = anchor.position.clone().sub(anchor.target);
+          const anchorRadius = Math.hypot(offset.x, offset.z);
+          // アンカーの方が被写体から遠いと、同じ角度でも弧が長くなる。
+          // 設計どおりの移動距離に収まるよう、角度を半径の比で抑える。
+          const yawScale = anchorRadius > 1e-4 ? Math.min(1, carry.radiusFrom / anchorRadius) : 1;
+          const yaw = Math.atan2(offset.x, offset.z) + carry.yaw * yawScale;
+          const radius = Math.max(.45, anchorRadius * carry.radiusRatio);
+          position.set(target.x + Math.sin(yaw) * radius, anchor.position.y + carry.riseCamera, target.z + Math.cos(yaw) * radius);
+          target.y += carry.riseTarget;
+        }
         const toTarget = target.clone().sub(position).normalize();
         if (move.id === 'dolly-in') position.addScaledVector(toTarget, Math.min(.95, u * .95));
         if (move.id === 'dolly-out') position.addScaledVector(toTarget, -u * .95);
@@ -1956,8 +2001,8 @@
         if (move.id === 'reflection-turn' && state.activeScene === 'beauty') { target.lerpVectors(new THREE.Vector3(-1.66, 2.48, -1.72), sceneTargets.beauty, u); }
         if (move.id === 'low-detail' && state.activeScene === 'beauty') { target.lerpVectors(new THREE.Vector3(-.84, 1.53, .18), sceneTargets.beauty, u); }
         if (move.id === 'lead-walk' && state.activeScene === 'people') { position.z += window.THREE.MathUtils.lerp(.7, -.6, u); target.z += window.THREE.MathUtils.lerp(-.3, .45, u); }
-        if (move.id === 'lead-walk' && (state.activeScene === 'apparel' || state.activeScene === 'travel')) { position.z += window.THREE.MathUtils.lerp(.58, -.52, u); target.z += window.THREE.MathUtils.lerp(-.25, .35, u); }
-        if (move.id === 'skyward-tilt') { target.set(position.x, window.THREE.MathUtils.lerp(.35, 9.2, u), position.z); }
+        if (move.id === 'lead-walk' && state.activeScene !== 'people') { position.z += window.THREE.MathUtils.lerp(.58, -.52, u); target.z += window.THREE.MathUtils.lerp(-.25, .35, u); }
+        if (move.id === 'skyward-tilt') { target.copy(skywardTiltTarget(window.THREE, position, u)); }
         if (move.id === 'scenic-pan') { const start = target.clone().add(new THREE.Vector3(-1.8, 0, .1)); const end = target.clone().add(new THREE.Vector3(1.8, 0, .1)); target.lerpVectors(start, end, u); }
         return { position, target };
       }
@@ -2153,8 +2198,8 @@
         if (move.id === 'tele-compress') { position.set(.4, h, 10.4); target.set(.4, 3.1, -6.4); }
         if (move.id === 'scenic-pan') { position.set(7.4, h, 8.0); const base = new THREE.Vector3(0,0,-1).applyAxisAngle(new THREE.Vector3(0,1,0), THREE.MathUtils.lerp(1.02, -.72, u)); target.copy(position).add(base.multiplyScalar(14)); target.y = 2.5; }
         // 「天井が画面を埋める位置まで完全にチルト」なので、注視点はカメラの真上へ抜く。
-        if (move.id === 'skyward-tilt') { position.set(-1.5, h, 7.4); target.set(position.x, THREE.MathUtils.lerp(.35, 9.2, u), position.z); }
-        return applySceneCameraTransform(move, u, position, target);
+        if (move.id === 'skyward-tilt') { position.set(-1.5, h, 7.4); target.copy(skywardTiltTarget(THREE, position, u)); }
+        return resolvingBaseTransform ? { position, target } : applySceneCameraTransform(move, u, position, target);
       }
       function updateMotionPath() {
         if (!state.sceneReady || !pathLine) return;
