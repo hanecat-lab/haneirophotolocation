@@ -1,6 +1,6 @@
 const CACHE_NAME='event-flow-shell-v2';
 // 実機でどの版の sw.js が動いているかを sw-diag.html で見分けるための印。sw.js を変えたら更新する。
-const SW_VERSION='2026-12-23-opencv';
+const SW_VERSION='2026-12-23-photo-location';
 // 外部の部品とフォントをどう扱ったかの記録（sw-diag.html に表示する）。
 const LOG_CACHE='sw-diag-log-v1';
 const LOG_KEY=new URL('./__sw-diag-log.json',self.location.href).href;
@@ -9,9 +9,9 @@ const LOG_LIMIT=300;
 const CDN_CACHE='offline-cdn-v1';
 const APP_SHELL=['./','./index.html','./manifest.webmanifest','./pwa-icon.svg','./icon-192.png','./icon-512.png','./apple-touch-icon.png'];
 // 電波が弱い所・圏外でも開けるようにするページ。ほかのアプリのファイルは保存しない。
-const OFFLINE_PAGES=['./event.html','./Vlog-Studio.html','./bokasi.html'];
+const OFFLINE_PAGES=['./event.html','./Vlog-Studio.html','./bokasi.html','./photo-location.html'];
 // 外部の部品を保存するのは、このページが読み込んだものだけ。
-const CDN_CLIENT_PAGES=['./Vlog-Studio.html','./bokasi.html'];
+const CDN_CLIENT_PAGES=['./Vlog-Studio.html','./bokasi.html','./photo-location.html'];
 // このサイトに置いた大きな部品。名前に版が入っているので、外部の部品と同じく保存してある版を先に使う。
 const LOCAL_PARTS=['./lib/opencv-4.9.0.js'];
 const NETWORK_TIMEOUT_MS=3000;
@@ -19,8 +19,8 @@ const pathOf=href=>new URL(href,self.location.href).pathname;
 const KEEP_PATHS=new Set([...APP_SHELL,...OFFLINE_PAGES].map(pathOf));
 const LOCAL_PART_PATHS=new Set(LOCAL_PARTS.map(pathOf));
 const CDN_CLIENT_PATHS=new Set(CDN_CLIENT_PAGES.map(pathOf));
-// 外部の部品を探す先（この2つのアプリが使う所）。それ以外の外部サイトへの読み込みには関わらない。
-const CDN_HOSTS=new Set(['esm.sh','cdn.jsdelivr.net','fonts.googleapis.com','fonts.gstatic.com','cdn.tailwindcss.com','storage.googleapis.com','tfhub.dev','www.kaggle.com']);
+// 外部の部品を探す先（上のアプリが使う所）。それ以外の外部サイトへの読み込みには関わらない。
+const CDN_HOSTS=new Set(['esm.sh','cdn.jsdelivr.net','cdnjs.cloudflare.com','fonts.googleapis.com','fonts.gstatic.com','cdn.tailwindcss.com','storage.googleapis.com','tfhub.dev','www.kaggle.com']);
 
 // 同時に読み込みが走っても1つの配列を共有するよう、読み込みの約束ごと持つ。
 let diagLog=null;
@@ -80,7 +80,7 @@ async function pageResponse(event,url){
   return cached;
 }
 
-// 外部の部品: Vlog-Studio と bokasi が読み込んだものだけ、保存してある版を先に使う。
+// 外部の部品: CDN_CLIENT_PAGES のページが読み込んだものだけ、保存してある版を先に使う。
 async function cdnResponse(event){
   const client=event.clientId?await self.clients.get(event.clientId):null;
   if(!client||!CDN_CLIENT_PATHS.has(new URL(client.url).pathname)){

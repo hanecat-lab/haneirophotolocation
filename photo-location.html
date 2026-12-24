@@ -43,8 +43,6 @@
   ::-webkit-scrollbar-thumb{background:#555;border-radius:2px;}
   input,textarea,select,button{font-family:inherit;}
   button{cursor:pointer;}
-  .flash{position:fixed;inset:0;background:#fff;pointer-events:none;opacity:0;transition:opacity .4s;z-index:999;}
-  .flash.on{opacity:.45;}
   /* calendar day */
   .cal-day{
     aspect-ratio:1;display:flex;flex-direction:column;
@@ -65,6 +63,38 @@
   /* shutter spin */
   @keyframes spin{to{transform:rotate(360deg);}}
   .spin{animation:spin 1s linear infinite;}
+  /* 記録・再訪・日付を開く時の演出（オンオフはアプリ内の設定だけで決める） */
+  .fx{position:fixed;inset:0;z-index:400;pointer-events:none;display:flex;align-items:center;justify-content:center;overflow:hidden;}
+  .fx-iris{position:absolute;inset:0;width:100%;height:100%;}
+  .fx-iris .turn{animation:fxTurn .62s ease-in-out both;}
+  .fx-iris .blade{animation:fxBlade .62s ease-in-out both;}
+  @keyframes fxTurn{from{transform:rotate(-28deg);}to{transform:rotate(28deg);}}
+  @keyframes fxBlade{0%{transform:translateY(-150px);}42%,58%{transform:translateY(0);}100%{transform:translateY(-150px);}}
+  .fx-card{position:relative;width:264px;padding:16px 16px 18px;border-radius:14px;box-shadow:0 14px 44px rgba(0,0,0,.34);
+    animation:fxCard 2.5s ease both;}
+  .fx-card.after{animation-delay:.3s;}
+  @keyframes fxCard{0%{opacity:0;transform:translateY(18px) scale(.94);}10%,84%{opacity:1;transform:none;}100%{opacity:0;transform:translateY(-10px);}}
+  .fx-grid{display:grid;grid-template-columns:repeat(7,1fr);}
+  .fx-cell{position:relative;height:29px;display:flex;align-items:center;justify-content:center;font-family:'DM Mono',monospace;font-size:11px;}
+  .fx-cell .mk{position:absolute;bottom:1px;left:50%;width:4px;height:4px;margin-left:-2px;border-radius:50%;}
+  .fx-pin{position:absolute;left:50%;bottom:50%;width:26px;height:34px;margin-left:-13px;transform-origin:50% 100%;
+    animation:fxPin .62s cubic-bezier(.5,0,.7,1) .72s both;}
+  @keyframes fxPin{0%{opacity:0;transform:translateY(-210px);}18%{opacity:1;}70%{transform:translateY(0) scale(1.12,.78);}85%{transform:translateY(-7px);}100%{opacity:1;transform:none;}}
+  .fx-ring{position:absolute;left:50%;top:50%;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;border:2px solid;
+    animation:fxRing .7s ease-out 1.14s both;}
+  @keyframes fxRing{0%{opacity:0;transform:scale(.2);}20%{opacity:.9;}100%{opacity:0;transform:scale(2.5);}}
+  .fx-stamps{position:relative;height:168px;}
+  .fx-stamp{position:absolute;left:50%;top:50%;width:132px;height:132px;margin:-66px 0 0 -66px;border-radius:50%;border:4px double;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;}
+  .fx-stamp.old{opacity:.17;}
+  .fx-stamp.new{animation:fxStamp .5s cubic-bezier(.5,0,.8,.4) .38s both;}
+  @keyframes fxStamp{0%{opacity:0;transform:rotate(-26deg) scale(2.3);}62%{opacity:1;transform:rotate(-10deg) scale(.93);}100%{opacity:1;transform:rotate(-10deg) scale(1);}}
+  .day-in{animation:dayIn .38s ease both;}
+  @keyframes dayIn{from{opacity:0;transform:translateY(16px);}to{opacity:1;transform:none;}}
+  .day-fx{position:fixed;z-index:150;pointer-events:none;}
+  /* 地図（重なり順を中に閉じ込め、確認画面などが上に出るようにする） */
+  .map-box{isolation:isolate;position:relative;width:100%;height:min(54vh,440px);border-radius:12px;overflow:hidden;}
+  .map-box .leaflet-container{width:100%;height:100%;font-family:inherit;}
   /* safe area top padding — ステータスバー(約50px) + 余白16px を確保 */
   .safe-top{padding-top:max(72px, calc(env(safe-area-inset-top) + 16px));}
 </style>
@@ -196,15 +226,81 @@ function makeTheme(bg){
 }
 
 // -- storage --------------------------------------------
-function loadState(){
-  try{
-    const s=localStorage.getItem(STORAGE_KEY);
-    if(s) return JSON.parse(s);
-  }catch{}
-  return null;
+// 記録の本体は IndexedDB に置く。localStorage は全アプリ共用で約5MBしかないため、入る間だけ同じ内容の写しを残す
+// （今までの保存場所を読むほかのページと、IndexedDB が使えない時のため）。
+// どちらを使うかは savedAt で決める。写しが最後に書いた時（mirrorAt）と違えば、写しの方が後から変わっている。
+// 設定などの小さい値用。空きがなくて書けない時も、記録の操作は続ける。
+function lsSet(k,v){ try{ localStorage.setItem(k,v); }catch{} }
+const STATE_DB='photo-location', STATE_STORE='kv', STORE_FLAG='photo-loc-store';
+let mirrorAt=0, lastSavedAt=0, idbQueue=Promise.resolve(), idbNext=null;
+function idbRun(mode,fn){
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>reject(new Error('timeout')),6000);
+    const fail=e=>{clearTimeout(timer);reject(e||new Error('idb'));};
+    let q; try{ q=indexedDB.open(STATE_DB,1); }catch(e){ fail(e); return; }
+    q.onupgradeneeded=()=>q.result.createObjectStore(STATE_STORE);
+    q.onerror=()=>fail(q.error);
+    q.onsuccess=()=>{
+      const db=q.result;
+      try{
+        const t=db.transaction(STATE_STORE,mode), r=fn(t.objectStore(STATE_STORE));
+        t.oncomplete=()=>{clearTimeout(timer);db.close();resolve(r.result);};
+        t.onerror=t.onabort=()=>{db.close();fail(t.error);};
+      }catch(e){ db.close(); fail(e); }
+    };
+  });
 }
+function parseState(raw){
+  try{ const d=JSON.parse(raw); return d&&Array.isArray(d.records)&&Array.isArray(d.folders)?d:null; }catch{ return null; }
+}
+async function loadState(){
+  let raw=null, flag=null, kept=null, idbFailed=false;
+  try{ raw=localStorage.getItem(STORAGE_KEY); flag=localStorage.getItem(STORE_FLAG); }catch{}
+  const copy=raw?parseState(raw):null;
+  try{ kept=await idbRun('readonly',s=>s.get('state')); }catch{ idbFailed=true; }
+  // 本体が IndexedDB にしかないと分かっている時は、空や古い内容で始めて上書きしない。
+  if(idbFailed && (flag==='idb' || (flag && !copy))) throw new Error('load');
+  mirrorAt=copy?(copy.savedAt||0):0;
+  const main=kept?parseState(kept.json):null;
+  if(main && (!copy || mirrorAt===kept.mirrorAt)){ lastSavedAt=kept.savedAt; return main; }
+  if(main) idbRun('readwrite',s=>s.put(kept,'previous')).catch(()=>{}); // 写しを使う時は、使わない方も1つ残す
+  if(raw && !copy) idbRun('readwrite',s=>s.put(raw,'unreadable')).catch(()=>{});
+  lastSavedAt=mirrorAt;
+  return copy;
+}
+// どちらか一方にでも保存できれば true。
 function saveState(state){
-  try{ localStorage.setItem(STORAGE_KEY,JSON.stringify(state)); }catch{}
+  const savedAt=lastSavedAt=Math.max(Date.now(),lastSavedAt+1);
+  const json=JSON.stringify({...state,savedAt});
+  let copied=false;
+  try{ localStorage.setItem(STORAGE_KEY,json); mirrorAt=savedAt; copied=true; }catch{}
+  idbNext={json,savedAt,mirrorAt};
+  const job=idbQueue.then(async()=>{
+    if(idbNext?.savedAt!==savedAt) return true; // 続けて変わった時は最後の内容だけ書く
+    try{
+      await idbRun('readwrite',s=>s.put(idbNext,'state'));
+      try{ localStorage.setItem(STORE_FLAG,copied?'both':'idb'); }catch{}
+      return true;
+    }catch{
+      if(copied) try{ localStorage.setItem(STORE_FLAG,'copy'); }catch{}
+      return copied;
+    }
+  });
+  idbQueue=job;
+  return job;
+}
+
+// -- place name (OpenStreetMap Nominatim) ---------------
+async function fetchPlace(lat,lng){
+  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),8000);
+  try{
+    const res=await fetch(`https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&accept-language=ja`,{signal:ctl.signal});
+    if(!res.ok) throw new Error('http '+res.status);
+    const a=(await res.json()).address||{};
+    let place=a.city||a.town||a.village||a.county||a.state||null;
+    if(place&&a.state&&a.state!==place) place=a.state+' '+place;
+    return place;
+  }finally{ clearTimeout(timer); }
 }
 
 // -- Modal ----------------------------------------------
@@ -262,9 +358,9 @@ function calcSun(dateStr, lat, lng){
   var rMin = 720 - Ha * 4 - EqT - off + tzOff;
   var sMin = 720 + Ha * 4 - EqT - off + tzOff;
   function minsToTime(m){
-    var tot = ((m % 1440) + 1440) % 1440;
+    var tot = ((Math.round(m) % 1440) + 1440) % 1440;
     var hr = Math.floor(tot / 60);
-    var mn = Math.round(tot % 60);
+    var mn = tot % 60;
     return String(hr).padStart(2,'0') + ':' + String(mn).padStart(2,'0');
   }
   return {rise: minsToTime(rMin), set: minsToTime(sMin)};
@@ -471,15 +567,299 @@ function Compass({th, locating, gpsPos}){
 }
 
 // -- App ------------------------------------------------
-function App(){
-  // load persisted state
-  const persisted = loadState();
+// -- 演出 -----------------------------------------------
+function RecordFx({fx,th}){
+  const [y,m,d]=fx.date.split('-').map(Number);
+  const card={background:th.modalBg,border:`1px solid ${th.accentBorder}`};
+  if(fx.kind==='revisit'){
+    const old=Math.min(4,fx.count-1);
+    const face=h(React.Fragment,null,
+      h('div',{style:{fontSize:11,letterSpacing:3}},'再訪'),
+      h('div',{style:{fontFamily:'DM Mono',fontSize:30,lineHeight:1.1}},fx.count,h('span',{style:{fontSize:13}},'回目')),
+      h('div',{style:{fontFamily:'DM Mono',fontSize:11}},fx.date.replace(/-/g,'.')));
+    return h('div',{className:'fx','aria-hidden':true},
+      h('div',{className:'fx-card',style:card},
+        h('div',{className:'fx-stamps'},
+          [...Array(old)].map((_,i)=>h('div',{key:i,className:'fx-stamp old',
+            style:{color:fx.color,borderColor:fx.color,transform:`translate(${[-34,32,-22,28][i]}px,${[-12,-16,16,14][i]}px) rotate(${[14,-22,8,-6][i]}deg)`}})),
+          h('div',{className:'fx-stamp new',style:{color:fx.color,borderColor:fx.color,background:th.modalBg+'cc'}},face)
+        )
+      )
+    );
+  }
+  const first=new Date(y,m-1,1).getDay(), days=new Date(y,m,0).getDate();
+  return h('div',{className:'fx','aria-hidden':true},
+    h('div',{className:'fx-card after',style:card},
+      h('div',{style:{textAlign:'center',fontFamily:'DM Mono',fontSize:12,color:th.textSub,letterSpacing:2,marginBottom:8}},y+'.'+String(m).padStart(2,'0')),
+      h('div',{className:'fx-grid'},
+        [...Array(first)].map((_,i)=>h('div',{key:'e'+i,className:'fx-cell'})),
+        [...Array(days)].map((_,i)=>h('div',{key:i,className:'fx-cell',style:{color:i+1===d?th.accent:th.textSub}},
+          i+1,
+          fx.marks[i+1]&&h('span',{className:'mk',style:{background:fx.marks[i+1]}}),
+          i+1===d&&h(React.Fragment,null,
+            h('span',{className:'fx-ring',style:{borderColor:fx.color}}),
+            h('svg',{className:'fx-pin',viewBox:'0 0 26 34',style:{zIndex:1}},
+              h('path',{d:'M13 33C13 33 24 20 24 12A11 11 0 0 0 2 12C2 20 13 33 13 33Z',fill:fx.color,stroke:'#fff',strokeWidth:1.5}),
+              h('circle',{cx:13,cy:12,r:4,fill:'#fff'}))
+          )
+        ))
+      )
+    ),
+    h('svg',{className:'fx-iris',viewBox:'-100 -100 200 200',preserveAspectRatio:'xMidYMid slice'},
+      h('g',{className:'turn'},
+        [...Array(8)].map((_,i)=>h('g',{key:i,transform:`rotate(${i*45})`},
+          h('path',{className:'blade',d:'M-420 0H420V-420H-420Z',fill:i%2?'#17171c':'#202027',stroke:'#3a3a44',strokeWidth:.6}))))
+    )
+  );
+}
+
+// 押した日付のマスが、日付の画面の大きさまで広がって消える。
+function DayFx({fx}){
+  const ref=useRef(null);
+  React.useLayoutEffect(()=>{
+    const el=ref.current, w=Math.min(480,innerWidth)-24, r=fx.rect;
+    const from={left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px',borderRadius:'8px'};
+    const to={left:(innerWidth-w)/2+'px',top:'150px',width:w+'px',height:Math.max(200,innerHeight-190)+'px',borderRadius:'14px'};
+    const a=el.animate?.([{...from,opacity:.9},{...to,opacity:.55,offset:.62},{...to,opacity:0}],{duration:560,easing:'cubic-bezier(.2,.8,.2,1)',fill:'both'});
+    return ()=>a?.cancel();
+  },[]);
+  return h('div',{ref,className:'day-fx','aria-hidden':true,style:{opacity:0,background:fx.color}});
+}
+
+// -- 地図 -----------------------------------------------
+const LEAFLET='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/';
+let leafletJob=null;
+function loadLeaflet(){
+  if(window.L) return Promise.resolve(window.L);
+  if(leafletJob) return leafletJob;
+  const add=(tag,props)=>new Promise((resolve,reject)=>{
+    const el=Object.assign(document.createElement(tag),{crossOrigin:'anonymous'},props);
+    el.onload=resolve; el.onerror=()=>{el.remove();reject(new Error('leaflet'));};
+    document.head.appendChild(el);
+  });
+  return leafletJob=Promise.all([
+    add('link',{rel:'stylesheet',href:LEAFLET+'leaflet.css',integrity:'sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY='}),
+    add('script',{src:LEAFLET+'leaflet.js',integrity:'sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo='}),
+  ]).then(()=>window.L).catch(e=>{leafletJob=null;throw e;});
+}
+const GSI='<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank">地理院タイル</a>';
+const MAP_BASES=[
+  {id:'pale', label:'地図', url:'https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', max:18, by:GSI},
+  {id:'photo',label:'航空写真', url:'https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg', max:18, by:GSI},
+  {id:'osm',  label:'海外', url:'https://tile.openstreetmap.org/{z}/{x}/{y}.png', max:19, by:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>'},
+];
+const spotKey=r=>String(r.spotId||r.id);
+function MapView({th,records,folders,onOpenDay,inputSt}){
+  const box=useRef(null), map=useRef(null), tiles=useRef(null), pins=useRef(null), me=useRef(null);
+  const [ready,setReady]=useState(false), [failed,setFailed]=useState(false), [tileErr,setTileErr]=useState(false);
+  const [base,setBase]=useState(()=>MAP_BASES.some(b=>b.id===localStorage.getItem('photo-loc-map'))?localStorage.getItem('photo-loc-map'):'pale');
+  const [folderId,setFolderId]=useState('all');
+  const [step,setStep]=useState(null);      // null=すべて、数字=その月まで
+  const [playing,setPlaying]=useState(false);
+  const [sel,setSel]=useState(null);
+  const [pos,setPos]=useState(null), [posMsg,setPosMsg]=useState('');
+  const colorOf=id=>folders.find(f=>f.id===id)?.color||'#888';
+
+  const shown=React.useMemo(()=>records.filter(r=>Number.isFinite(r.lat)&&Number.isFinite(r.lng)&&(folderId==='all'||r.folderId===folderId)),[records,folderId]);
+  const months=React.useMemo(()=>[...new Set(shown.map(r=>r.date.slice(0,7)))].sort(),[shown]);
+  const until=step===null?null:months[Math.min(step,months.length-1)];
+  const spots=React.useMemo(()=>{
+    const m=new Map();
+    shown.forEach(r=>{
+      if(until&&r.date.slice(0,7)>until) return;
+      const k=spotKey(r); if(!m.has(k)) m.set(k,[]); m.get(k).push(r);
+    });
+    return [...m].map(([key,recs])=>{
+      recs.sort((a,b)=>(b.date+b.time).localeCompare(a.date+a.time));
+      return {key,recs,last:recs[0],since:recs[recs.length-1].date.slice(0,7),
+        visits:Math.max(recs.length,...recs.map(r=>r.visitCount||1))};
+    });
+  },[shown,until]);
+  const selSpot=spots.find(s=>s.key===sel);
+
+  const start=useCallback(()=>{
+    setFailed(false);
+    loadLeaflet().then(L=>{
+      if(!box.current||map.current) return;
+      map.current=L.map(box.current,{renderer:L.canvas({tolerance:8,padding:.4}),zoomControl:false}).setView([36.2,137.5],5);
+      map.current.attributionControl.setPrefix('');
+      L.control.zoom({position:'topright'}).addTo(map.current);
+      pins.current=L.layerGroup().addTo(map.current);
+      map.current.on('click',()=>setSel(null));
+      setReady(true);
+    }).catch(()=>setFailed(true));
+  },[]);
+  useEffect(()=>{ start(); return ()=>{ map.current?.remove(); map.current=null; }; },[]);
+
+  useEffect(()=>{
+    if(!ready) return;
+    const b=MAP_BASES.find(x=>x.id===base);
+    lsSet('photo-loc-map',base);
+    tiles.current?.remove(); setTileErr(false);
+    tiles.current=L.tileLayer(b.url,{maxZoom:19,maxNativeZoom:b.max,attribution:b.by}).addTo(map.current);
+    tiles.current.on('tileerror',()=>setTileErr(true)).on('tileload',()=>setTileErr(false));
+  },[ready,base]);
+
+  // 開いた時とフォルダーを変えた時だけ、全部のピンが入る範囲に合わせる
+  useEffect(()=>{
+    if(!ready||!shown.length) return;
+    map.current.fitBounds(shown.map(r=>[r.lat,r.lng]),{padding:[36,36],maxZoom:15,animate:false});
+  },[ready,folderId]);
+
+  useEffect(()=>{
+    if(!ready) return;
+    pins.current.clearLayers();
+    const fresh=[];
+    // 小さいピンが大きいピンの下に隠れないよう、大きい順に描く
+    [...spots].sort((a,b)=>b.visits-a.visits).forEach(s=>{
+      const size=7+Math.min(11,Math.sqrt(s.visits-1)*4), on=s.key===sel;
+      const c=L.circleMarker([s.last.lat,s.last.lng],{radius:size+(on?3:0),weight:on?4:2,color:on?'#1a1814':'#fff',
+        fillColor:colorOf(s.last.folderId),fillOpacity:.92,bubblingMouseEvents:false});
+      c.on('click',()=>setSel(s.key)).addTo(pins.current);
+      if(playing&&s.since===until){ c.setRadius(size*1.9); fresh.push([c,size]); }
+    });
+    if(!fresh.length) return;
+    const t=setTimeout(()=>fresh.forEach(([c,size])=>c.setRadius(size)),220);
+    return ()=>clearTimeout(t);
+  },[ready,spots,sel,folders]);
+
+  useEffect(()=>{
+    if(!playing) return;
+    const t=setTimeout(()=>{
+      if(step>=months.length-1){ setPlaying(false); setStep(null); }
+      else setStep(step+1);
+    },Math.max(260,Math.min(800,12000/months.length)));
+    return ()=>clearTimeout(t);
+  },[playing,step,months.length]);
+
+  function locate(){
+    if(!navigator.geolocation){ setPosMsg('このブラウザは位置情報に対応していません'); return; }
+    setPosMsg('現在地を取得中...');
+    navigator.geolocation.getCurrentPosition(p=>{
+      if(!map.current) return;
+      const c={lat:p.coords.latitude,lng:p.coords.longitude};
+      setPos(c); setPosMsg('');
+      me.current?.remove();
+      me.current=L.circleMarker([c.lat,c.lng],{radius:8,weight:3,color:'#fff',fillColor:'#2f7de0',fillOpacity:1,interactive:false}).addTo(map.current);
+      map.current.setView([c.lat,c.lng],14);
+    },()=>setPosMsg('位置情報を取得できませんでした'),{enableHighAccuracy:true,timeout:12000});
+  }
+  const near=pos?spots.map(s=>({s,km:distKm(pos.lat,pos.lng,s.last.lat,s.last.lng)})).sort((a,b)=>a.km-b.km).slice(0,3):[];
+  const nameOf=s=>s.recs.map(r=>r.memo&&r.memo.replace(/\n?--- 天気:.*$/s,'').trim().split('\n')[0]).find(Boolean)||s.last.place||'名前なしの場所';
+  const btn=on=>({background:on?th.tabActive:th.cardBg,color:on?th.tabActiveTxt:th.text,border:`1px solid ${on?th.tabActive:th.cardBorder}`,
+    borderRadius:8,padding:'0 12px',height:40,fontSize:13,whiteSpace:'nowrap'});
+  const card={padding:'12px 14px',borderRadius:10,background:th.cardBg,border:`1px solid ${th.cardBorder}`};
+
+  return h('div',{style:{display:'flex',flexDirection:'column',gap:12}},
+    h('select',{value:folderId,'aria-label':'フォルダー',onChange:e=>{setFolderId(e.target.value);setStep(null);setPlaying(false);setSel(null);},
+      style:{...inputSt,cursor:'pointer'}},
+      h('option',{value:'all'},'すべてのフォルダー'),
+      folders.map(f=>h('option',{key:f.id,value:f.id},f.name))),
+    h('div',{className:'map-box',style:{border:`1px solid ${th.cardBorder}`,background:th.cardBg}},
+      h('div',{ref:box,style:{width:'100%',height:'100%'}}),
+      !ready&&h('div',{style:{position:'absolute',inset:0,display:'flex',flexDirection:'column',gap:12,alignItems:'center',justifyContent:'center',fontSize:13,color:th.textSub}},
+        failed?'地図を読み込めませんでした':'地図を準備中...',
+        failed&&h('button',{onClick:start,style:btn(false)},'もう一度読み込む'))
+    ),
+    tileErr&&h('div',{style:{fontSize:12,color:th.textSub}},'地図の画像を読み込めない所があります。ピンはそのまま使えます。'),
+    h('div',{style:{display:'flex',gap:8,flexWrap:'wrap'}},
+      MAP_BASES.map(b=>h('button',{key:b.id,onClick:()=>setBase(b.id),'aria-pressed':base===b.id,style:btn(base===b.id)},b.label)),
+      h('button',{onClick:locate,disabled:!ready,style:{...btn(false),marginLeft:'auto'}},'📍 現在地')),
+    posMsg&&h('div',{style:{fontSize:12,color:th.textSub}},posMsg),
+
+    selSpot&&h('div',{style:card},
+      h('div',{style:{display:'flex',justifyContent:'space-between',gap:10,alignItems:'flex-start'}},
+        h('div',{style:{minWidth:0}},
+          h('div',{style:{fontSize:15,color:th.text,overflowWrap:'anywhere'}},nameOf(selSpot)),
+          h('div',{style:{fontSize:12,color:th.textSub,marginTop:3}},
+            [selSpot.last.place,selSpot.visits>1?selSpot.visits+'回訪問':null].filter(Boolean).join(' · '))),
+        h('a',{href:`https://www.google.com/maps?q=${selSpot.last.lat},${selSpot.last.lng}`,target:'_blank',
+          style:{color:th.accent,textDecoration:'none',fontSize:12,flexShrink:0,border:`1px solid ${th.accentBorder}`,borderRadius:6,padding:'8px 10px'}},'Googleマップ')),
+      h('div',{style:{display:'flex',gap:6,flexWrap:'wrap',marginTop:10}},
+        [...new Set(selSpot.recs.map(r=>r.date))].slice(0,12).map(d=>h('button',{key:d,onClick:e=>onOpenDay(d,e.currentTarget),
+          style:{...btn(false),fontFamily:'DM Mono',fontSize:12,padding:'0 10px',height:36}},d.replace(/-/g,'/'))))),
+
+    near.length>0&&h('div',{style:card},
+      h('div',{style:{fontSize:12,color:th.textSub,marginBottom:4}},'現在地から近い撮影地'),
+      near.map(({s,km})=>h('button',{key:s.key,onClick:()=>{setSel(s.key);map.current.setView([s.last.lat,s.last.lng],16);},
+        style:{display:'flex',width:'100%',gap:8,alignItems:'center',background:'none',border:'none',color:th.text,fontSize:13,padding:'9px 0',textAlign:'left'}},
+        h('span',{style:{width:9,height:9,borderRadius:'50%',background:colorOf(s.last.folderId),flexShrink:0}}),
+        h('span',{style:{flex:1,minWidth:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},nameOf(s)),
+        h('span',{style:{fontFamily:'DM Mono',fontSize:12,color:th.accent}},fmtDist(km))))),
+
+    months.length>1&&h('div',{style:card},
+      h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:10,marginBottom:8}},
+        h('div',{style:{fontSize:13,color:th.text}},
+          (until?until.replace('-','年').replace('年0','年')+'月まで':'すべての期間')+' · '+spots.length+'か所'),
+        h('button',{onClick:()=>{
+            if(playing){ setPlaying(false); return; }
+            setSel(null); if(step===null||step>=months.length-1) setStep(0); setPlaying(true);
+          },style:btn(playing)},playing?'⏸ 止める':'▶ 足あとをたどる')),
+      h('input',{type:'range',min:0,max:months.length-1,value:step===null?months.length-1:Math.min(step,months.length-1),'aria-label':'表示する月',
+        onChange:e=>{const v=Number(e.target.value);setPlaying(false);setStep(v>=months.length-1?null:v);},
+        style:{width:'100%',height:28,accentColor:th.accent}})),
+    shown.length===0&&h('div',{style:{textAlign:'center',color:th.textSub,fontSize:13,padding:12}},'この条件の記録はまだありません')
+  );
+}
+
+function App({persisted}){
   const [folders,setFolders] = useState(persisted?.folders || [{id:'f1',name:'未分類',color:'#888'}]);
   const [records,setRecords] = useState(persisted?.records || []);
   const [bgColor,setBgColor] = useState(persisted?.bgColor || '#faf6ef');
 
   // persist on change  lastActive 
-  useEffect(()=>{ saveState({folders,records,bgColor}); },[folders,records,bgColor]);
+  const [saveFailed,setSaveFailed] = useState(false);
+  useEffect(()=>{
+    let live=true;
+    saveState({folders,records,bgColor}).then(ok=>{ if(live) setSaveFailed(!ok); });
+    return ()=>{ live=false; };
+  },[folders,records,bgColor]);
+
+  // 地名は記録を保存した後に取得する。取れなかった分は、電波が戻った時や次に開いた時に取り直す。
+  const recordsRef = useRef(records); recordsRef.current = records;
+  const placeBusy  = useRef(false);
+  const fillPlaces = useCallback(async()=>{
+    if(placeBusy.current) return;
+    placeBusy.current=true;
+    const missed=new Set();
+    try{
+      while(navigator.onLine!==false && missed.size<2){
+        const r=recordsRef.current.find(x=>x.placePending&&!x.place&&!missed.has(x.id));
+        if(!r) break;
+        try{
+          const place=await fetchPlace(r.lat,r.lng);
+          setRecords(p=>p.map(x=>{
+            if(x.id!==r.id) return x;
+            const {placePending,...rest}=x;
+            return {...rest,place:x.place||place};
+          }));
+        }catch{ missed.add(r.id); }
+        await new Promise(ok=>setTimeout(ok,1100)); // 地名サービスの決まり（1秒に1回まで）
+      }
+    }finally{ placeBusy.current=false; }
+  },[]);
+  useEffect(()=>{ fillPlaces(); },[records]);
+  useEffect(()=>{
+    const again=()=>{ if(!document.hidden) fillPlaces(); };
+    window.addEventListener('online',again);
+    document.addEventListener('visibilitychange',again);
+    return ()=>{ window.removeEventListener('online',again); document.removeEventListener('visibilitychange',again); };
+  },[]);
+
+  // 演出のオンオフ。端末の「視差効果を減らす」は見ず、この設定だけで決める。
+  const [anim,setAnim]   = useState(()=>localStorage.getItem('photo-loc-anim')!=='off');
+  const [fx,setFx]       = useState(null);
+  const [dayFx,setDayFx] = useState(null);
+  useEffect(()=>{ lsSet('photo-loc-anim',anim?'on':'off'); if(!anim){setFx(null);setDayFx(null);} },[anim]);
+  useEffect(()=>{ if(!fx) return; const t=setTimeout(()=>setFx(null),2900); return ()=>clearTimeout(t); },[fx]);
+  useEffect(()=>{ if(!dayFx) return; const t=setTimeout(()=>setDayFx(null),620); return ()=>clearTimeout(t); },[dayFx]);
+  function playRecordFx(rec,kind,count){
+    if(!anim) return;
+    const colorOf=id=>folders.find(f=>f.id===id)?.color||'#888';
+    const marks={};
+    records.forEach(r=>{ if(r.date.slice(0,7)===rec.date.slice(0,7)) marks[Number(r.date.slice(8))]=colorOf(r.folderId); });
+    setFx({id:rec.id,kind,count,date:rec.date,color:colorOf(rec.folderId),marks});
+  }
 
   // 5
   const RESET_MS = 5 * 60 * 1000;
@@ -493,7 +873,7 @@ function App(){
         setSelFolder(null);
         setSelDate(null);
       }
-      localStorage.setItem(LS_KEY, Date.now());
+      lsSet(LS_KEY, Date.now());
     }
 
     // 
@@ -506,7 +886,7 @@ function App(){
     document.addEventListener('visibilitychange', onVisible);
     // 30
     const timer = setInterval(()=>{
-      localStorage.setItem(LS_KEY, Date.now());
+      lsSet(LS_KEY, Date.now());
     }, 30000);
 
     return ()=>{
@@ -541,11 +921,10 @@ function App(){
   });
   const setTgtFolderAndSave = (fid)=>{
     setTgtFolder(fid);
-    if(fid) localStorage.setItem('photo-loc-last-folder', fid);
+    if(fid) lsSet('photo-loc-last-folder', fid);
   };
   const [locating,setLocating] = useState(false);
   const [locErr,setLocErr]     = useState(null);
-  const [flash,setFlash]       = useState(false);
   const [okMsg,setOkMsg]       = useState(null);
 
   // gps position for map preview
@@ -558,7 +937,7 @@ function App(){
 
   // 
   useEffect(()=>{
-    if(weather) localStorage.setItem('photo-loc-weather',weather);
+    if(weather) lsSet('photo-loc-weather',weather);
     else localStorage.removeItem('photo-loc-weather');
   },[weather]);
 
@@ -595,7 +974,7 @@ function App(){
   const [showSettings,setShowSettings]       = useState(false);
   const [fontScale,setFontScale]             = useState(()=>parseFloat(localStorage.getItem('photo-loc-fontscale')||'1'));
   useEffect(()=>{
-    localStorage.setItem('photo-loc-fontscale', fontScale);
+    lsSet('photo-loc-fontscale', fontScale);
   },[fontScale]);
   const [customBg,setCustomBg]               = useState(bgColor);
   const [showDataModal,setShowDataModal]     = useState(false);
@@ -614,17 +993,37 @@ function App(){
   });
 
   // -- export / import --
-  function exportData(){
+  const lastBackupAt = parseInt(localStorage.getItem('photo-loc-last-backup')||'0');
+  const addedCount   = records.filter(r=>r.id>lastBackupAt).length; // 前回のバックアップの後に増えた記録
+  function backupFile(){
     const data = JSON.stringify({folders,records,bgColor,exportedAt:new Date().toISOString()},null,2);
-    const blob = new Blob([data],{type:'application/json'});
-    const url  = URL.createObjectURL(blob);
-    const a    = document.createElement('a');
-    const date = new Date().toISOString().slice(0,10);
-    const name = exportFileName.trim() ? exportFileName.trim().replace(/\.json$/,'') : `photo-location-${date}`;
-    a.href = url; a.download = `${name}.json`;
-    a.click(); URL.revokeObjectURL(url);
-    localStorage.setItem('photo-loc-last-backup', Date.now());
+    const name = exportFileName.trim() ? exportFileName.trim().replace(/\.json$/,'') : `photo-location-${toYMD(new Date())}`;
+    return new File([data],`${name}.json`,{type:'application/json'});
+  }
+  function markBackup(at){
+    lsSet('photo-loc-last-backup', at);
     setBackupWarning(false);
+  }
+  const canShareFile = (()=>{
+    try{ return !!navigator.canShare?.({files:[new File(['{}'],'a.json',{type:'application/json'})]}); }catch{ return false; }
+  })();
+  async function shareBackup(){
+    const at=Date.now();
+    try{
+      await navigator.share({files:[backupFile()]});
+      markBackup(at); setImportMsg('✓ バックアップを渡しました');
+    }catch(e){
+      if(e?.name!=='AbortError') setImportMsg('⚠ 共有できませんでした。「ダウンロードで保存」を使ってください');
+    }
+  }
+  function exportData(){
+    const file = backupFile();
+    const url  = URL.createObjectURL(file);
+    const a    = document.createElement('a');
+    a.href = url; a.download = file.name;
+    a.click(); setTimeout(()=>URL.revokeObjectURL(url),60000);
+    markBackup(Date.now());
+    setImportMsg(null);
   }
 
   function exportFiltered(filterFn, label){
@@ -638,8 +1037,6 @@ function App(){
     const date = new Date().toISOString().slice(0,10);
     a.href = url; a.download = `photo-location-${label}-${date}.json`;
     a.click(); URL.revokeObjectURL(url);
-    localStorage.setItem('photo-loc-last-backup', Date.now());
-    setBackupWarning(false);
   }
 
   function importData(e){
@@ -832,45 +1229,25 @@ function App(){
       async pos=>{
         const now=new Date();
         const fid=tgtFolder||folders[0]?.id||null;
-        if(fid) localStorage.setItem('photo-loc-last-folder', fid);
+        if(fid) lsSet('photo-loc-last-folder', fid);
         const lat=pos.coords.latitude, lng=pos.coords.longitude;
-
-        // OpenStreetMap Nominatim
-        let place = null;
-        try{
-          const res = await fetch(
-            `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&accept-language=ja`,
-            {headers:{'Accept-Language':'ja'}}
-          );
-          const data = await res.json();
-          const a = data.address||{};
-          // 
-          place = a.city||a.town||a.village||a.county||a.state||null;
-          // 
-          if(place && a.state && a.state!==place) place = a.state+' '+place;
-        }catch{}
 
         const rec={id:Date.now(),folderId:fid,date:toYMD(now),time:fmt(now),
           lat,lng,accuracy:Math.round(pos.coords.accuracy),
-          memo:buildMemoWithWeather(memo.trim(),weather),weather,place,
+          memo:buildMemoWithWeather(memo.trim(),weather),weather,place:null,placePending:true,
           visitCount:inputVisitCount>1?inputVisitCount:null};
 
         // 100m以内の既存記録を検索
         const nearby = records.filter(r=>distKm(lat,lng,r.lat,r.lng)*1000<=50);
         if(nearby.length>0){
-          setNearbyModal({rec, nearby, place});
+          setNearbyModal({rec, nearby});
           setGpsPos({lat,lng,acc:Math.round(pos.coords.accuracy)});
           setLocating(false);
           return;
         }
 
-        setRecords(p=>[rec,...p]);
         setGpsPos({lat,lng,acc:Math.round(pos.coords.accuracy)});
-        setMemo('');setFlash(true);setInputVisitCount(1);
-        localStorage.setItem('photo-loc-last-record', Date.now());
-        const fn=folders.find(f=>f.id===fid)?.name||'未分類';
-        setOkMsg(`📍 記録しました${place?' — '+place:''} → ${fn}`);
-        setTimeout(()=>setFlash(false),600);
+        commitRecord(rec);
         setLocating(false);
       },
       err=>{
@@ -879,7 +1256,24 @@ function App(){
       },
       {enableHighAccuracy:true,timeout:12000}
     );
-  },[memo,tgtFolder,folders,records,weather]);
+  },[memo,tgtFolder,folders,records,weather,inputVisitCount,anim]);
+
+  // 記録を1件加え、入力欄を元に戻す（通常・新しい場所・再訪・座標入力で共通）
+  function commitRecord(rec,revisit){
+    if(revisit) setRecords(p=>[rec,...p.map(r=>r.id===revisit.target.id?{...r,spotId:rec.spotId}:r)]);
+    else setRecords(p=>[rec,...p]);
+    setMemo('');setInputVisitCount(1);
+    lsSet('photo-loc-last-record', Date.now());
+    navigator.storage?.persist?.().catch(()=>{});
+    const fn=folders.find(f=>f.id===rec.folderId)?.name||'未分類';
+    setOkMsg(revisit?`🔄 再訪を記録しました（${rec.visitCount}回目） → ${fn}`:`📍 記録しました → ${fn}`);
+    playRecordFx(rec,revisit?'revisit':'new',rec.visitCount);
+  }
+  // 同じ場所の記録のうち、いちばん大きい訪問回数の次
+  function nextVisit(target){
+    const key=spotKey(target);
+    return Math.max(...records.filter(r=>spotKey(r)===key).map(r=>r.visitCount||1))+1;
+  }
 
   function deleteRecord(id){ setRecords(p=>p.filter(r=>r.id!==id)); }
   function moveRecord(id,newFid){ setRecords(p=>p.map(r=>r.id===id?{...r,folderId:newFid}:r));setMoveModal(null); }
@@ -955,24 +1349,12 @@ function App(){
 
     const now = manualDateTime ? new Date(manualDateTime) : new Date();
     const fid=tgtFolder||folders[0]?.id||null;
-    let place=null;
-    try{
-      const res=await fetch(`https://nominatim.openstreetmap.org/reverse?lat=${coords.lat}&lon=${coords.lng}&format=json&accept-language=ja`);
-      const data=await res.json();
-      const a=data.address||{};
-      place=a.city||a.town||a.village||a.county||a.state||null;
-      if(place&&a.state&&a.state!==place) place=a.state+' '+place;
-    }catch{}
     const rec={id:Date.now(),folderId:fid,date:toYMD(now),time:fmt(now),
-      lat:coords.lat,lng:coords.lng,accuracy:null,memo:buildMemoWithWeather(memo.trim(),weather),weather,place,
+      lat:coords.lat,lng:coords.lng,accuracy:null,memo:buildMemoWithWeather(memo.trim(),weather),weather,place:null,placePending:true,
       visitCount:inputVisitCount>1?inputVisitCount:null};
-    setRecords(p=>[rec,...p]);
     setGpsPos({lat:coords.lat,lng:coords.lng,acc:null});
-    setManualCoords(''); setManualDateTime(''); setMemo(''); setFlash(true); setShowManualInput(false); setInputVisitCount(1);
-    localStorage.setItem('photo-loc-last-record', Date.now());
-    const fn=folders.find(f=>f.id===fid)?.name||'未分類';
-    setOkMsg(`📍 記録${place?' — '+place:''} → ${fn}`);
-    setTimeout(()=>setFlash(false),600);
+    setManualCoords(''); setManualDateTime(''); setShowManualInput(false);
+    commitRecord(rec);
     setLocating(false);
   }
 
@@ -1034,19 +1416,36 @@ function App(){
   const byDate     = activeRecs.reduce((a,r)=>{if(!a[r.date])a[r.date]=[];a[r.date].push(r);return a;},{});
   const prevM = ()=>{ if(calM===0){setCalM(11);setCalY(y=>y-1);}else setCalM(m=>m-1); };
   const nextM = ()=>{ if(calM===11){setCalM(0);setCalY(y=>y+1);}else setCalM(m=>m+1); };
-  function openDay(ymd){setSelDate(ymd);setView('detail');}
+  function openDay(ymd,el){
+    if(anim&&el){
+      const r=el.getBoundingClientRect(), fid=(byDate[ymd]||records.filter(x=>x.date===ymd))[0]?.folderId;
+      setDayFx({id:Date.now(),rect:{left:r.left,top:r.top,width:r.width,height:r.height},color:folders.find(f=>f.id===fid)?.color||th.accent});
+    }
+    setSelDate(ymd);setView('detail');
+  }
+  function openDayFromMap(ymd,el){
+    setSelFolder(null);setOwnerFilter('all');
+    setCalY(Number(ymd.slice(0,4)));setCalM(Number(ymd.slice(5,7))-1);
+    openDay(ymd,el);
+  }
   const dayRecs = selDate?(byDate[selDate]||[]):[];
 
   // -- render --------------------------------------------
   return h('div',{id:'app',style:{background:bgColor,color:th.text,minHeight:'100vh',width:'100%',overflowX:'hidden',display:'flex',flexDirection:'column',alignItems:'center',transition:'background .4s,color .3s'}},
-    h('div',{className:`flash${flash?' on':''}`}),
+    fx && h(RecordFx,{key:fx.id,fx,th}),
+    dayFx && h(DayFx,{key:dayFx.id,fx:dayFx}),
+    saveFailed && h('div',{role:'alert',style:{padding:'12px 16px max(12px,env(safe-area-inset-bottom))',background:'#a8321e',color:'#fff',
+      display:'flex',alignItems:'center',justifyContent:'center',gap:12,position:'fixed',left:0,right:0,bottom:0,zIndex:180}},
+      h('div',{style:{fontSize:13,lineHeight:1.6,maxWidth:320}},'この端末に保存できませんでした。閉じる前にバックアップを取ってください。'),
+      h('button',{onClick:()=>{setShowDataModal(true);setImportMsg(null);},
+        style:{background:'#fff',color:'#a8321e',border:'none',borderRadius:8,padding:'10px 12px',fontSize:13,flexShrink:0}},'バックアップ')),
     backupWarning && h('div',{style:{
       width:'100%',maxWidth:480,padding:'10px 16px',margin:'0 auto',
       background:'rgba(192,90,58,0.12)',borderBottom:'1px solid rgba(192,90,58,0.3)',
       display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,
     }},
       h('div',{style:{fontSize:12,color:'#c05a3a',lineHeight:1.5}},
-        '⚠ 最後のバックアップから7日以上経過しています。💾からバックアップを取ることをおすすめします。'
+        '⚠ 最後のバックアップから7日以上経過しています'+(addedCount?`（増えた記録 ${addedCount}件）`:'')+'。💾からバックアップを取ることをおすすめします。'
       ),
       h('button',{onClick:()=>setBackupWarning(false),
         style:{background:'none',border:'none',color:'#c05a3a',fontSize:16,cursor:'pointer',flexShrink:0,padding:'0 4px'}},
@@ -1092,7 +1491,7 @@ function App(){
       cancelLabel: confirm.type==='restore' ? 'いいえ' : null,
       onLite: confirm.type==='deleteFiltered' ? ()=>{
         setRecords(p=>p.map(r=>confirm.filterFn(r)
-          ? {id:r.id,folderId:r.folderId,date:r.date,time:r.time,lat:r.lat,lng:r.lng,place:r.place,fav:r.fav,visitCount:r.visitCount,lite:true}
+          ? {id:r.id,folderId:r.folderId,date:r.date,time:r.time,lat:r.lat,lng:r.lng,place:r.place,fav:r.fav,visitCount:r.visitCount,...(r.spotId?{spotId:r.spotId}:{}),lite:true}
           : r));
         setConfirm(null);
       } : null,
@@ -1190,14 +1589,18 @@ function App(){
           placeholder:`ファイル名（省略時: photo-location-${new Date().toISOString().slice(0,10)}）`,
           style:{...inputSt,fontSize:16,marginBottom:8}
         }),
-        h('button',{onClick:exportData,style:{
+        h('div',{style:{fontSize:12,color:th.text,marginBottom:8}},
+          lastBackupAt ? `前回 ${toYMD(new Date(lastBackupAt)).replace(/-/g,'/')} · その後に増えた記録 ${addedCount}件` : 'まだバックアップがありません'),
+        h('button',{onClick:canShareFile?shareBackup:exportData,style:{
           width:'100%',background:th.accentBg,border:`1px solid ${th.accentBorder}`,
           borderRadius:10,color:th.accent,padding:'12px',fontSize:14,cursor:'pointer',
           display:'flex',alignItems:'center',justifyContent:'center',gap:8,fontFamily:'inherit',
         }},
           h('span',{style:{fontSize:18}},'💾'),
-          'JSONファイルに保存'
+          canShareFile?'バックアップを保存・送る':'JSONファイルに保存'
         ),
+        canShareFile && h('button',{onClick:exportData,style:{width:'100%',background:'none',border:'none',color:th.textSub,padding:'12px',fontSize:13,textDecoration:'underline'}},
+          'ダウンロードで保存'),
         h('div',{style:{fontSize:11,color:th.text,opacity:0.7,marginTop:6,textAlign:'center'}},
           'ダウンロードしたファイルを新しい端末で読み込むと復元できます')
       ),
@@ -1350,7 +1753,7 @@ function App(){
           '相手のバックアップファイルを自分のデータに追加します。',h('br'),
           'フォルダーは「名前 / フォルダー名」で区別されます。',h('br'),
           h('span',{style:{color:th.accent}},'2回目以降は新しい記録だけ追加されます（重複スキップ）。'),h('br'),
-          h('span',{style:{color:th.textMuted}},'人数の上限はありませんが、全データで約5MBまでのため自分含めて5〜10人が目安です。'),h('br'),
+          h('span',{style:{color:th.textMuted}},'人数の上限はありません。'),h('br'),
           h('span',{style:{color:th.textMuted}},'友達の撮影地確認や情報共有に活用するのがおすすめです。')
         ),
         h('input',{
@@ -1407,7 +1810,7 @@ function App(){
       h('div',{style:{height:1,background:th.divider,margin:'16px 0'}}),
       h('div',{style:{fontSize:11,color:th.text,opacity:0.7,lineHeight:1.8}},
         h('div',{style:{fontSize:11,color:th.text,opacity:0.7,lineHeight:1.8}},
-          '① 今の端末で「JSONファイルに保存」',h('br'),
+          '① 今の端末でバックアップを保存',h('br'),
           '② 新しい端末でこのアプリを開く',h('br'),
           '③「バックアップファイルを選択」で読み込む'
         )
@@ -1418,8 +1821,8 @@ function App(){
         h('div',{style:{fontSize:11,color:'rgba(255,170,80,0.9)',marginBottom:4,fontWeight:500}},'⚠ 容量について'),
         h('div',{style:{fontSize:10,color:th.textMuted,lineHeight:1.8}},
           'データはスマートフォン内のブラウザストレージに保存されます。',h('br'),
-          '上限は約5MBで、通常の使用では5,000〜10,000件程度まで保存可能です。',h('br'),
-          '容量が心配な場合は「絞り込みエクスポート」でデータを整理してください。'
+          '保存できなかった時は、画面の下に赤い表示が出ます。',h('br'),
+          'ブラウザの履歴やサイトデータを消すと記録も消えるため、バックアップを取ってください。'
         )
       )
     ),
@@ -1451,12 +1854,8 @@ function App(){
       h('div',{style:{display:'flex',flexDirection:'column',gap:8}},
         h('button',{
           onClick:()=>{
-            setRecords(p=>[nearbyModal.rec,...p]);
             setGpsPos({lat:nearbyModal.rec.lat,lng:nearbyModal.rec.lng,acc:nearbyModal.rec.accuracy});
-            setMemo('');setFlash(true);
-            const fn=folders.find(f=>f.id===nearbyModal.rec.folderId)?.name||'未分類';
-            setOkMsg('📍 新しく記録しました → '+fn);
-            setTimeout(()=>setFlash(false),600);
+            commitRecord(nearbyModal.rec);
             setNearbyModal(null);
           },
           style:{background:th.accentBg,border:`1px solid ${th.accentBorder}`,borderRadius:10,
@@ -1466,16 +1865,15 @@ function App(){
         h('button',{
           onClick:()=>{
             const target = nearbyModal.nearby[0];
-            const cnt=(target.visitCount||1)+1;
-            setRecords(p=>p.map(r=>r.id===target.id?{...r,visitCount:cnt}:r));
-            setMemo('');setFlash(true);
-            setOkMsg('🔄 再訪を記録しました（'+cnt+'回目）');
-            setTimeout(()=>setFlash(false),600);
+            const {placePending,...rec}=nearbyModal.rec;
+            commitRecord({...rec,folderId:target.folderId,lat:target.lat,lng:target.lng,
+              place:target.place||null,...(target.place?{}:{placePending:true}),
+              spotId:target.spotId||target.id,visitCount:nextVisit(target)},{target});
             setNearbyModal(null);
           },
           style:{background:'none',border:`1px solid ${th.cardBorder}`,borderRadius:10,
             color:th.textSub,padding:'12px',fontSize:14,cursor:'pointer',fontFamily:'inherit'}},
-          '🔄 同じ場所への再訪（'+(nearbyModal.nearby[0].visitCount||1)+' → '+((nearbyModal.nearby[0].visitCount||1)+1)+'回目）'
+          '🔄 同じ場所への再訪（'+nextVisit(nearbyModal.nearby[0])+'回目）'
         )
       )
     ),
@@ -1528,7 +1926,16 @@ function App(){
     ),
 
     // settings modal
-    showSettings && h(Modal,{title:'背景カラー',onClose:()=>setShowSettings(false),th},
+    showSettings && h(Modal,{title:'表示の設定',onClose:()=>setShowSettings(false),th},
+      h('button',{role:'switch','aria-checked':anim,onClick:()=>setAnim(v=>!v),
+        style:{width:'100%',display:'flex',alignItems:'center',justifyContent:'space-between',gap:12,textAlign:'left',marginBottom:18,
+          padding:'12px 14px',borderRadius:10,background:th.cardBg,border:`1px solid ${th.cardBorder}`,color:th.text}},
+        h('span',null,
+          h('span',{style:{display:'block',fontSize:14}},'アニメーション'),
+          h('span',{style:{display:'block',fontSize:11,color:th.textSub,marginTop:3}},'端末の設定に関係なく、ここで切り替えます')),
+        h('span',{style:{fontSize:13,flexShrink:0,padding:'6px 14px',borderRadius:16,
+          background:anim?th.tabActive:'transparent',color:anim?th.tabActiveTxt:th.textSub,border:`1px solid ${anim?th.tabActive:th.cardBorder}`}},anim?'オン':'オフ')),
+      h('div',{style:{fontSize:13,color:th.text,marginBottom:12}},'背景カラー'),
       h('div',{style:{marginBottom:16}},
         h('label',{style:{fontSize:11,color:th.textSub,letterSpacing:2,display:'block',marginBottom:10}},'プリセット'),
         h('div',{style:{display:'grid',gridTemplateColumns:'repeat(4,1fr)',gap:8}},
@@ -1593,10 +2000,12 @@ function App(){
 
     // -- tabs --
     h('div',{style:{width:'100%',maxWidth:480,display:'flex',padding:'12px 20px 0',gap:4,margin:'0 auto'}},
-      [['folders','📁 フォルダー'],['search','🔍 探す'],['calendar','📅 カレンダー'],['record','📍 記録']].map(([id,label])=>{
+      [['folders','📁 フォルダー'],['search','🔍 探す'],['calendar','📅 カレンダー'],['map','🗺 地図'],['record','📍 記録']].map(([id,label])=>{
         const active = view===id;
         return h('button',{key:id,onClick:()=>{setView(id);setLocErr(null);setOkMsg(null);},style:{
-          padding:'7px 8px',
+          flex:'1 1 auto',
+          display:'flex',flexDirection:'column',alignItems:'center',gap:3,
+          padding:'8px 0',
           fontSize:11,
           borderRadius:6,
           border:'1px solid transparent',
@@ -1607,7 +2016,7 @@ function App(){
           fontFamily:'inherit',
           color: active ? th.tabActiveTxt : th.textSub,
           background: active ? th.tabActive : 'transparent',
-        }},label);
+        }},label.split(' ').map((t,i)=>h('span',{key:i,style:{fontSize:i?11:17,lineHeight:1.2}},t)));
       })
     ),
 
@@ -1615,6 +2024,8 @@ function App(){
     h('div',{style:{width:'100%',maxWidth:480,padding:'18px 20px',flex:1,margin:'0 auto'}},
 
       //  SEARCH 
+      view==='map' && h(MapView,{th,records,folders,onOpenDay:openDayFromMap,inputSt}),
+
       view==='search' && h('div',null,
         // iOSfontSize16px
         h('div',{style:{position:'relative',marginBottom:16}},
@@ -2143,7 +2554,7 @@ function App(){
               const dotClr=hasRec?(folders.find(f=>f.id===recs[0].folderId)?.color||th.accent):null;
               const hasFav=hasRec&&recs.some(r=>r.fav);
               return h('div',{key:day,className:`cal-day${hasRec?' has':''}`,
-                onClick:()=>hasRec&&openDay(ymd),
+                onClick:e=>hasRec&&openDay(ymd,e.currentTarget),
                 style:{background:isToday?th.accentBg:'transparent'}},
                 h('span',{style:{fontSize:13,fontFamily:'DM Mono',fontWeight:isToday?500:300,
                   color:isToday?th.accent:col===0?th.sun:col===6?th.sat:th.textSub}},day),
@@ -2253,7 +2664,7 @@ function App(){
           dayRecs.map((r,idx)=>{
             const fol=folders.find(f=>f.id===r.folderId);
             const wt=r.weather?WEATHERS.find(w=>w.id===r.weather):null;
-            return h('div',{key:r.id,style:{marginBottom:12,padding:'14px 16px',borderRadius:10,
+            return h('div',{key:r.id,className:anim?'day-in':'',style:{animationDelay:Math.min(idx,8)*70+140+'ms',marginBottom:12,padding:'14px 16px',borderRadius:10,
               background:th.cardBg,border:`1px solid ${th.cardBorder}`}},
               h('div',{style:{fontSize:9,color:th.textFaint,marginBottom:6}},
                 '時刻・場所・メモはタップで編集できます'),
@@ -2456,7 +2867,7 @@ function App(){
 
           // shutter button  big
           h('button',{onClick:saveRecord,disabled:locating,
-            className:locating?'spin':'',
+            className:locating&&anim?'spin':'',
             style:{background:'none',border:`3px solid ${th.accent}`,borderRadius:'50%',
               width:110,height:110,display:'flex',alignItems:'center',justifyContent:'center',
               cursor:'pointer',transition:'transform .1s',flexShrink:0}},
@@ -2566,7 +2977,7 @@ function App(){
                   h('span',{style:{fontFamily:'DM Mono',fontSize:11,color:th.textSub}},r.date+' '+r.time),
                   fol&&h('span',{style:{fontSize:10,color:fol.color}},fol.name)
                 ),
-                r.place&&h('div',{style:{fontSize:12,color:th.accent,marginBottom:1}},'📌 '+r.place),
+                (r.place||r.placePending)&&h('div',{style:{fontSize:12,color:r.place?th.accent:th.textSub,marginBottom:1}},'📌 '+(r.place||'地名はあとから入ります')),
                 r.memo&&h('div',{style:{fontSize:12,color:th.text,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},r.memo)
               ),
               h('a',{href:`https://www.google.com/maps?q=${r.lat},${r.lng}`,target:'_blank',
@@ -2586,34 +2997,24 @@ function App(){
   ); // close app
 }
 
-ReactDOM.createRoot(document.getElementById('app')).render(h(App));
+const root=ReactDOM.createRoot(document.getElementById('app'));
+loadState().then(persisted=>root.render(h(App,{persisted}))).catch(()=>root.render(
+  h('div',{style:{padding:'120px 24px',maxWidth:420,textAlign:'center',lineHeight:1.8,fontSize:14}},
+    '保存してある記録を読み込めませんでした。',h('br'),'記録を上書きしないよう、開くのを止めています。',h('br'),
+    h('button',{onClick:()=>location.reload(),style:{marginTop:20,padding:'12px 20px',borderRadius:8,border:'none',fontSize:14}},'もう一度読み込む'))));
 </script>
 
-<!-- Service Worker for offline support -->
+<!-- 圏外でも開けるように、サイト共通の sw.js を登録する（保存する範囲は sw.js 側で決める） -->
 <script>
-if('serviceWorker' in navigator){
-  const swCode = `
-    const CACHE='photo-loc-v1';
-    const ASSETS=[
-      'https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@300;400;500&family=DM+Mono:wght@400;500&display=swap',
-      'https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js',
-      'https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js',
-    ];
-    self.addEventListener('install',e=>{
-      e.waitUntil(caches.open(CACHE).then(c=>c.addAll(ASSETS).catch(()=>{})));
-      self.skipWaiting();
-    });
-    self.addEventListener('activate',e=>{
-      e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))));
-      self.clients.claim();
-    });
-    self.addEventListener('fetch',e=>{
-      e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request)));
-    });
-  `;
-  const blob = new Blob([swCode],{type:'application/javascript'});
-  const url  = URL.createObjectURL(blob);
-  navigator.serviceWorker.register(url).catch(()=>{});
+if('serviceWorker' in navigator&&window.isSecureContext){
+  navigator.serviceWorker.register('./sw.js',{scope:'./'}).catch(()=>{});
+  // 初めて開いた時は sw.js より先に部品を読み終えているので、裏でもう一度受け取って保存させる。保存済みなら通信しない。
+  const keepParts=()=>{
+    document.querySelectorAll('script[src^="https://cdnjs."],link[rel=stylesheet][href^="https://fonts."]').forEach(el=>fetch(el.src||el.href,{mode:'no-cors'}).catch(()=>{}));
+    ['leaflet.js','leaflet.css'].forEach(f=>fetch(LEAFLET+f).catch(()=>{}));
+  };
+  if(navigator.serviceWorker.controller) setTimeout(keepParts,4000);
+  else navigator.serviceWorker.addEventListener('controllerchange',()=>setTimeout(keepParts,1000),{once:true});
 }
 </script>
 </body>
