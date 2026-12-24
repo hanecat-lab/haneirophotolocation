@@ -95,6 +95,9 @@
   .map-sheet.slide{transition:transform .34s cubic-bezier(.2,.85,.25,1),visibility .34s;}
   /* 地図（重なり順を中に閉じ込め、確認画面などが上に出るようにする） */
   .map-box{isolation:isolate;position:relative;width:100%;height:min(54vh,440px);border-radius:12px;overflow:hidden;}
+  .wish-flag{background:none;border:none;}
+  .wish-flag svg,.wish-aim svg{display:block;}
+  .wish-aim{position:absolute;left:50%;top:50%;margin:-37px 0 0 -8px;z-index:900;pointer-events:none;}
   .map-box .leaflet-container{width:100%;height:100%;font-family:inherit;}
   /* safe area top padding — ステータスバー(約50px) + 余白16px を確保 */
   .safe-top{padding-top:max(72px, calc(env(safe-area-inset-top) + 16px));}
@@ -790,7 +793,33 @@ async function photoThumb(file){
   }catch{ return null; }
   finally{ img.removeAttribute('src'); URL.revokeObjectURL(url); }
 }
-function MapView({th,records,folders,onOpenDay,inputSt,anim}){
+// -- 行ってみたい所 --------------------------------------
+// 記録とは別に {id,name,memo,lat,lng,place} で持つ。カレンダーや訪問回数には入れない
+const okWishes=list=>(Array.isArray(list)?list:[]).filter(w=>w&&Number.isFinite(w.lat)&&Number.isFinite(w.lng));
+const wishName=w=>w.name||w.place||'名前なしの場所';
+const wishFlag=on=>`<svg viewBox="0 0 34 38" width="34" height="38"><path d="M8 36V4" stroke="${on?'#1a1814':'#fff'}" stroke-width="6" stroke-linecap="round"/><path d="M8 4H29L23 11.5L29 19H8Z" fill="#d8452e" stroke="${on?'#1a1814':'#fff'}" stroke-width="2.5" stroke-linejoin="round"/><path d="M8 36V4" stroke="#d8452e" stroke-width="2.5" stroke-linecap="round"/></svg>`;
+// 入力を読み分ける。位置が分かれば {lat,lng,name}、分からなければ探す言葉 {query}、どちらもなければ {error}
+function readWishInput(text,parseCoords){
+  const url=text.match(/https?:\/\/\S+/)?.[0], rest=text.replace(url||'','').trim();
+  const at=(c,name)=>c&&Math.abs(c.lat)<=90&&Math.abs(c.lng)<=180?{lat:c.lat,lng:c.lng,name}:null;
+  if(!url) return (/^[\s\d.,+\-°度分秒′″'"NSEWnsew北南東西緯経:：()（）]+$/.test(text)&&at(parseCoords(text),''))||{query:text};
+  let u=url; try{ u=decodeURIComponent(url); }catch{}
+  const word=(u.match(/\/place\/([^/@?]+)/)||u.match(/[?&](?:q|query|name)=([^&]+)/)||[])[1]?.replace(/\+/g,' ').trim()||'';
+  const name=rest||(/^[\d\s.,+\-@]*$/.test(word)?'':word);
+  const spot=u.match(/!3d(-?\d+\.?\d*)!4d(-?\d+\.?\d*)/); // Google マップの施設そのものの位置（@ の後は画面の中心）
+  const found=spot?at({lat:+spot[1],lng:+spot[2]},name):/[=@/+-]\d+\.\d+,\s*-?\d+\.\d+/.test(u)?at(parseCoords(u),name):null;
+  return found||(name?{query:name}:{error:'このリンクからは位置を読めません。地名で探すか、地図を動かして選んでください'});
+}
+async function searchPlace(query){
+  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),8000);
+  try{
+    const res=await fetch(`https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(query)}&format=json&limit=6&accept-language=ja`,{signal:ctl.signal});
+    if(!res.ok) throw new Error('http '+res.status);
+    return (await res.json()).map(x=>({id:x.place_id,lat:Number(x.lat),lng:Number(x.lon),name:x.name||x.display_name.split(',')[0],
+      area:x.display_name.split(',').map(t=>t.trim()).filter(t=>t!=='日本'&&!/^[\d-]+$/.test(t)).slice(1).reverse().join(' ')}));
+  }finally{ clearTimeout(timer); }
+}
+function MapView({th,records,folders,onOpenDay,inputSt,anim,wishes,onSaveWish,onDeleteWish,parseCoords}){
   const box=useRef(null), map=useRef(null), tiles=useRef(null), pins=useRef(null), me=useRef(null), sizes=useRef(new Map()), lineMonth=useRef(null), lastSpot=useRef(null);
   const [ready,setReady]=useState(false), [failed,setFailed]=useState(false), [tileErr,setTileErr]=useState(false);
   const [base,setBase]=useState(()=>MAP_BASES.some(b=>b.id===localStorage.getItem('photo-loc-map'))?localStorage.getItem('photo-loc-map'):'pale');
@@ -800,6 +829,11 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim}){
   const [sel,setSel]=useState(null);
   const [trail,setTrail]=useState(false);   // 訪れた順の線（足あとをたどると出る）
   const [pos,setPos]=useState(null), [posMsg,setPosMsg]=useState('');
+  const flags=useRef(null), aim=useRef(null);      // aim=地図の真ん中に合わせた正確な位置。指で動かしたら消す
+  const [wishSel,setWishSel]=useState(null);
+  const [form,setForm]=useState(null);             // 行ってみたい所の入力 {id,name,memo}
+  const [query,setQuery]=useState(''), [found,setFound]=useState(null), [findMsg,setFindMsg]=useState(''), [finding,setFinding]=useState(false);
+  const findRun=useRef(0);
   const colorOf=id=>folders.find(f=>f.id===id)?.color||'#888';
 
   const shown=React.useMemo(()=>records.filter(r=>Number.isFinite(r.lat)&&Number.isFinite(r.lng)&&(folderId==='all'||r.folderId===folderId)),[records,folderId]);
@@ -849,10 +883,50 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim}){
   }
   function pick(s,zoom){
     const z=map.current.getZoom();
-    setPlaying(false); setSel(s.key);
+    setPlaying(false); setWishSel(null); setSel(s.key);
     moveTo(s.last.lat,s.last.lng,zoom||(z<11?Math.min(11,z+3):z),80);
   }
-  const pickRef=useRef(pick); pickRef.current=pick;
+  const pickRef=useRef(pick); pickRef.current=form?()=>{}:pick; // 位置を選んでいる間は、ピンを押しても開かない
+  function pickWish(w){
+    setPlaying(false); setSel(null); setWishSel(w.id);
+    moveTo(w.lat,w.lng,Math.max(13,map.current.getZoom()),80);
+  }
+  const pickWishRef=useRef(pickWish); pickWishRef.current=form?()=>{}:pickWish;
+  const showMap=()=>box.current.scrollIntoView({block:'nearest',behavior:anim?'smooth':'auto'});
+  function aimAt(p,zoom){ aim.current={lat:p.lat,lng:p.lng}; moveTo(p.lat,p.lng,zoom); }
+  function openForm(w){
+    setPlaying(false); setSel(null); setWishSel(null);
+    setQuery(''); setFound(null); setFindMsg(''); setFinding(false); findRun.current++;
+    setForm(w?{id:w.id,name:w.name||'',memo:w.memo||''}:{id:null,name:'',memo:''});
+    aim.current=null; if(w) aimAt(w,Math.max(15,map.current.getZoom()));
+    showMap();
+  }
+  function closeForm(){ findRun.current++; setForm(null); }
+  function choose(p){
+    setFound(null); setFindMsg('');
+    if(p.name) setForm(f=>({...f,name:p.name}));
+    aimAt(p,16); showMap();
+  }
+  async function find(e){
+    e.preventDefault(); document.activeElement?.blur();
+    const text=query.trim(); if(!text) return;
+    const run=++findRun.current, got=readWishInput(text,parseCoords);
+    setFound(null); setFindMsg('');
+    if(got.error){ setFindMsg(got.error); return; }
+    if(!got.query){ choose(got); return; }
+    setFinding(true);
+    try{
+      const list=await searchPlace(got.query);
+      if(findRun.current!==run) return;
+      setFound(list); if(!list.length) setFindMsg(`「${got.query}」は見つかりませんでした。言葉を短くするか、地図を動かして選んでください`);
+    }catch{ if(findRun.current===run) setFindMsg('場所を探せませんでした。電波のある所でもう一度試すか、地図を動かして選んでください'); }
+    if(findRun.current===run) setFinding(false);
+  }
+  function saveForm(){
+    const c=aim.current||map.current.getCenter().wrap();
+    const id=onSaveWish({id:form.id,name:form.name.trim(),memo:form.memo.trim(),lat:c.lat,lng:c.lng});
+    closeForm(); setWishSel(id); moveTo(c.lat,c.lng,map.current.getZoom(),80); showMap();
+  }
 
   const start=useCallback(()=>{
     setFailed(false);
@@ -862,7 +936,8 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim}){
       map.current.attributionControl.setPrefix('').setPosition('topleft'); // 下は場所カードが重なるため
       L.control.zoom({position:'topright'}).addTo(map.current);
       pins.current=L.layerGroup().addTo(map.current);
-      map.current.on('click',()=>setSel(null));
+      flags.current=L.layerGroup().addTo(map.current);
+      map.current.on('click',()=>{setSel(null);setWishSel(null);});
       setReady(true);
     }).catch(()=>setFailed(true));
   },[]);
@@ -879,9 +954,21 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim}){
 
   // 開いた時とフォルダーを変えた時だけ、全部のピンが入る範囲に合わせる
   useEffect(()=>{
-    if(!ready||!shown.length) return;
-    map.current.fitBounds(shown.map(r=>[r.lat,r.lng]),{padding:[36,36],maxZoom:15,animate:false});
+    const all=shown.length?shown:wishes; // 記録がない時は、行ってみたい所に合わせる
+    if(!ready||!all.length) return;
+    map.current.fitBounds(all.map(r=>[r.lat,r.lng]),{padding:[36,36],maxZoom:15,animate:false});
   },[ready,folderId]);
+
+  // 行ってみたい所は旗で出す。足あとをたどる間は隠す
+  useEffect(()=>{
+    if(!ready) return;
+    flags.current.clearLayers();
+    if(!playing) wishes.forEach(w=>{
+      if(form?.id===w.id) return;
+      L.marker([w.lat,w.lng],{icon:L.divIcon({className:'wish-flag',html:wishFlag(w.id===wishSel),iconSize:[34,38],iconAnchor:[8,37]}),
+        alt:wishName(w),title:wishName(w),zIndexOffset:w.id===wishSel?1000:0}).on('click',()=>pickWishRef.current(w)).addTo(flags.current);
+    });
+  },[ready,wishes,wishSel,playing,form?.id]);
 
   useEffect(()=>{
     if(!ready) return;
@@ -943,22 +1030,39 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim}){
       setPos(c); setPosMsg('');
       me.current?.remove();
       me.current=L.circleMarker([c.lat,c.lng],{radius:8,weight:3,color:'#fff',fillColor:'#2f7de0',fillOpacity:1,interactive:false}).addTo(map.current);
+      if(form) aim.current=c;
       moveTo(c.lat,c.lng,14);
     },()=>setPosMsg('位置情報を取得できませんでした'),{enableHighAccuracy:true,timeout:12000});
   }
   const near=pos?spots.map(s=>({s,km:distKm(pos.lat,pos.lng,s.last.lat,s.last.lng)})).sort((a,b)=>a.km-b.km).slice(0,3):[];
+  const selWish=wishes.find(w=>w.id===wishSel);
+  const wishList=wishes.map(w=>({w,km:pos?distKm(pos.lat,pos.lng,w.lat,w.lng):null})).sort((a,b)=>pos?a.km-b.km:b.w.id-a.w.id);
   const nameOf=s=>s.recs.map(r=>r.memo&&r.memo.replace(/\n?--- 天気:.*$/s,'').trim().split('\n')[0]).find(Boolean)||s.last.place||'名前なしの場所';
   const btn=on=>({background:on?th.tabActive:th.cardBg,color:on?th.tabActiveTxt:th.text,border:`1px solid ${on?th.tabActive:th.cardBorder}`,
     borderRadius:8,padding:'0 12px',height:40,fontSize:13,whiteSpace:'nowrap'});
   const card={padding:'12px 14px',borderRadius:10,background:th.cardBg,border:`1px solid ${th.cardBorder}`};
 
   return h('div',{style:{display:'flex',flexDirection:'column',gap:12}},
-    h('select',{value:folderId,'aria-label':'フォルダー',onChange:e=>{setFolderId(e.target.value);setStep(null);setPlaying(false);setSel(null);setTrail(false);},
+    h('select',{value:folderId,'aria-label':'フォルダー',onChange:e=>{setFolderId(e.target.value);setStep(null);setPlaying(false);setSel(null);setWishSel(null);setTrail(false);},
       style:{...inputSt,cursor:'pointer'}},
       h('option',{value:'all'},'すべてのフォルダー'),
       folders.map(f=>h('option',{key:f.id,value:f.id},f.name))),
     h('div',{className:'map-box',style:{border:`1px solid ${th.cardBorder}`,background:th.cardBg}},
-      h('div',{ref:box,style:{width:'100%',height:'100%'}}),
+      h('div',{ref:box,onPointerDown:e=>{ if(!e.target.closest('.leaflet-control')) aim.current=null; },style:{width:'100%',height:'100%'}}),
+      form&&h('div',{className:'wish-aim','aria-hidden':true,dangerouslySetInnerHTML:{__html:wishFlag(true)}}),
+      selWish&&!form&&h('div',{key:'wish',className:'map-sheet',role:'group','aria-label':'行ってみたい所',style:{background:th.modalBg,border:`1px solid ${th.accentBorder}`}},
+        h('div',{style:{display:'flex',gap:8,alignItems:'flex-start'}},
+          h('div',{style:{minWidth:0,flex:1}},
+            h('div',{style:{fontSize:15,color:th.text,overflowWrap:'anywhere'}},'🚩 '+wishName(selWish)),
+            h('div',{style:{fontSize:12,color:th.textSub,marginTop:3}},
+              ['行ってみたい所',selWish.name&&selWish.place,pos&&fmtDist(distKm(pos.lat,pos.lng,selWish.lat,selWish.lng))].filter(Boolean).join(' · '))),
+          h('button',{onClick:()=>setWishSel(null),'aria-label':'場所カードを閉じる',style:{background:'none',border:'none',color:th.textSub,fontSize:22,lineHeight:1,width:36,height:36,flexShrink:0}},'×')),
+        selWish.memo&&h('div',{style:{fontSize:13,color:th.text,lineHeight:1.6,marginTop:8,whiteSpace:'pre-wrap',overflowWrap:'anywhere'}},selWish.memo),
+        h('div',{style:{display:'flex',gap:6,flexWrap:'wrap',marginTop:10}},
+          h('a',{href:`https://www.google.com/maps?q=${selWish.lat},${selWish.lng}`,target:'_blank',
+            style:{...btn(false),color:th.accent,textDecoration:'none',display:'flex',alignItems:'center'}},'Googleマップ'),
+          h('button',{onClick:()=>openForm(selWish),style:btn(false)},'編集'),
+          h('button',{onClick:()=>onDeleteWish(selWish),style:{...btn(false),color:'#c04040'}},'削除'))),
       !ready&&h('div',{style:{position:'absolute',inset:0,display:'flex',flexDirection:'column',gap:12,alignItems:'center',justifyContent:'center',fontSize:13,color:th.textSub}},
         failed?'地図を読み込めませんでした':'地図を準備中...',
         failed&&h('button',{onClick:start,style:btn(false)},'もう一度読み込む')),
@@ -982,7 +1086,35 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim}){
       h('button',{onClick:locate,disabled:!ready,style:{...btn(false),marginLeft:'auto'}},'📍 現在地')),
     posMsg&&h('div',{style:{fontSize:12,color:th.textSub}},posMsg),
 
-    near.length>0&&h('div',{style:card},
+    form?h('div',{role:'group','aria-label':'行ってみたい所の入力',style:{...card,display:'flex',flexDirection:'column',gap:10,border:`1px solid ${th.accentBorder}`}},
+      h('div',{style:{fontSize:14,color:th.accent}},form.id?'🚩 行ってみたい所を編集':'🚩 行ってみたい所を追加'),
+      h('div',{style:{fontSize:12,color:th.textSub,lineHeight:1.6}},'場所を探すか、地図を動かして旗の根元を合わせてください。'),
+      h('form',{onSubmit:find,style:{display:'flex',gap:8}},
+        h('input',{value:query,onChange:e=>setQuery(e.target.value),enterKeyHint:'search','aria-label':'場所を探す',placeholder:'地名・地図のリンク・座標',style:{...inputSt,flex:1,minWidth:0}}),
+        h('button',{type:'submit',disabled:finding||!query.trim(),style:{...btn(false),height:'auto',flexShrink:0,opacity:query.trim()?1:.5}},finding?'検索中':'探す')),
+      findMsg&&h('div',{role:'status',style:{fontSize:12,color:th.text,lineHeight:1.6}},findMsg),
+      found?.length>0&&h('div',null,
+        found.map(p=>h('button',{key:p.id,onClick:()=>choose(p),style:{display:'block',width:'100%',background:'none',border:'none',borderTop:`1px solid ${th.divider}`,color:th.text,fontSize:14,padding:'10px 0',textAlign:'left'}},
+          p.name,h('div',{style:{fontSize:11,color:th.textSub,marginTop:2}},p.area))),
+        h('div',{style:{fontSize:10,color:th.textSub,marginTop:4}},'検索: © OpenStreetMap contributors')),
+      h('input',{value:form.name,onChange:e=>setForm({...form,name:e.target.value}),'aria-label':'名前',placeholder:'名前（なくても保存できます）',style:inputSt}),
+      h('textarea',{value:form.memo,onChange:e=>setForm({...form,memo:e.target.value}),rows:2,'aria-label':'メモ',placeholder:'撮りたいもの、行きたい時期など',style:{...inputSt,resize:'none'}}),
+      h('div',{style:{display:'flex',gap:8}},
+        h('button',{onClick:closeForm,style:btn(false)},'やめる'),
+        h('button',{onClick:saveForm,style:{...btn(true),flex:1}},'この位置で保存')))
+    :h('div',{style:card},
+      h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:10}},
+        h('div',{style:{fontSize:13,color:th.text}},'🚩 行ってみたい所'+(wishes.length?` · ${wishes.length}か所`:'')),
+        h('button',{onClick:()=>openForm(null),disabled:!ready,style:{...btn(false),opacity:ready?1:.5}},'＋ 追加')),
+      wishList.length>0&&h('div',{style:{marginTop:6,maxHeight:260,overflowY:'auto'}},
+        wishList.map(({w,km})=>h('button',{key:w.id,disabled:!ready,onClick:()=>{pickWish(w);showMap();},
+          style:{display:'flex',width:'100%',gap:8,alignItems:'center',background:'none',border:'none',color:th.text,fontSize:13,padding:'9px 0',textAlign:'left'}},
+          h('span',{style:{flex:1,minWidth:0}},
+            h('span',{style:{display:'block',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},wishName(w)),
+            (w.memo||(w.name&&w.place))&&h('span',{style:{display:'block',fontSize:11,color:th.textSub,marginTop:2,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},w.memo||w.place)),
+          km!==null&&h('span',{style:{fontFamily:'DM Mono',fontSize:12,color:th.accent}},fmtDist(km)))))),
+
+    !form&&near.length>0&&h('div',{style:card},
       h('div',{style:{fontSize:12,color:th.textSub,marginBottom:4}},'現在地から近い撮影地'),
       near.map(({s,km})=>h('button',{key:s.key,onClick:()=>{pick(s,16);box.current.scrollIntoView({block:'nearest',behavior:anim?'smooth':'auto'});},
         style:{display:'flex',width:'100%',gap:8,alignItems:'center',background:'none',border:'none',color:th.text,fontSize:13,padding:'9px 0',textAlign:'left'}},
@@ -990,13 +1122,13 @@ function MapView({th,records,folders,onOpenDay,inputSt,anim}){
         h('span',{style:{flex:1,minWidth:0,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},nameOf(s)),
         h('span',{style:{fontFamily:'DM Mono',fontSize:12,color:th.accent}},fmtDist(km))))),
 
-    months.length>1&&h('div',{style:card},
+    !form&&months.length>1&&h('div',{style:card},
       h('div',{style:{display:'flex',alignItems:'center',justifyContent:'space-between',gap:10,marginBottom:8}},
         h('div',{style:{fontSize:13,color:th.text}},
           (until?until.replace('-','年').replace('年0','年')+'月まで':'すべての期間')+' · '+spots.length+'か所'),
         h('button',{onClick:()=>{
             if(playing){ setPlaying(false); return; }
-            setSel(null); if(step===null||step>=months.length-1){ setStep(0); sizes.current=new Map(); lineMonth.current=null; } setTrail(true); setPlaying(true);
+            setSel(null); setWishSel(null); if(step===null||step>=months.length-1){ setStep(0); sizes.current=new Map(); lineMonth.current=null; } setTrail(true); setPlaying(true);
           },style:btn(playing)},playing?'⏸ 止める':'▶ 足あとをたどる')),
       h('input',{type:'range',min:0,max:months.length-1,value:step===null?months.length-1:Math.min(step,months.length-1),'aria-label':'表示する月',
         onChange:e=>{const v=Number(e.target.value);setPlaying(false);setStep(v>=months.length-1?null:v);},
@@ -1153,14 +1285,15 @@ function App({persisted}){
   const [folders,setFolders] = useState(persisted?.folders || [{id:'f1',name:'未分類',color:'#888'}]);
   const [records,setRecords] = useState(persisted?.records || []);
   const [bgColor,setBgColor] = useState(persisted?.bgColor || '#faf6ef');
+  const [wishes,setWishes]   = useState(()=>okWishes(persisted?.wishes)); // 行ってみたい所
 
   // persist on change  lastActive 
   const [saveFailed,setSaveFailed] = useState(false);
   useEffect(()=>{
     let live=true;
-    saveState({folders,records,bgColor}).then(ok=>{ if(live) setSaveFailed(!ok); });
+    saveState({folders,records,bgColor,wishes}).then(ok=>{ if(live) setSaveFailed(!ok); });
     return ()=>{ live=false; };
-  },[folders,records,bgColor]);
+  },[folders,records,bgColor,wishes]);
 
   // 地名は記録を保存した後に取得する。取れなかった分は、電波が戻った時や次に開いた時に取り直す。
   const recordsRef = useRef(records); recordsRef.current = records;
@@ -1410,7 +1543,7 @@ function App({persisted}){
   const lastBackupAt = parseInt(localStorage.getItem('photo-loc-last-backup')||'0');
   const addedCount   = records.filter(r=>r.id>lastBackupAt).length; // 前回のバックアップの後に増えた記録
   function backupFile(){
-    const data = JSON.stringify({folders,records,bgColor,exportedAt:new Date().toISOString()},null,2);
+    const data = JSON.stringify({folders,records,bgColor,wishes,exportedAt:new Date().toISOString()},null,2);
     const name = exportFileName.trim() ? exportFileName.trim().replace(/\.json$/,'') : `photo-location-${toYMD(new Date())}`;
     return new File([data],`${name}.json`,{type:'application/json'});
   }
@@ -1467,6 +1600,7 @@ function App({persisted}){
         );
         const restored = d.records.filter(r=>liteKeys.has(`${r.date}_${r.time}_${r.lat}_${r.lng}`));
         const doRestore = ()=>{
+          if(Array.isArray(d.wishes)) setWishes(okWishes(d.wishes)); // 入っていない古いバックアップでは、今のものを残す
           if(restored.length>0){
             setRecords(prev=>{
               const updated = prev.map(r=>{
@@ -1489,13 +1623,30 @@ function App({persisted}){
           }
         };
         setPendingMerge({doRestore, fileName, recordCount:d.records.length});
-        setConfirm({type:'restore', message:`「${fileName}」\n${d.records.length}件の記録で復元します。\n現在のデータは上書きされます。`});
+        setConfirm({type:'restore', message:`「${fileName}」\n${d.records.length}件の記録${okWishes(d.wishes).length?`と行ってみたい所${okWishes(d.wishes).length}件`:''}で復元します。\n現在のデータは上書きされます。`});
       }catch{
         setImportMsg('⚠ ファイルの形式が正しくありません');
       }
     };
     reader.readAsText(file);
     e.target.value='';
+  }
+
+  // 行ってみたい所を、同じ位置のものを除いて加える。戻り値は知らせる文に足す言葉
+  function addWishes(list){
+    const key=w=>w.lat.toFixed(4)+'_'+w.lng.toFixed(4), have=new Set(wishes.map(key)), now=Date.now();
+    const add=okWishes(list).filter(w=>!have.has(key(w))&&have.add(key(w))).map((w,i)=>({...w,id:now+i+1}));
+    if(!add.length) return '';
+    setWishes(p=>[...p,...add]);
+    return `・行ってみたい所${add.length}件も追加`;
+  }
+  function saveWish(w){
+    const old=wishes.find(x=>x.id===w.id), id=old?.id||Date.now(), same=old&&old.lat===w.lat&&old.lng===w.lng;
+    const next={...old,...w,id,place:same?old.place:null};
+    setWishes(p=>old?p.map(x=>x.id===id?next:x):[...p,next]);
+    afterRecord();
+    if(!next.place) fetchPlace(w.lat,w.lng).then(place=>setWishes(p=>p.map(x=>x.id===id&&x.lat===w.lat&&x.lng===w.lng?{...x,place}:x))).catch(()=>{});
+    return id;
   }
 
   function mergeOwnData(e){
@@ -1532,11 +1683,11 @@ function App({persisted}){
             ? d.records.map((r,i)=>({...r,id:now+i+1,folderId:folderMap[r.folderId]||null}))
             : newRecs.map((r,i)=>({...r,id:now+i+1,folderId:folderMap[r.folderId]||null}));
           setRecords(p=>[...p,...toAdd]);
-          setImportMsg(`✓ ${toAdd.length}件を追加しました${dupRecs.length>0&&!includedup?' (重複'+dupRecs.length+'件はスキップ)':''}`);
+          setImportMsg(`✓ ${toAdd.length}件を追加しました${dupRecs.length>0&&!includedup?' (重複'+dupRecs.length+'件はスキップ)':''}`+addWishes(d.wishes));
         };
 
         if(dupRecs.length>0){
-          setPendingMerge({addFolders, newRecs, allRecs:d.records.map((r,i)=>({...r,id:now+i+1,folderId:folderMap[r.folderId]||null})), dupCount:dupRecs.length, skipRecs:newRecs.map((r,i)=>({...r,id:now+i+1,folderId:folderMap[r.folderId]||null}))});
+          setPendingMerge({wishes:d.wishes, addFolders, newRecs, allRecs:d.records.map((r,i)=>({...r,id:now+i+1,folderId:folderMap[r.folderId]||null})), dupCount:dupRecs.length, skipRecs:newRecs.map((r,i)=>({...r,id:now+i+1,folderId:folderMap[r.folderId]||null}))});
           setConfirm({type:'mergeOwn', message:`${dupRecs.length}件の重複する記録があります。\n上書きして追加しますか？`});
         } else {
           doImport(false);
@@ -2068,7 +2219,7 @@ function App({persisted}){
             if(pendingMerge){
               if(pendingMerge.addFolders.length>0) setFolders(p=>[...p,...pendingMerge.addFolders]);
               setRecords(p=>[...p,...pendingMerge.allRecs]);
-              setImportMsg(`✓ ${pendingMerge.allRecs.length}件を追加しました`);
+              setImportMsg(`✓ ${pendingMerge.allRecs.length}件を追加しました`+addWishes(pendingMerge.wishes));
               setPendingMerge(null);
             }
             setConfirm(null);
@@ -2079,7 +2230,7 @@ function App({persisted}){
             if(pendingMerge){
               if(pendingMerge.addFolders.length>0) setFolders(p=>[...p,...pendingMerge.addFolders]);
               setRecords(p=>[...p,...pendingMerge.skipRecs]);
-              setImportMsg(`✓ ${pendingMerge.skipRecs.length}件を追加しました（重複${pendingMerge.dupCount}件はスキップ）`);
+              setImportMsg(`✓ ${pendingMerge.skipRecs.length}件を追加しました（重複${pendingMerge.dupCount}件はスキップ）`+addWishes(pendingMerge.wishes));
               setPendingMerge(null);
             }
             setConfirm(null);
@@ -2108,6 +2259,7 @@ function App({persisted}){
           if(pendingMerge?.doRestore) pendingMerge.doRestore();
           setPendingMerge(null);
         }
+        else if(confirm.type==='wish') setWishes(p=>p.filter(w=>w.id!==confirm.id));
         else if(confirm.type==='friend'){
           const delFolderIds=folders.filter(f=>f.name.startsWith(confirm.name+' / ')).map(f=>f.id);
           setFolders(p=>p.filter(f=>!delFolderIds.includes(f.id)));
@@ -2583,7 +2735,8 @@ function App({persisted}){
     h('div',{ref:bodyRef,style:{width:'100%',maxWidth:480,padding:'18px 20px',flex:1,margin:'0 auto'}},
 
       //  SEARCH 
-      view==='map' && h(MapView,{th,records,folders,onOpenDay:openDayFromMap,inputSt,anim}),
+      view==='map' && h(MapView,{th,records,folders,onOpenDay:openDayFromMap,inputSt,anim,
+        wishes,onSaveWish:saveWish,parseCoords,onDeleteWish:w=>setConfirm({type:'wish',id:w.id,message:`「${wishName(w)}」を\n行ってみたい所から削除しますか？`})}),
 
       view==='search' && h('div',null,
         // iOSfontSize16px
