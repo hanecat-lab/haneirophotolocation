@@ -24,6 +24,9 @@
 テザー撮影ソフトが写真を置くフォルダを指定する使い方。
 スマホからの送信も同時に使える。
 
+  py photo_receiver.py --clean
+なら、たまった写真の枚数を見て、確認してから消せる。
+
 注意: 同じWi-Fi内の人なら誰でもこの住所を開いて写真を送れる。
       家のWi-Fiなど、知っている人だけの場所で使うこと。
 """
@@ -902,6 +905,59 @@ class FtpReceiver(threading.Thread):
             conn.close()
 
 
+def clean_photos(folder: Path):
+    """たまった写真の枚数と大きさを見せ、選ばれたものだけ消す。
+
+    消すのは一覧に出した写真だけ。数字以外やEnterだけなら何もしない。
+    """
+    photos = []  # (パス, 大きさ, 受け取った日)
+    if folder.is_dir():
+        for p in folder.iterdir():
+            # 受信が途中で切れた写真（.part）も、残っていれば一緒に扱う
+            if p.is_file() and (p.suffix.lower() in FtpReceiver.ALLOWED
+                                or (p.name.startswith(".")
+                                    and p.suffix == ".part")):
+                stat = p.stat()
+                photos.append((p, stat.st_size,
+                               datetime.fromtimestamp(stat.st_mtime).date()))
+    if not photos:
+        print("写真はたまっていないよ")
+        return
+
+    def megabytes(items) -> str:
+        return f"{sum(size for _, size, _ in items) / 1024 / 1024:.0f} MB"
+
+    today = datetime.now().date()
+    older = [item for item in photos if item[2] < today]
+    print(f"写真 {len(photos)}枚（{megabytes(photos)}）")
+    for day in sorted({item[2] for item in photos}):
+        count = sum(1 for item in photos if item[2] == day)
+        print(f"  {day:%Y/%m/%d} : {count}枚")
+    print(f"1 = 今日より前の写真を消す（{len(older)}枚）")
+    print(f"2 = 全部消す（{len(photos)}枚）")
+    print("そのままEnter = 何もしない")
+    try:
+        answer = input("番号: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        answer = ""
+    if answer in ("1", "１"):
+        targets = older
+    elif answer in ("2", "２"):
+        targets = photos
+    else:
+        print("何も消していないよ")
+        return
+    deleted = []
+    for item in targets:
+        try:
+            item[0].unlink()
+            deleted.append(item)
+        except OSError as err:
+            print(f"消せなかったよ: {item[0].name}（{err}）")
+    print(f"{len(deleted)}枚（{megabytes(deleted)}）消したよ。"
+          f"残りは{len(photos) - len(deleted)}枚")
+
+
 class ListenerBroken(Exception):
     """表示画面の待ち受けが壊れた合図。"""
 
@@ -978,7 +1034,12 @@ def main():
                              "止めるなら --no-camera）")
     parser.add_argument("--ftp-port", type=int, default=2121,
                         help="FTPの受け口のポート（既定2121）")
+    parser.add_argument("--clean", action="store_true",
+                        help="受け取った写真を確認してから消す（受け口は起動しない）")
     args = parser.parse_args()
+    if args.clean:
+        clean_photos(SAVE_DIR)
+        return
 
     global SENDER_URL, FTP_PORT, CAMERA_ENABLED
     FTP_PORT = args.ftp_port
