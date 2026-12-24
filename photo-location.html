@@ -649,8 +649,8 @@ const MAP_BASES=[
   {id:'osm',  label:'海外', url:'https://tile.openstreetmap.org/{z}/{x}/{y}.png', max:19, by:'&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>'},
 ];
 const spotKey=r=>String(r.spotId||r.id);
-function MapView({th,records,folders,onOpenDay,inputSt}){
-  const box=useRef(null), map=useRef(null), tiles=useRef(null), pins=useRef(null), me=useRef(null);
+function MapView({th,records,folders,onOpenDay,inputSt,anim}){
+  const box=useRef(null), map=useRef(null), tiles=useRef(null), pins=useRef(null), me=useRef(null), sizes=useRef(new Map());
   const [ready,setReady]=useState(false), [failed,setFailed]=useState(false), [tileErr,setTileErr]=useState(false);
   const [base,setBase]=useState(()=>MAP_BASES.some(b=>b.id===localStorage.getItem('photo-loc-map'))?localStorage.getItem('photo-loc-map'):'pale');
   const [folderId,setFolderId]=useState('all');
@@ -675,6 +675,7 @@ function MapView({th,records,folders,onOpenDay,inputSt}){
         visits:Math.max(recs.length,...recs.map(r=>r.visitCount||1))};
     });
   },[shown,until]);
+  const stepMs=Math.max(500,Math.min(1200,20000/Math.max(1,months.length))); // 足あとの1か月ぶんの長さ
   const selSpot=spots.find(s=>s.key===sel);
 
   const start=useCallback(()=>{
@@ -709,18 +710,32 @@ function MapView({th,records,folders,onOpenDay,inputSt}){
   useEffect(()=>{
     if(!ready) return;
     pins.current.clearLayers();
-    const fresh=[];
+    const grow=[], now=new Map(), ease=playing&&anim;
     // 小さいピンが大きいピンの下に隠れないよう、大きい順に描く
     [...spots].sort((a,b)=>b.visits-a.visits).forEach(s=>{
       const size=7+Math.min(11,Math.sqrt(s.visits-1)*4), on=s.key===sel;
       const c=L.circleMarker([s.last.lat,s.last.lng],{radius:size+(on?3:0),weight:on?4:2,color:on?'#1a1814':'#fff',
         fillColor:colorOf(s.last.folderId),fillOpacity:.92,bubblingMouseEvents:false});
       c.on('click',()=>setSel(s.key)).addTo(pins.current);
-      if(playing&&s.since===until){ c.setRadius(size*1.9); fresh.push([c,size]); }
+      now.set(s.key,size);
+      const from=sizes.current.get(s.key)||0;
+      if(ease&&from!==size){
+        // 新しい場所は、薄い輪が広がりながらゆっくり現れる。再訪の場所は、今の大きさから育つ
+        const ring=from?null:L.circleMarker([s.last.lat,s.last.lng],{radius:size,weight:1.5,color:colorOf(s.last.folderId),fill:false,opacity:0,interactive:false}).addTo(pins.current);
+        const draw=k=>{
+          const e=1-Math.pow(1-k,3);
+          c.setStyle({radius:from+(size-from)*e,...(from?{}:{opacity:e,fillOpacity:.92*e})});
+          ring?.setStyle({radius:size+16*e,opacity:.45*Math.sin(Math.PI*k)});
+        };
+        draw(0); grow.push(draw);
+      }
     });
-    if(!fresh.length) return;
-    const t=setTimeout(()=>fresh.forEach(([c,size])=>c.setRadius(size)),220);
-    return ()=>clearTimeout(t);
+    sizes.current=now;
+    if(!grow.length) return;
+    let id=0; const t0=performance.now(), ms=Math.min(900,stepMs*.9);
+    const tick=()=>{ const k=Math.min(1,(performance.now()-t0)/ms); grow.forEach(f=>f(k)); if(k<1) id=requestAnimationFrame(tick); };
+    id=requestAnimationFrame(tick);
+    return ()=>cancelAnimationFrame(id);
   },[ready,spots,sel,folders]);
 
   useEffect(()=>{
@@ -728,7 +743,7 @@ function MapView({th,records,folders,onOpenDay,inputSt}){
     const t=setTimeout(()=>{
       if(step>=months.length-1){ setPlaying(false); setStep(null); }
       else setStep(step+1);
-    },Math.max(260,Math.min(800,12000/months.length)));
+    },stepMs);
     return ()=>clearTimeout(t);
   },[playing,step,months.length]);
 
@@ -793,7 +808,7 @@ function MapView({th,records,folders,onOpenDay,inputSt}){
           (until?until.replace('-','年').replace('年0','年')+'月まで':'すべての期間')+' · '+spots.length+'か所'),
         h('button',{onClick:()=>{
             if(playing){ setPlaying(false); return; }
-            setSel(null); if(step===null||step>=months.length-1) setStep(0); setPlaying(true);
+            setSel(null); if(step===null||step>=months.length-1){ setStep(0); sizes.current=new Map(); } setPlaying(true);
           },style:btn(playing)},playing?'⏸ 止める':'▶ 足あとをたどる')),
       h('input',{type:'range',min:0,max:months.length-1,value:step===null?months.length-1:Math.min(step,months.length-1),'aria-label':'表示する月',
         onChange:e=>{const v=Number(e.target.value);setPlaying(false);setStep(v>=months.length-1?null:v);},
@@ -912,6 +927,30 @@ function App({persisted}){
   const [selDate,setSelDate]             = useState(null);
   const [calY,setCalY]                   = useState(new Date().getFullYear());
   const [calM,setCalM]                   = useState(new Date().getMonth());
+
+  // タブの切り替え: 印が選んだタブへ滑り、中身は並び順の向きから入る
+  const tabsRef=useRef(null), markRef=useRef(null), bodyRef=useRef(null), prevView=useRef(view);
+  React.useLayoutEffect(()=>{
+    const mark=markRef.current, btn=tabsRef.current.querySelector('[aria-current=page]');
+    if(!btn){ mark.style.opacity=0; return; }
+    const place=slide=>{
+      mark.style.transition=slide?'left .3s cubic-bezier(.3,.8,.3,1),width .3s cubic-bezier(.3,.8,.3,1)':'none';
+      Object.assign(mark.style,{left:btn.offsetLeft+'px',top:btn.offsetTop+'px',width:btn.offsetWidth+'px',height:btn.offsetHeight+'px',opacity:1});
+    };
+    place(anim&&mark.style.opacity==='1');
+    let first=true; // 監視を始めた直後の1回は大きさが変わっていないので使わない
+    const ro=new ResizeObserver(()=>{ if(first){first=false;return;} place(false); });
+    ro.observe(btn);
+    return ()=>ro.disconnect();
+  },[view]);
+  React.useLayoutEffect(()=>{
+    const order=['folders','search','list','calendar','detail','map','record'];
+    const from=order.indexOf(prevView.current), to=order.indexOf(view);
+    prevView.current=view;
+    if(!anim||from===to||dayFx) return; // 日付を開く時は、マスが広がる演出だけにする
+    const a=bodyRef.current.animate?.([{opacity:0,transform:`translateX(${to>from?28:-28}px)`},{opacity:1,transform:'none'}],{duration:280,easing:'cubic-bezier(.2,.8,.2,1)'});
+    return ()=>a?.cancel();
+  },[view]);
 
   // record form
   const [memo,setMemo]         = useState('');
@@ -1999,10 +2038,11 @@ function App({persisted}){
     ),
 
     // -- tabs --
-    h('div',{style:{width:'100%',maxWidth:480,display:'flex',padding:'12px 20px 0',gap:4,margin:'0 auto'}},
+    h('div',{ref:tabsRef,style:{position:'relative',width:'100%',maxWidth:480,display:'flex',padding:'12px 20px 0',gap:4,margin:'0 auto'}},
+      h('div',{ref:markRef,'aria-hidden':true,style:{position:'absolute',borderRadius:6,background:th.tabActive,opacity:0}}),
       [['folders','📁 フォルダー'],['search','🔍 探す'],['calendar','📅 カレンダー'],['map','🗺 地図'],['record','📍 記録']].map(([id,label])=>{
         const active = view===id;
-        return h('button',{key:id,onClick:()=>{setView(id);setLocErr(null);setOkMsg(null);},style:{
+        return h('button',{key:id,'aria-current':active?'page':undefined,onClick:()=>{setView(id);setLocErr(null);setOkMsg(null);},style:{
           flex:'1 1 auto',
           display:'flex',flexDirection:'column',alignItems:'center',gap:3,
           padding:'8px 0',
@@ -2015,16 +2055,16 @@ function App({persisted}){
           cursor:'pointer',
           fontFamily:'inherit',
           color: active ? th.tabActiveTxt : th.textSub,
-          background: active ? th.tabActive : 'transparent',
+          background:'transparent',position:'relative',transition:anim?'color .3s':'none',
         }},label.split(' ').map((t,i)=>h('span',{key:i,style:{fontSize:i?11:17,lineHeight:1.2}},t)));
       })
     ),
 
     // -- body --
-    h('div',{style:{width:'100%',maxWidth:480,padding:'18px 20px',flex:1,margin:'0 auto'}},
+    h('div',{ref:bodyRef,style:{width:'100%',maxWidth:480,padding:'18px 20px',flex:1,margin:'0 auto'}},
 
       //  SEARCH 
-      view==='map' && h(MapView,{th,records,folders,onOpenDay:openDayFromMap,inputSt}),
+      view==='map' && h(MapView,{th,records,folders,onOpenDay:openDayFromMap,inputSt,anim}),
 
       view==='search' && h('div',null,
         // iOSfontSize16px
