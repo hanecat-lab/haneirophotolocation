@@ -48,13 +48,13 @@ const {blob,stats}=await w.finish();
 
 | 対象 | 保存 | 出し方 |
 |---|---|---|
-| Event Flow（`./`・`index.html`・`event.html`・アイコン・manifest）、`Vlog-Studio.html`、`bokasi.html` | `event-flow-shell-v2`。? 以降は無視して1件 | まずネット。3秒で返らなければ保存してある版を出し、ネットの分は裏で受け取って保存する |
-| Vlog-Studio と bokasi が読み込む外部の部品（esm.sh・jsdelivr・Google Fonts・tailwind・storage.googleapis.com・tfhub.dev・kaggle） | `offline-cdn-v1` | 保存してある版を先に使う |
+| Event Flow（`./`・`index.html`・`event.html`・アイコン・manifest）、`Vlog-Studio.html`、`bokasi.html`、`photo-location.html` | `event-flow-shell-v2`。? 以降は無視して1件 | まずネット。3秒で返らなければ保存してある版を出し、ネットの分は裏で受け取って保存する |
+| Vlog-Studio・bokasi・photo-location が読み込む外部の部品（esm.sh・jsdelivr・cdnjs・Google Fonts・tailwind・storage.googleapis.com・tfhub.dev・kaggle） | `offline-cdn-v1` | 保存してある版を先に使う |
 | Google Fonts のフォント本体（fonts.gstatic.com） | `offline-cdn-v1` | 保存してある版を先に使う。iPhone では読み込んだページが分からないことがあるため、ページに関係なく保存する（ほかのアプリのフォントも入る） |
 | `lib/opencv-4.9.0.js`（bokasi の追従の部品） | `offline-cdn-v1` | 保存してある版を先に使う。bokasi を開いた後に裏で受け取る。版を変える時はファイル名も変える |
 | ほかのアプリのファイル | 保存しない | `sw.js` は関わらない |
 
-- `Vlog-Studio.html` と `bokasi.html` も `sw.js` を登録する（Event Flow を開いたことがない端末でも効くように）。
+- `Vlog-Studio.html`・`bokasi.html`・`photo-location.html` も `sw.js` を登録する（Event Flow を開いたことがない端末でも効くように）。
 - 外部の部品は、初めて使った時に保存される。圏外で使う前に、電波の良い所で一度、書き出し・顔検出まで通しておく。
 - `sw.js` は外部の部品とフォントをどう扱ったか（保存した・保存済みを使った・ページが分からず素通し など）と、ページを開いた操作を `sw-diag-log-v1` に最新300件まで記録し、`sw-diag.html` に版（`SW_VERSION`）と一緒に表示する。`sw.js` を変えたら `SW_VERSION` も変える。
 - 圏外で使いたいページを増やす時は、`sw.js` の `OFFLINE_PAGES`（外部の部品も要るなら `CDN_CLIENT_PAGES` と `CDN_HOSTS`）に足す。
