@@ -51,6 +51,21 @@ state_lock = threading.Lock()
 # 「写真整理」のショートカットなどから止めるように頼まれた印
 stop_requested = threading.Event()
 
+# 起動した時刻。「前から動いていた受け口」だけを止めるときの見分けに使う
+started_at = time.time()
+JUST_STARTED_SECONDS = 15
+
+
+def next_version() -> int:
+    """写真の通し番号を進める（state_lockを取って呼ぶ）。
+
+    時刻を下限にして、受け口を起動し直しても番号が戻らないようにする。
+    戻ると、開いたままの表示画面が新しい写真に気づけない。
+    """
+    state["version"] = max(state["version"] + 1, int(time.time()))
+    return state["version"]
+
+
 # スマホで開く住所（起動時に決まる。QRコードの中身になる）
 SENDER_URL = ""
 
@@ -565,10 +580,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.server_address[1])
             info["ftp_info"] = ftp_info_text()
             self._send(json.dumps(info).encode(), "application/json")
-        elif self.path == "/stop":
+        elif self.path in ("/stop", "/stop-old"):
             # 止められるのは、受け口が動いている機器自身だけ
             if self.client_address[0] != "127.0.0.1":
                 self._send(b"not allowed", "text/plain", status=403)
+                return
+            # /stop-old は、起動したばかりの受け口なら止めない。
+            # 「写真受信」のショートカットが、消し忘れた古いほうだけを止めるため
+            if (self.path == "/stop-old"
+                    and time.time() - started_at < JUST_STARTED_SECONDS):
+                self._send(b"just started", "text/plain")
                 return
             self._send(b"stopped", "text/plain")
             stop_requested.set()
@@ -601,8 +622,7 @@ class Handler(BaseHTTPRequestHandler):
         SAVE_DIR.mkdir(exist_ok=True)
         now = datetime.now()
         with state_lock:
-            state["version"] += 1
-            version = state["version"]
+            version = next_version()
             name = f"photo_{now:%Y%m%d_%H%M%S}_{version}.jpg"
             path = SAVE_DIR / name
             path.write_bytes(data)
@@ -633,7 +653,7 @@ def watch_folder(folder: Path):
                 if current == candidate and current != shown:
                     shown = current
                     with state_lock:
-                        state["version"] += 1
+                        next_version()
                         state["path"] = str(newest)
                         state["time"] = datetime.fromtimestamp(
                             stat.st_mtime).strftime("%H:%M:%S")
