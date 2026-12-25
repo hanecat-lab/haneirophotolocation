@@ -80,6 +80,10 @@ def next_version() -> int:
 # ---------------------------------------------------------------------------
 stars_lock = threading.Lock()
 
+# 遅れの場所を調べる記録（/view?diag=1 で見る）。カメラからの受信にかかった秒数と、届き終えた時刻
+received = {}
+receiving = set()  # いま受信中の写真
+
 
 def stars_file() -> Path:
     return SAVE_DIR / ".stars.json"
@@ -561,6 +565,9 @@ VIEWER_PAGE = """<!DOCTYPE html>
           padding:8px 18px; border-radius:14px; background:#ffe11a; color:#201c00; font-size:15px;
           line-height:1.5; font-weight:600; text-align:center; }
   #lost[hidden] { display:none; }
+  #diag { position:fixed; left:0; right:0; bottom:0; margin:0; padding:10px 14px; z-index:7; pointer-events:none;
+          max-height:60vh; overflow:hidden; background:#000000d9; color:#fff; font:13px/1.55 ui-monospace,monospace; white-space:pre-wrap; }
+  #diag[hidden] { display:none; }
 </style>
 </head>
 <body>
@@ -636,6 +643,7 @@ VIEWER_PAGE = """<!DOCTYPE html>
   <button id="star" class="ctl" aria-label="★を付ける" aria-pressed="false" hidden>☆</button>
   <button id="toLatest" class="ctl" hidden>最新の写真へ</button>
   <div id="lost" role="status" hidden></div>
+  <pre id="diag" hidden></pre>
 <script>
 let shownVersion = 0;
 let shownSenderUrl = '';
@@ -896,11 +904,28 @@ lost.textContent = '接続が切れています。' + (location.hostname === '17
   ? 'iPhoneをa-Shellの画面に戻してください' : '受け取る側が動いているか確かめてください');
 let lastOk = Date.now(), misses = 0;
 
+// ===== 遅れの場所を調べる表示（/view?diag=1 のときだけ） =====
+const DIAG = location.search === '?diag=1';
+const diagBox = document.getElementById('diag');
+const diagLog = [], sec = v => v == null ? '不明' : v.toFixed(1) + '秒';
+let diagHead = '', diagWorst = 0, diagFails = 0, loadingPhotos = 0;
+function diagAdd(text) {
+  if (!DIAG) return;
+  diagLog.push(new Date().toTimeString().slice(0, 8) + ' ' + text);
+  if (diagLog.length > 12) diagLog.shift();
+}
+function diagDraw() {
+  if (!DIAG) return;
+  diagBox.hidden = false;
+  diagBox.textContent = diagHead + '\\n' + diagLog.join('\\n');
+}
+
 // 0.7秒ごとに「新しい写真が来た？」と聞くだけ。これが即時反映の正体。
 async function poll() {
+  const asked = performance.now();
   try {
-    const info = await (await fetch('/api/latest',
-      { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
+    const info = await (await fetch('/api/latest' + (DIAG ? '?diag=1' : ''),   // 調べるときは長めに待ち、何秒かかったかを見る
+      { cache: 'no-store', signal: AbortSignal.timeout(DIAG ? 15000 : 4000) })).json();
     // Wi-Fiを切り替えたら（家→カメラの直接接続など）住所表示も追いつかせる
     if (info.sender_url && info.sender_url !== shownSenderUrl) {
       shownSenderUrl = info.sender_url;
@@ -914,6 +939,14 @@ async function poll() {
       document.getElementById('ftpInfo').textContent = info.ftp_info;
       document.getElementById('ftpInfo2').textContent = info.ftp_info;
     }
+    const waited = (performance.now() - asked) / 1000;
+    if (DIAG) {
+      diagWorst = Math.max(diagWorst, waited);
+      diagHead = `問い合わせ 今${sec(waited)}（iPhoneの中で${sec(info.diag.server)}） 最長${sec(diagWorst)} 失敗${diagFails}回`
+        + ` / カメラから受信中${info.diag.receiving}枚 写真の読み込み中${loadingPhotos}枚`;
+      if (waited > 1.5) diagAdd(`返事が遅い ${sec(waited)}（iPhoneの中で${sec(info.diag.server)}）`);
+      if (!lost.hidden) diagAdd('つながり直した');
+    }
     lastOk = Date.now(); misses = 0; lost.hidden = true;
     if (info.version > shownVersion && info.photo) {
       const before = shownVersion;
@@ -921,11 +954,20 @@ async function poll() {
       latestId = info.photo.id;
       loadList().catch(() => {});
       // 読み込めなかったら、次の回にもう一度試す
-      show(info.photo, true).then(ok => { if (!ok && shownVersion === info.version) shownVersion = before; });
+      const d = info.diag, name = info.photo.id.split('/').pop(), began = performance.now();
+      if (DIAG) diagAdd(`${name} ${d.size ? (d.size / 1048576).toFixed(1) + 'MB' : ''} カメラ→iPhone ${sec(d.took)}、気づくまで ${sec(d.age)}`);
+      loadingPhotos++;
+      show(info.photo, true).then(ok => {
+        loadingPhotos--;
+        if (DIAG) diagAdd(`${name} iPhone→この画面 ${sec((performance.now() - began) / 1000)}${ok ? '' : '（失敗）'}`);
+        if (!ok && shownVersion === info.version) shownVersion = before; });
     }
-  } catch (_) {   // 受け口が止まっていたら次の回にまた聞く
+  } catch (err) {   // 受け口が止まっていたら次の回にまた聞く
+    diagFails++;
+    diagAdd(`返事なし ${sec((performance.now() - asked) / 1000)} ${err.name}（写真の読み込み中${loadingPhotos}枚）`);
     if (++misses >= 2 && Date.now() - lastOk > 5000) lost.hidden = false;
   }
+  diagDraw();
   setTimeout(poll, 700);
 }
 poll();
@@ -1010,7 +1052,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/send"):
             self._send(SENDER_PAGE.encode(), "text/html; charset=utf-8")
-        elif self.path == "/view":
+        elif self.path in ("/view", "/view?diag=1"):
             url = current_sender_url(self.server.server_address[1])
             ftp_info = ftp_info_text()
             page = (VIEWER_PAGE.replace("__SENDER_URL__", url)
@@ -1019,7 +1061,8 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/qr.svg"):
             url = current_sender_url(self.server.server_address[1])
             self._send(qr_svg(url), "image/svg+xml")
-        elif self.path == "/api/latest":
+        elif self.path in ("/api/latest", "/api/latest?diag=1"):
+            began = time.time()
             with state_lock:
                 info = {"version": state["version"], "time": state["time"]}
                 latest = state["path"]
@@ -1032,6 +1075,16 @@ class Handler(BaseHTTPRequestHandler):
             info["sender_url"] = current_sender_url(
                 self.server.server_address[1])
             info["ftp_info"] = ftp_info_text()
+            if self.path.endswith("diag=1"):
+                now = time.time()
+                took, ended, size = received.get(
+                    Path(latest).name if latest else "", (None, None, None))
+                info["diag"] = {
+                    "server": now - began,        # この返事を作るのにかかった秒数
+                    "receiving": len(receiving),  # カメラから受信中の枚数
+                    "took": took,                 # カメラ→iPhone の秒数
+                    "age": now - ended if ended else None,  # 届き終えてからの秒数
+                    "size": size}
             self._send(json.dumps(info).encode(), "application/json")
         elif self.path == "/api/photos":
             self._send(json.dumps(list_photos()).encode(), "application/json")
@@ -1324,17 +1377,23 @@ class FtpReceiver(threading.Thread):
                     temp = self.folder / f".{name}.{threading.get_ident()}.part"
                     total = 0
                     too_big = False
-                    with open(temp, "wb") as out:
-                        while True:
-                            chunk = data.recv(65536)
-                            if not chunk:
-                                break
-                            total += len(chunk)
-                            if total > self.MAX_FILE:
-                                too_big = True
-                                break
-                            out.write(chunk)
+                    began = time.time()
+                    receiving.add(temp.name)
+                    try:
+                        with open(temp, "wb") as out:
+                            while True:
+                                chunk = data.recv(65536)
+                                if not chunk:
+                                    break
+                                total += len(chunk)
+                                if total > self.MAX_FILE:
+                                    too_big = True
+                                    break
+                                out.write(chunk)
+                    finally:
+                        receiving.discard(temp.name)
                     data.close()
+                    received[name] = (time.time() - began, time.time(), total)
                     if too_big:
                         temp.unlink(missing_ok=True)
                         reply("552 file too large")
