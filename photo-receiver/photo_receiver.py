@@ -32,6 +32,7 @@
 """
 
 import argparse
+import errno
 import json
 import socket
 import threading
@@ -642,7 +643,7 @@ def watch_folder(folder: Path):
     extensions = {".jpg", ".jpeg", ".png", ".webp"}
     shown = None       # 表示済みの (パス, 大きさ, 更新時刻)
     candidate = None   # 前回見た最新の (パス, 大きさ, 更新時刻)
-    while True:
+    while not stop_requested.wait(0.4):
         try:
             files = [p for p in folder.iterdir()
                      if p.is_file() and p.suffix.lower() in extensions]
@@ -661,7 +662,6 @@ def watch_folder(folder: Path):
                 candidate = current
         except OSError:
             pass  # フォルダが一時的に読めなくても見張り続ける
-        time.sleep(0.4)
 
 
 class FtpReceiver(threading.Thread):
@@ -678,26 +678,50 @@ class FtpReceiver(threading.Thread):
         super().__init__(daemon=True)
         self.folder = folder
         self.port = port
+        self.clients = set()  # つながっているカメラ（止めるときに切る）
+
+    def close_all(self):
+        """待ち受けとカメラの接続を閉じる。
+
+        a-Shellでは受け口を止めてもアプリは動き続けるので、
+        閉じないまま終わると、次の受け口がポート2121を使えない。
+        """
+        stop_requested.set()
+        for conn in list(self.clients):
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.join(5)
 
     def run(self):
         # Wi-Fiを切り替えると待ち受けが壊れることがある（iOS）。
         # そのときは待ち受けを作り直して受け続けられるようにする。
-        while True:
+        warned = False
+        while not stop_requested.is_set():
             listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 listener.bind(("0.0.0.0", self.port))
                 listener.listen(5)
-                while True:
-                    conn, addr = listener.accept()
+                listener.settimeout(1)  # 止める合図を1秒ごとに見る
+                while not stop_requested.is_set():
+                    try:
+                        conn, addr = listener.accept()
+                    except TimeoutError:
+                        continue
+                    self.clients.add(conn)
                     threading.Thread(target=self._serve_client,
                                      args=(conn, addr), daemon=True).start()
-            except OSError:
-                try:
-                    listener.close()
-                except OSError:
-                    pass
-                time.sleep(1)
+            except OSError as err:
+                if err.errno == errno.EADDRINUSE and not warned:
+                    warned = True
+                    print(f"ポート{self.port}を前の受け口が使っていて、カメラの"
+                          "受け口を開けないよ。a-Shellを完全に終了してから"
+                          "起動し直してね", flush=True)
+                stop_requested.wait(1)
+            finally:
+                listener.close()
 
     def _serve_client(self, conn: socket.socket, addr=None):
         # 接続の記録を残す。カメラ側でエラーになったとき、
@@ -933,6 +957,7 @@ class FtpReceiver(threading.Thread):
         finally:
             if pasv_listener is not None:
                 pasv_listener.close()
+            self.clients.discard(conn)
             conn.close()
 
 
@@ -1006,8 +1031,7 @@ class ViewerServer(ThreadingHTTPServer):
 def check_viewer(current: dict, port: int):
     """表示画面に自分でつないでみて、続けて2回だめなら作り直させる。"""
     failures = 0
-    while True:
-        time.sleep(3)
+    while not stop_requested.wait(3):
         try:
             socket.create_connection(("127.0.0.1", port), timeout=3).close()
             failures = 0
@@ -1043,8 +1067,7 @@ def serve_viewer(server: ThreadingHTTPServer, port: int):
 
 def announce_address(ip: str, port: int):
     """起動後にテザリングやWi-Fiを切り替えたら、新しい住所を知らせる。"""
-    while True:
-        time.sleep(3)
+    while not stop_requested.wait(3):
         now = local_ip()
         if now != ip and now != "127.0.0.1":
             ip = now
@@ -1090,9 +1113,11 @@ def main():
         threading.Thread(target=watch_folder, args=(folder,),
                          daemon=True).start()
         print(f"  見張るフォルダ   : {folder}")
+    ftp = None
     if args.camera:
         SAVE_DIR.mkdir(parents=True, exist_ok=True)
-        FtpReceiver(SAVE_DIR, args.ftp_port).start()
+        ftp = FtpReceiver(SAVE_DIR, args.ftp_port)
+        ftp.start()
         threading.Thread(target=watch_folder, args=(SAVE_DIR,),
                          daemon=True).start()
         print("カメラ側の設定（FTPサーバーに接続）:")
@@ -1113,9 +1138,13 @@ def main():
                      daemon=True).start()
     try:
         serve_viewer(server, args.port)
-        print("止めたよ")
     except KeyboardInterrupt:
-        print("\n止めたよ")
+        print()
+    finally:
+        stop_requested.set()
+        if ftp is not None:
+            ftp.close_all()
+    print("止めたよ")
 
 
 if __name__ == "__main__":
