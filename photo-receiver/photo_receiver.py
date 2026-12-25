@@ -749,18 +749,31 @@ function updateControls() {
   star.setAttribute('aria-pressed', on);
 }
 
+let cancelLoad = null;   // 読み込み中の写真をやめる
+let retries = 0;         // やり直しの回数。住所を変えて、止まった読み込みを使い回させない
+let shownKey = '';       // 画面に出ている写真
+
 function show(item, arrived) {   // arrived: 今届いた写真
+  if (cancelLoad) cancelLoad(true);   // 前の読み込みが残っていると、回線をふさぐ
   const count = ++showCount, before = current;
   current = item;
   updateControls();
   return new Promise(done => {
     const img = new Image();
+    const cancel = cancelLoad = replaced => {
+      cancelLoad = img.onload = img.onerror = null;
+      img.src = '';
+      if (!replaced) { retries++; current = before; updateControls(); }
+      done(replaced);
+    };
     img.onload = () => {
+      if (cancelLoad === cancel) cancelLoad = null;
       if (count !== showCount) { done(true); return; }   // 読み込む間に別の写真へ移った
       resetZoom();
-      const fresh = arrived && photo.src !== img.src;   // つなぎ直しで同じ写真が来たときは動かさない
+      const key = item.id + '&v=' + item.v, fresh = arrived && shownKey !== key;   // つなぎ直しで同じ写真が来たときは動かさない
       const closed = fresh ? closeShutter() : 0;
       if (!fresh) { shutterCount++; shutter.style.display = 'none'; }
+      shownKey = key;
       photo.src = img.src;
       photo.style.display = 'block';
       waiting.style.display = 'none';
@@ -773,10 +786,12 @@ function show(item, arrived) {   // arrived: 今届いた写真
       done(true);
     };
     img.onerror = () => {
+      if (cancelLoad === cancel) cancelLoad = null;
       if (count === showCount) { current = before; updateControls(); }
       done(false);
     };
-    img.src = '/photo?id=' + encodeURIComponent(item.id) + '&v=' + item.v;
+    img.src = '/photo?id=' + encodeURIComponent(item.id) + '&v=' + item.v
+      + (retries ? '&r=' + retries : '');
   });
 }
 
@@ -900,8 +915,8 @@ wake();
 
 // ===== 接続が切れたら知らせる =====
 const lost = document.getElementById('lost');
-lost.textContent = '接続が切れています。' + (location.hostname === '172.20.10.1'
-  ? 'iPhoneをa-Shellの画面に戻してください' : '受け取る側が動いているか確かめてください');
+lost.textContent = '接続が途切れています。つながり直すのを待っています。続くときは、この機器のWi-Fiと'
+  + (location.hostname === '172.20.10.1' ? 'iPhoneのa-Shell' : '受け取る側') + 'を確かめてください';
 let lastOk = Date.now(), misses = 0;
 
 // ===== 遅れの場所を調べる表示（/view?diag=1 のときだけ） =====
@@ -947,6 +962,8 @@ async function poll() {
       if (waited > 1.5) diagAdd(`返事が遅い ${sec(waited)}（iPhoneの中で${sec(info.diag.server)}）`);
       if (!lost.hidden) diagAdd('つながり直した');
     }
+    // 途切れる前から止まっている読み込みは、なかなか再開しない。つながり直したら始めからやり直す
+    if (Date.now() - lastOk > 8000 && cancelLoad) { diagAdd('写真の読み込みをやり直す'); cancelLoad(false); await null; }
     lastOk = Date.now(); misses = 0; lost.hidden = true;
     if (info.version > shownVersion && info.photo) {
       const before = shownVersion;
