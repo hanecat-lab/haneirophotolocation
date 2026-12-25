@@ -48,6 +48,9 @@ MAX_BYTES = 25 * 1024 * 1024  # 25MBまで
 state = {"version": 0, "path": None, "time": None}
 state_lock = threading.Lock()
 
+# 「写真整理」のショートカットなどから止めるように頼まれた印
+stop_requested = threading.Event()
+
 # スマホで開く住所（起動時に決まる。QRコードの中身になる）
 SENDER_URL = ""
 
@@ -562,6 +565,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.server_address[1])
             info["ftp_info"] = ftp_info_text()
             self._send(json.dumps(info).encode(), "application/json")
+        elif self.path == "/stop":
+            # 止められるのは、受け口が動いている機器自身だけ
+            if self.client_address[0] != "127.0.0.1":
+                self._send(b"not allowed", "text/plain", status=403)
+                return
+            self._send(b"stopped", "text/plain")
+            stop_requested.set()
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
         elif self.path.startswith("/latest.jpg"):
             with state_lock:
                 path = state["path"]
@@ -999,6 +1010,8 @@ def serve_viewer(server: ThreadingHTTPServer, port: int):
         except (ListenerBroken, OSError, ValueError):
             pass
         current["server"].server_close()
+        if stop_requested.is_set():
+            return
         while True:
             try:
                 current["server"] = ViewerServer(("0.0.0.0", port), Handler)
@@ -1080,6 +1093,7 @@ def main():
                      daemon=True).start()
     try:
         serve_viewer(server, args.port)
+        print("止めたよ")
     except KeyboardInterrupt:
         print("\n止めたよ")
 
