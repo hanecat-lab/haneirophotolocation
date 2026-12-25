@@ -496,8 +496,42 @@ VIEWER_PAGE = """<!DOCTYPE html>
          height:100vh; display:flex; align-items:center; justify-content:center; overflow:hidden; }
   #photo { max-width:100vw; max-height:100vh; object-fit:contain; display:none;
            opacity:0; transition:opacity .35s ease; }
-  #waiting { text-align:center; line-height:1.9; padding:20px; }
-  #waiting img, #qrOverlay img { width:min(300px,70vw); height:auto; border-radius:12px;
+  /* 待っている間の画面。カメラの絵は photo-relay.html と同じもの */
+  #waiting { position:fixed; inset:0; display:flex; flex-wrap:wrap; align-items:center; align-content:center;
+           justify-content:center; gap:8px 6vw; text-align:center; line-height:1.8; padding:56px 20px 20px;
+           box-sizing:border-box; overflow:hidden; color:#fff;
+           background:linear-gradient(#0868cc,#1b8ede 60%,#2ba6ee); }
+  #waiting .url { color:#fff; }
+  .scene { position:relative; width:min(420px,44vw,58vh); min-width:220px; }
+  .scene svg { position:relative; z-index:1; width:100%; height:auto; display:block; animation:float 8s ease-in-out infinite; }
+  .guide { position:relative; z-index:2; }
+  #waiting img { width:min(220px,34vh); height:auto; border-radius:12px;
+           background:#fff; padding:10px; box-sizing:border-box; }
+  .wave{position:absolute;width:300px;height:300px;margin:-150px 0 0 -150px;border-radius:50%;
+    border:2px solid #fff;opacity:0;transform:scale(.1);animation:wave 5.4s linear infinite;pointer-events:none}
+  @keyframes wave{0%{transform:scale(.1);opacity:0}10%{opacity:.85}100%{transform:scale(1.7);opacity:0}}
+  @keyframes float{
+    0%,100%{transform:perspective(900px) rotateY(-11deg) rotateZ(-1.5deg)}
+    50%{transform:perspective(900px) translateY(-10px) rotateY(11deg) rotateZ(1.5deg)}
+  }
+  /* カメラの動き：4秒ごとに1枚撮る（ピント→シャッター→光る→写真が飛ぶ） */
+  .scene svg *{transform-box:view-box}
+  .btn{animation:btn 4s ease-in-out infinite}
+  .ring{transform-origin:206px 180px;animation:ring 4s ease-in-out infinite}
+  .flash{transform-origin:185px 66px;animation:flash 4s ease-out infinite}
+  .lamp{animation:lamp 4s linear infinite}
+  .shine{animation:shine 4s ease-in-out infinite}
+  .dial{animation:dial 4s ease-in-out infinite}
+  @keyframes btn{0%,24%,36%,100%{transform:none}28%,31%{transform:translateY(6px)}}
+  @keyframes ring{0%,100%{transform:rotate(0)}12%{transform:rotate(38deg)}20%,60%{transform:rotate(24deg)}}
+  @keyframes flash{0%,29%{transform:scale(.2);opacity:0}32%{transform:scale(1);opacity:1}48%,100%{transform:scale(1.5);opacity:0}}
+  @keyframes lamp{0%,10%,14%,18%,40%,100%{opacity:1}12%,16%{opacity:.15}}
+  @keyframes shine{0%,48%{transform:translateX(-190px)}88%,100%{transform:translateX(330px)}}
+  @keyframes dial{0%,60%,100%{transform:none}75%,85%{transform:translateX(5px)}}
+
+  /* 写真が届いた瞬間に開く絞り */
+  #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:3; pointer-events:none; display:none; }
+  #qrOverlay img { width:min(300px,70vw); height:auto; border-radius:12px;
            background:#fff; padding:10px; box-sizing:border-box; }
   .url { font-size:15px; color:#d7dee6; word-break:break-all; }
   #qrOverlay { position:fixed; inset:0; display:none; align-items:center; justify-content:center;
@@ -531,13 +565,61 @@ VIEWER_PAGE = """<!DOCTYPE html>
 </head>
 <body>
   <div id="waiting">
+    <div class="scene" id="scene" aria-hidden="true">
+    <svg viewBox="0 0 400 300" overflow="visible">
+      <defs>
+        <linearGradient id="g1" x1="0" y1="0" x2=".7" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".78"/><stop offset=".5" stop-color="#d8f4ff" stop-opacity=".34"/><stop offset="1" stop-color="#fff" stop-opacity=".5"/></linearGradient>
+        <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#bfeaff" stop-opacity=".4"/></linearGradient>
+        <linearGradient id="g3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".95"/><stop offset=".5" stop-color="#7fd0ff" stop-opacity=".35"/><stop offset="1" stop-color="#fff" stop-opacity=".8"/></linearGradient>
+        <radialGradient id="g4" cx=".38" cy=".32" r=".8"><stop offset="0" stop-color="#7be4ff"/><stop offset=".45" stop-color="#0f6fd0"/><stop offset="1" stop-color="#042a5c"/></radialGradient>
+        <clipPath id="c"><rect x="30" y="86" width="340" height="180" rx="30"/></clipPath>
+        <clipPath id="c2"><circle cx="206" cy="180" r="54"/></clipPath>
+        <radialGradient id="g6"><stop offset="0" stop-color="#fff"/><stop offset=".3" stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+      </defs>
+      <ellipse cx="200" cy="282" rx="150" ry="9" fill="#05407f" opacity=".22"/>
+      <!-- ダイヤルとシャッター -->
+      <g stroke="#fff" stroke-width="2" fill="url(#g2)">
+        <rect x="62" y="68" width="42" height="24" rx="7"/><rect x="290" y="66" width="50" height="26" rx="7"/>
+        <path d="M142 92 158 48q4-10 15-10h54q11 0 15 10l16 44z"/>
+      </g>
+      <rect class="btn" x="70" y="58" width="26" height="11" rx="5" fill="#ffe11a" stroke="#fff" stroke-width="1.5"/>
+      <path class="dial" d="M300 70v18M308 70v18M316 70v18M324 70v18M332 70v18" stroke="#2b8fd8" stroke-width="1.5" opacity=".5"/>
+      <!-- 本体 -->
+      <rect x="30" y="86" width="340" height="180" rx="30" fill="url(#g1)" stroke="#fff" stroke-width="2.5"/>
+      <g clip-path="url(#c)">
+        <path d="M30 86h62q14 40 4 90t6 90H30z" fill="#fff" opacity=".3"/>
+        <path d="M92 86q14 40 4 90t6 90" fill="none" stroke="#fff" stroke-width="2" opacity=".8"/>
+        <path d="M250 80h46L206 270h-46z" fill="#fff" opacity=".16"/>
+        <path d="M312 80h16L238 270h-16z" fill="#fff" opacity=".2"/>
+        <path class="shine" d="M88 80h44L42 270H-2z" fill="#fff" opacity=".45"/>
+        <path d="M30 236h340v40H30z" fill="#0a7be0" opacity=".14"/>
+      </g>
+      <path d="M46 116q0-18 18-18h250" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" opacity=".9"/>
+      <circle class="lamp" cx="342" cy="120" r="6" fill="#ffe11a" stroke="#fff" stroke-width="1.5"/>
+      <!-- レンズ -->
+      <circle cx="206" cy="180" r="86" fill="url(#g3)" stroke="#fff" stroke-width="2.5"/>
+      <circle cx="206" cy="180" r="70" fill="#0a5fb4" fill-opacity=".28" stroke="#fff" stroke-width="1.5"/>
+      <circle class="ring" cx="206" cy="180" r="78" fill="none" stroke="#fff" stroke-width="9" stroke-dasharray="3 7.21" opacity=".6"/>
+      <circle cx="206" cy="180" r="56" fill="url(#g4)" stroke="#d6f3ff" stroke-width="3"/>
+      <circle cx="206" cy="180" r="32" fill="#03234d" opacity=".55"/>
+      <!-- 絞り：photo-location.html と同じ、8枚の羽が重なる形。動きは下の drawIris -->
+      <g clip-path="url(#c2)"><g id="iris" transform="translate(206 180)" display="none"></g></g>
+      <path d="M166 168a42 42 0 0 1 36-31" fill="none" stroke="#fff" stroke-width="8" stroke-linecap="round" opacity=".85"/>
+      <ellipse cx="228" cy="206" rx="13" ry="8" fill="#8cf0ff" opacity=".55" transform="rotate(-38 228 206)"/>
+      <circle cx="190" cy="172" r="5" fill="#fff" opacity=".8"/>
+      <g class="flash"><circle cx="185" cy="66" r="70" fill="url(#g6)"/><path d="M185-8 191 60 262 66 191 72 185 140 179 72 108 66 179 60z" fill="#fff"/></g>
+    </svg>
+    </div>
+    <div class="guide">
     <img id="qrImg" src="/qr.svg" alt="スマホで開くQRコード">
     <div>スマホのカメラで読み取ってね</div>
     <div class="url" id="senderUrl">__SENDER_URL__</div>
     <div class="url" id="ftpInfo">__FTP_INFO__</div>
     <div>撮った写真は、ここに出るよ</div>
+    </div>
   </div>
   <img id="photo" alt="">
+  <svg id="shutter" aria-hidden="true"></svg>
   <div id="qrOverlay">
     <div class="card">
       <img id="qrImg2" src="/qr.svg" alt="スマホで開くQRコード">
@@ -572,6 +654,70 @@ document.getElementById('qrBtn').onclick = () => {
 };
 qrOverlay.onclick = () => qrOverlay.style.display = 'none';
 
+// ===== 絞り（形は photo-relay.html と同じ） =====
+// 8枚の羽の真ん中に八角形の穴が開く。d は真ん中から穴の辺までの長さ、R は羽の外側の半径
+const ease = k => k < .5 ? 2 * k * k : 1 - 2 * (1 - k) * (1 - k);
+function makeIris(el, line) {
+  el.innerHTML = '<path fill="#071a30" fill-rule="evenodd"/>'
+    + [...Array(8)].map((_, i) => `<path transform="rotate(${i * 45})" stroke="#fff" stroke-width="${line}"/>`).join('');
+}
+function drawIris(el, R, d) {
+  const [blades, ...seams] = el.children;
+  const half = d * Math.tan(Math.PI / 8), v = d / Math.cos(Math.PI / 8);
+  const hole = [...Array(8)].map((_, i) => {
+    const a = (i + .5) * Math.PI / 4;
+    return (v * Math.cos(a)).toFixed(2) + ' ' + (v * Math.sin(a)).toFixed(2);
+  }).join('L');
+  blades.setAttribute('d', `M${R} 0A${R} ${R} 0 1 1 ${-R} 0A${R} ${R} 0 1 1 ${R} 0ZM${hole}Z`);
+  const end = Math.sqrt(Math.max(0, R * R - d * d));
+  seams.forEach(x => x.setAttribute('d', end > half ? `M${half.toFixed(2)} ${(-d).toFixed(2)}H${end.toFixed(2)}` : ''));
+}
+
+// 写真が届いた瞬間：閉じた絞りの裏で写真を入れ替え、0.5秒で開く
+const shutter = document.getElementById('shutter');
+let shutterCount = 0;
+function closeShutter() {
+  const w = innerWidth, h = innerHeight;
+  shutter.innerHTML = `<g transform="translate(${w / 2} ${h / 2})"></g>`;
+  makeIris(shutter.firstChild, 2);
+  drawIris(shutter.firstChild, Math.hypot(w, h) * .56, 0);
+  shutter.style.display = 'block';
+  return ++shutterCount;
+}
+function openShutter(count) {
+  const g = shutter.firstChild, R = Math.hypot(innerWidth, innerHeight) * .56;
+  const hide = () => { if (count === shutterCount) shutter.style.display = 'none'; };
+  setTimeout(hide, 1200);   // 動きが進まない端末でも、写真を隠したままにしない
+  const t0 = performance.now();
+  (function tick() {
+    if (count !== shutterCount) return;
+    const k = Math.min(1, (performance.now() - t0) / 500);
+    if (k >= 1) { hide(); return; }
+    drawIris(g, R, R * ease(k));
+    requestAnimationFrame(tick);
+  })();
+}
+
+// 待っている間のカメラ：4秒ごとに撮る動き。写真が出たら止める
+makeIris(document.getElementById('iris'), 1.1);
+[0, 1, 2].forEach(i => {
+  const w = document.createElement('i');
+  w.className = 'wave';
+  w.style.cssText = `left:50%;top:55%;animation-delay:${-i * 1.8}s`;
+  document.getElementById('scene').prepend(w);
+});
+(function tick() {
+  if (waiting.style.display === 'none') return;
+  const el = document.getElementById('iris');
+  const button = document.querySelector('.btn').getAnimations()[0];
+  const t = button ? button.currentTime % 4000 : 0;   // シャッターボタンの動きに合わせる
+  const part = (a, b) => ease(Math.max(0, Math.min(1, (t - a) / (b - a))));
+  const k = part(960, 1280) - part(1390, 1710);
+  el.setAttribute('display', k > 0 ? 'inline' : 'none');
+  if (k > 0) drawIris(el, 54, 54 - 45.4 * k);
+  requestAnimationFrame(tick);
+})();
+
 // ===== 見返す =====
 let photos = [];      // 新しい順の一覧
 let current = null;   // 表示中（読み込み中を含む）の写真
@@ -595,7 +741,7 @@ function updateControls() {
   star.setAttribute('aria-pressed', on);
 }
 
-function show(item) {
+function show(item, arrived) {   // arrived: 今届いた写真
   const count = ++showCount, before = current;
   current = item;
   updateControls();
@@ -604,11 +750,18 @@ function show(item) {
     img.onload = () => {
       if (count !== showCount) { done(true); return; }   // 読み込む間に別の写真へ移った
       resetZoom();
+      const fresh = arrived && photo.src !== img.src;   // つなぎ直しで同じ写真が来たときは動かさない
+      const closed = fresh ? closeShutter() : 0;
+      if (!fresh) { shutterCount++; shutter.style.display = 'none'; }
       photo.src = img.src;
       photo.style.display = 'block';
       waiting.style.display = 'none';
       requestAnimationFrame(() => photo.style.opacity = '1');
       clock.textContent = item.time || '';
+      if (fresh) {   // 大きい写真は描く準備に時間がかかるので、整ってから開く（長くても0.8秒で開く）
+        Promise.race([photo.decode().catch(() => {}), new Promise(r => setTimeout(r, 800))])
+          .then(() => { if (closed === shutterCount) openShutter(closed); });
+      }
       done(true);
     };
     img.onerror = () => {
@@ -768,7 +921,7 @@ async function poll() {
       latestId = info.photo.id;
       loadList().catch(() => {});
       // 読み込めなかったら、次の回にもう一度試す
-      show(info.photo).then(ok => { if (!ok && shownVersion === info.version) shownVersion = before; });
+      show(info.photo, true).then(ok => { if (!ok && shownVersion === info.version) shownVersion = before; });
     }
   } catch (_) {   // 受け口が止まっていたら次の回にまた聞く
     if (++misses >= 2 && Date.now() - lastOk > 5000) lost.hidden = false;
