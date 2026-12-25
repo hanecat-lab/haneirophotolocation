@@ -27,6 +27,9 @@
   py photo_receiver.py --clean
 なら、たまった写真の枚数を見て、確認してから消せる。
 
+表示画面では、左右になぞると前の写真に戻れ、2回たたくとその場所を拡大し、
+★を付けた写真は --clean で残せる。
+
 注意: 同じWi-Fi内の人なら誰でもこの住所を開いて写真を送れる。
       家のWi-Fiなど、知っている人だけの場所で使うこと。
 """
@@ -41,6 +44,7 @@ import webbrowser
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 SAVE_DIR = Path(__file__).resolve().parent / "received_photos"
 MAX_BYTES = 25 * 1024 * 1024  # 25MBまで
@@ -48,6 +52,10 @@ MAX_BYTES = 25 * 1024 * 1024  # 25MBまで
 # 最新の写真の状態（サーバーが覚えているのはこれだけ）
 state = {"version": 0, "path": None, "time": None}
 state_lock = threading.Lock()
+
+# 表示画面で見返せるフォルダ（--watch のフォルダは起動時に足す）
+photo_dirs = [SAVE_DIR]
+VIEWABLE = {".jpg", ".jpeg", ".png", ".webp"}
 
 # 「写真整理」のショートカットなどから止めるように頼まれた印
 stop_requested = threading.Event()
@@ -65,6 +73,96 @@ def next_version() -> int:
     """
     state["version"] = max(state["version"] + 1, int(time.time()))
     return state["version"]
+
+
+# ---------------------------------------------------------------------------
+# 写真の一覧と★
+# ---------------------------------------------------------------------------
+stars_lock = threading.Lock()
+
+
+def stars_file() -> Path:
+    return SAVE_DIR / ".stars.json"
+
+
+def star_key(path: Path) -> str:
+    # 保存フォルダの写真は名前だけで覚える（a-Shellの更新でフォルダの場所が変わるため）
+    return path.name if path.parent == SAVE_DIR else str(path)
+
+
+def load_stars() -> dict:
+    """★の記録 {写真: 更新時刻}。記録がなければ空。壊れていればValueError。"""
+    try:
+        stars = json.loads(stars_file().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(stars, dict):
+        raise ValueError("★の記録の形が違う")
+    return stars
+
+
+def save_stars(stars: dict):
+    # 書いている途中で止まっても、前の記録が壊れないようにする
+    SAVE_DIR.mkdir(parents=True, exist_ok=True)
+    temp = SAVE_DIR / ".stars.json.new"
+    temp.write_text(json.dumps(stars, ensure_ascii=False), encoding="utf-8")
+    temp.replace(stars_file())
+
+
+def is_starred(path: Path, mtime: float, stars: dict) -> bool:
+    # 同じ名前で別の写真が届いたら、前の写真の★は引き継がない
+    return stars.get(star_key(path)) == int(mtime)
+
+
+def photo_info(path: Path, stars: dict) -> dict:
+    mtime = path.stat().st_mtime
+    return {"id": f"{photo_dirs.index(path.parent)}/{path.name}",
+            "v": int(mtime * 1000),
+            "time": datetime.fromtimestamp(mtime).strftime("%H:%M:%S"),
+            "star": is_starred(path, mtime, stars)}
+
+
+def list_photos() -> list:
+    """見返せる写真を新しい順に並べる。"""
+    try:
+        stars = load_stars()
+    except (OSError, ValueError):
+        stars = {}
+    items = []
+    for folder in photo_dirs:
+        if not folder.is_dir():
+            continue
+        for p in folder.iterdir():
+            try:
+                if (p.suffix.lower() in VIEWABLE
+                        and not p.name.startswith(".") and p.is_file()):
+                    items.append(photo_info(p, stars))
+            except OSError:
+                pass  # 一覧を作る間に消えた写真は飛ばす
+    items.sort(key=lambda item: (item["v"], item["id"]), reverse=True)
+    return items
+
+
+def find_photo(photo_id: str):
+    """一覧のidから写真を探す。見返せるフォルダの外は開かせない。"""
+    index, _, name = photo_id.partition("/")
+    if (not index.isdecimal() or int(index) >= len(photo_dirs)
+            or not name or name.startswith(".") or "\\" in name
+            or Path(name).name != name
+            or Path(name).suffix.lower() not in VIEWABLE):
+        return None
+    path = photo_dirs[int(index)] / name
+    return path if path.is_file() else None
+
+
+def set_star(path: Path, star: bool):
+    with stars_lock:
+        stars = load_stars()
+        if star:
+            stars[star_key(path)] = int(path.stat().st_mtime)
+        else:
+            stars.pop(star_key(path), None)
+        save_stars(stars)
 
 
 # スマホで開く住所（起動時に決まる。QRコードの中身になる）
@@ -411,6 +509,24 @@ VIEWER_PAGE = """<!DOCTYPE html>
           background:#ffffff22; color:#fff; font-size:14px; cursor:pointer; z-index:6; }
   #full { right:14px; }
   #qrBtn { left:14px; }
+  body { touch-action:none; -webkit-user-select:none; user-select:none; }
+  #photo { -webkit-touch-callout:none; -webkit-user-drag:none; }
+  #qrOverlay, .ctl { touch-action:manipulation; }
+  /* 見返す・★のボタン。しばらく触らなければ消え、触ると出る */
+  .ctl { position:fixed; border:0; background:#00000073; color:#fff; cursor:pointer; z-index:4;
+         border-radius:999px; min-width:52px; min-height:52px; font-size:26px; line-height:1;
+         transition:opacity .3s ease; -webkit-tap-highlight-color:transparent; }
+  .ctl[hidden] { display:none; }
+  body.idle .ctl:not(.on) { opacity:0; pointer-events:none; }
+  #older { left:12px; top:calc(50% - 26px); }
+  #newer { right:12px; top:calc(50% - 26px); }
+  #star { left:14px; bottom:14px; }
+  #star.on { color:#ffe11a; }
+  #toLatest { left:50%; bottom:14px; transform:translateX(-50%); padding:0 22px; font-size:16px; }
+  #lost { position:fixed; left:50%; top:12px; transform:translateX(-50%); z-index:6; max-width:60vw;
+          padding:8px 18px; border-radius:14px; background:#ffe11a; color:#201c00; font-size:15px;
+          line-height:1.5; font-weight:600; text-align:center; }
+  #lost[hidden] { display:none; }
 </style>
 </head>
 <body>
@@ -433,6 +549,11 @@ VIEWER_PAGE = """<!DOCTYPE html>
   <div id="clock"></div>
   <button id="qrBtn" class="corner">QR</button>
   <button id="full" class="corner">全画面</button>
+  <button id="older" class="ctl" aria-label="前の写真" hidden>‹</button>
+  <button id="newer" class="ctl" aria-label="次の写真" hidden>›</button>
+  <button id="star" class="ctl" aria-label="★を付ける" aria-pressed="false" hidden>☆</button>
+  <button id="toLatest" class="ctl" hidden>最新の写真へ</button>
+  <div id="lost" role="status" hidden></div>
 <script>
 let shownVersion = 0;
 let shownSenderUrl = '';
@@ -450,6 +571,177 @@ document.getElementById('qrBtn').onclick = () => {
   qrOverlay.style.display = qrOverlay.style.display === 'flex' ? 'none' : 'flex';
 };
 qrOverlay.onclick = () => qrOverlay.style.display = 'none';
+
+// ===== 見返す =====
+let photos = [];      // 新しい順の一覧
+let current = null;   // 表示中（読み込み中を含む）の写真
+let latestId = '';
+let showCount = 0;
+const older = document.getElementById('older');
+const newer = document.getElementById('newer');
+const star = document.getElementById('star');
+const toLatest = document.getElementById('toLatest');
+const indexOfCurrent = () => photos.findIndex(p => current && p.id === current.id);
+
+function updateControls() {
+  const i = indexOfCurrent();
+  older.hidden = i < 0 || i >= photos.length - 1;
+  newer.hidden = i <= 0;
+  star.hidden = i < 0;
+  toLatest.hidden = !current || current.id === latestId;
+  const on = i >= 0 && photos[i].star;
+  star.textContent = on ? '★' : '☆';
+  star.classList.toggle('on', on);
+  star.setAttribute('aria-pressed', on);
+}
+
+function show(item) {
+  const count = ++showCount, before = current;
+  current = item;
+  updateControls();
+  return new Promise(done => {
+    const img = new Image();
+    img.onload = () => {
+      if (count !== showCount) { done(true); return; }   // 読み込む間に別の写真へ移った
+      resetZoom();
+      photo.src = img.src;
+      photo.style.display = 'block';
+      waiting.style.display = 'none';
+      requestAnimationFrame(() => photo.style.opacity = '1');
+      clock.textContent = item.time || '';
+      done(true);
+    };
+    img.onerror = () => {
+      if (count === showCount) { current = before; updateControls(); }
+      done(false);
+    };
+    img.src = '/photo?id=' + encodeURIComponent(item.id) + '&v=' + item.v;
+  });
+}
+
+async function loadList() {
+  photos = await (await fetch('/api/photos',
+    { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
+  updateControls();
+}
+
+function move(step) {   // 1で前（古い方）、-1で次（新しい方）
+  const i = indexOfCurrent(), next = photos[i + step];
+  if (i >= 0 && next) show(next);
+}
+older.onclick = () => move(1);
+newer.onclick = () => move(-1);
+toLatest.onclick = () => {
+  const p = photos.find(p => p.id === latestId) || photos[0];
+  if (p) show(p);
+};
+
+// ===== ★ =====
+star.onclick = async () => {
+  const p = photos[indexOfCurrent()];
+  if (!p || p.saving) return;
+  p.saving = true;
+  p.star = !p.star;
+  updateControls();
+  try {
+    const res = await fetch('/star', { method: 'POST',
+      body: JSON.stringify({ id: p.id, star: p.star }), signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw new Error(res.status);
+  } catch (_) { p.star = !p.star; }   // 保存できなければ元に戻す
+  p.saving = false;
+  loadList().catch(() => updateControls());
+};
+
+// ===== 拡大（2回たたく・2本指） =====
+const MIN_ZOOM = 1.05;
+let zoom = 1, tx = 0, ty = 0;
+function applyZoom() {
+  const w = photo.offsetWidth * zoom, h = photo.offsetHeight * zoom;
+  const mx = Math.max(0, (w - innerWidth) / 2), my = Math.max(0, (h - innerHeight) / 2);
+  tx = Math.max(-mx, Math.min(mx, tx));
+  ty = Math.max(-my, Math.min(my, ty));
+  photo.style.transform = zoom === 1 ? '' : `translate(${tx}px,${ty}px) scale(${zoom})`;
+}
+function resetZoom() { zoom = 1; tx = ty = 0; applyZoom(); }
+// 写真の1画素が画面の1画素になる倍率（小さい写真でも3倍にはする）
+const fullZoom = () => Math.max(3, Math.min(10,
+  photo.naturalWidth / (photo.offsetWidth * devicePixelRatio || 1)));
+function zoomAt(x, y, to) {   // 指した場所が動かないように拡大する
+  const px = x - innerWidth / 2, py = y - innerHeight / 2;
+  tx = px - (px - tx) * to / zoom;
+  ty = py - (py - ty) * to / zoom;
+  zoom = to;
+  applyZoom();
+}
+
+const fingers = new Map();
+let start = null, pinch = null, lastTap = null;
+const isPhoto = e => !e.target.closest('button, #qrOverlay') && photo.style.display === 'block';
+const pinchState = () => {
+  const [a, b] = [...fingers.values()];
+  return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+};
+addEventListener('pointerdown', e => {
+  wake();
+  if (!isPhoto(e) || e.button > 0) return;
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (fingers.size === 1) start = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+  else { start = lastTap = null; if (fingers.size === 2) pinch = pinchState(); }
+});
+addEventListener('pointermove', e => {
+  const f = fingers.get(e.pointerId);
+  if (!f) { if (e.pointerType === 'mouse') wake(); return; }
+  const dx = e.clientX - f.x, dy = e.clientY - f.y;
+  f.x = e.clientX; f.y = e.clientY;
+  if (fingers.size === 2 && pinch) {
+    const now = pinchState();
+    tx += now.x - pinch.x; ty += now.y - pinch.y;
+    zoomAt(now.x, now.y, Math.max(1, Math.min(12, zoom * now.d / pinch.d)));
+    pinch = now;
+  } else if (fingers.size === 1 && zoom > 1) { tx += dx; ty += dy; applyZoom(); }
+});
+addEventListener('pointerup', e => {
+  if (!fingers.delete(e.pointerId)) return;
+  pinch = fingers.size === 2 ? pinchState() : null;
+  if (fingers.size) return;
+  if (zoom < MIN_ZOOM) resetZoom();
+  if (!start) return;
+  const dx = e.clientX - start.x, dy = e.clientY - start.y;
+  if (Math.hypot(dx, dy) < 12) {
+    if (e.timeStamp - start.t > 400) { lastTap = null; return; }
+    if (lastTap && e.timeStamp - lastTap.t < 350
+        && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
+      lastTap = null;
+      if (zoom > 1) resetZoom(); else zoomAt(e.clientX, e.clientY, fullZoom());
+    } else lastTap = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+  } else {
+    lastTap = null;
+    // 右へなぞると前の写真、左へなぞると次の写真（写真アプリと同じ向き）
+    if (zoom === 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) move(dx > 0 ? 1 : -1);
+  }
+});
+addEventListener('pointercancel', e => { fingers.delete(e.pointerId); pinch = start = null; });
+addEventListener('resize', applyZoom);
+addEventListener('dragstart', e => e.preventDefault());
+addEventListener('keydown', e => {
+  wake();
+  if (e.key === 'ArrowLeft') move(1);
+  if (e.key === 'ArrowRight') move(-1);
+});
+
+let idleTimer = 0;
+function wake() {
+  document.body.classList.remove('idle');
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => document.body.classList.add('idle'), 4000);
+}
+wake();
+
+// ===== 接続が切れたら知らせる =====
+const lost = document.getElementById('lost');
+lost.textContent = '接続が切れています。' + (location.hostname === '172.20.10.1'
+  ? 'iPhoneをa-Shellの画面に戻してください' : '受け取る側が動いているか確かめてください');
+let lastOk = Date.now(), misses = 0;
 
 // 0.7秒ごとに「新しい写真が来た？」と聞くだけ。これが即時反映の正体。
 async function poll() {
@@ -469,19 +761,18 @@ async function poll() {
       document.getElementById('ftpInfo').textContent = info.ftp_info;
       document.getElementById('ftpInfo2').textContent = info.ftp_info;
     }
-    if (info.version > shownVersion) {
+    lastOk = Date.now(); misses = 0; lost.hidden = true;
+    if (info.version > shownVersion && info.photo) {
+      const before = shownVersion;
       shownVersion = info.version;
-      const img = new Image();
-      img.onload = () => {
-        photo.src = img.src;
-        photo.style.display = 'block';
-        waiting.style.display = 'none';
-        requestAnimationFrame(() => photo.style.opacity = '1');
-        clock.textContent = info.time || '';
-      };
-      img.src = '/latest.jpg?v=' + info.version;
+      latestId = info.photo.id;
+      loadList().catch(() => {});
+      // 読み込めなかったら、次の回にもう一度試す
+      show(info.photo).then(ok => { if (!ok && shownVersion === info.version) shownVersion = before; });
     }
-  } catch (_) { /* サーバーが止まっていたら次の回にまた聞く */ }
+  } catch (_) {   // 受け口が止まっていたら次の回にまた聞く
+    if (++misses >= 2 && Date.now() - lastOk > 5000) lost.hidden = false;
+  }
   setTimeout(poll, 700);
 }
 poll();
@@ -554,11 +845,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # アクセスログは出さない
         pass
 
-    def _send(self, body: bytes, content_type: str, status: int = 200):
+    def _send(self, body: bytes, content_type: str, status: int = 200,
+              cache: str = "no-store"):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(body)
 
@@ -577,10 +869,31 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/latest":
             with state_lock:
                 info = {"version": state["version"], "time": state["time"]}
+                latest = state["path"]
+            info["photo"] = None
+            if latest:
+                try:
+                    info["photo"] = photo_info(Path(latest), {})
+                except (OSError, ValueError):
+                    pass  # 消された写真は出さない
             info["sender_url"] = current_sender_url(
                 self.server.server_address[1])
             info["ftp_info"] = ftp_info_text()
             self._send(json.dumps(info).encode(), "application/json")
+        elif self.path == "/api/photos":
+            self._send(json.dumps(list_photos()).encode(), "application/json")
+        elif self.path.startswith("/photo?"):
+            query = parse_qs(urlsplit(self.path).query)
+            path = find_photo(query.get("id", [""])[0])
+            try:
+                body = path.read_bytes() if path else None
+            except OSError:
+                body = None
+            if body is None:
+                self._send(b"no such photo", "text/plain", status=404)
+            else:
+                # 住所に更新時刻が入っているので、見返すときは読み込み直さなくてよい
+                self._send(body, "image/jpeg", cache="private, max-age=86400")
         elif self.path in ("/stop", "/stop-old"):
             # 止められるのは、受け口が動いている機器自身だけ
             if self.client_address[0] != "127.0.0.1":
@@ -605,7 +918,31 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(b"not found", "text/plain", status=404)
 
+    def _post_star(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if not 0 < length <= 4096:
+                raise ValueError
+            data = json.loads(self.rfile.read(length))
+            path = find_photo(str(data["id"]))
+            star = data["star"] is True
+        except (ValueError, KeyError, TypeError):
+            self._send(b"bad request", "text/plain", status=400)
+            return
+        if path is None:
+            self._send(b"no such photo", "text/plain", status=404)
+            return
+        try:
+            set_star(path, star)
+        except (OSError, ValueError):
+            self._send(b"could not save", "text/plain", status=500)
+            return
+        self._send(json.dumps({"star": star}).encode(), "application/json")
+
     def do_POST(self):
+        if self.path == "/star":
+            self._post_star()
+            return
         if self.path != "/upload":
             self._send(b"not found", "text/plain", status=404)
             return
@@ -965,6 +1302,7 @@ def clean_photos(folder: Path):
     """たまった写真の枚数と大きさを見せ、選ばれたものだけ消す。
 
     消すのは一覧に出した写真だけ。数字以外やEnterだけなら何もしない。
+    表示画面で★を付けた写真は、「★も含めて」を選ばない限り残す。
     """
     photos = []  # (パス, 大きさ, 受け取った日)
     if folder.is_dir():
@@ -983,14 +1321,31 @@ def clean_photos(folder: Path):
     def megabytes(items) -> str:
         return f"{sum(size for _, size, _ in items) / 1024 / 1024:.0f} MB"
 
+    try:
+        stars = load_stars()
+    except (OSError, ValueError):
+        stars = {}
+        print("注意: ★の記録が読めないので、★を付けた写真も消える対象になるよ")
+    # RAWとJPEGを一緒に受け取っていたら、★の写真と同じ名前のRAWも残す
+    starred = {p.stem for p, _, _ in photos
+               if stars and is_starred(p, p.stat().st_mtime, stars)}
+    keep = {item for item in photos if item[0].stem in starred}
+
     today = datetime.now().date()
-    older = [item for item in photos if item[2] < today]
+    others = [item for item in photos if item not in keep]
+    older = [item for item in others if item[2] < today]
     print(f"写真 {len(photos)}枚（{megabytes(photos)}）")
     for day in sorted({item[2] for item in photos}):
         count = sum(1 for item in photos if item[2] == day)
         print(f"  {day:%Y/%m/%d} : {count}枚")
-    print(f"1 = 今日より前の写真を消す（{len(older)}枚）")
-    print(f"2 = 全部消す（{len(photos)}枚）")
+    if keep:
+        print(f"  ★ : {len(keep)}枚")
+        print(f"1 = 今日より前の写真を消す・★は残す（{len(older)}枚）")
+        print(f"2 = ★以外を全部消す（{len(others)}枚）")
+        print(f"3 = ★も含めて全部消す（{len(photos)}枚）")
+    else:
+        print(f"1 = 今日より前の写真を消す（{len(older)}枚）")
+        print(f"2 = 全部消す（{len(photos)}枚）")
     print("そのままEnter = 何もしない")
     try:
         answer = input("番号: ").strip()
@@ -999,6 +1354,8 @@ def clean_photos(folder: Path):
     if answer in ("1", "１"):
         targets = older
     elif answer in ("2", "２"):
+        targets = others
+    elif keep and answer in ("3", "３"):
         targets = photos
     else:
         print("何も消していないよ")
@@ -1110,6 +1467,9 @@ def main():
     if args.watch:
         folder = Path(args.watch).expanduser()
         folder.mkdir(parents=True, exist_ok=True)
+        folder = folder.resolve()
+        if folder not in photo_dirs:
+            photo_dirs.append(folder)
         threading.Thread(target=watch_folder, args=(folder,),
                          daemon=True).start()
         print(f"  見張るフォルダ   : {folder}")
