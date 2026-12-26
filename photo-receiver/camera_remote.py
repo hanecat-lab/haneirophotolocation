@@ -1588,16 +1588,16 @@ $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle
 
 // ===== カメラを縦に構えたときの回転 =====
 // カメラから届く映像は、縦に構えても横長のまま。向きは1コマごとに届くので、それに合わせて回す
-// 横のまま: 回さない。縦のまま: カメラが横のときは、画面全体を回して縦画面いっぱいに出す（端末が縦に固定されているとき用）
+// 横のまま: 回さない。縦のまま: 端末を横に持って見る用に、画面全体を回したままにし、その中で映像を回す
 const HOLDS = { auto: '自動回転', wide: '横のまま', tall: '縦のまま' };
 const tallMedia = $('tallCss').media, flatMedia = $('flatCss').media;
 let cameraTurn = 0, cameraAngle = null, turned = 0, hold = 'auto';     // turned: 今、映像を時計回りに回している角度
 try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); flip = localStorage.getItem('remoteFlip') === '1'; } catch {}
 document.body.classList.toggle('flip', flip);
 function drawTurn() {
-  const whole = hold === 'tall' && !cameraTurn && innerHeight > innerWidth;
+  const whole = hold === 'tall' && innerHeight > innerWidth;
   const goal = goalTurn(), rest = goal - turned;
-  turned = calm.matches || Math.abs(rest) < .5 ? goal : turned + rest * .4;      // 1コマごとに近づける
+  turned = Math.abs(rest) < .5 ? goal : turned + rest * .4;      // 1コマごとに近づける
   if (whole !== spin) { turned = goal; changeSpin(whole); }
   // 回した四角が画面に収まる大きさにする
   const fit = Math.min(viewW() / live.width, viewH() / live.height), w = live.width * fit, h = live.height * fit;
@@ -1607,10 +1607,11 @@ function drawTurn() {
 }
 // 枠が動かないままだと、カメラを左へ傾けたとき景色が右へ回って見える。途中の角度でも、枠をカメラと同じ方へ回す
 // 15度までと75度からは動かさない（手で持ったときの小さな傾きで、枠が揺れないように）
+// 動きを減らす設定でも回す（回さないと、かえって景色が反対へ大きく動いて見える）
 function goalTurn() {
   if (hold === 'wide') return 0;
   const held = cameraTurn > 180 ? cameraTurn - 360 : cameraTurn;
-  if (hold === 'tall' || calm.matches || cameraAngle === null || Math.abs(cameraAngle) > 135) return held;
+  if (cameraAngle === null || Math.abs(cameraAngle) > 135) return held;
   const k = unit((Math.abs(cameraAngle) - 15) / 60);
   return -Math.sign(cameraAngle) * 90 * k * k * (3 - 2 * k);
 }
