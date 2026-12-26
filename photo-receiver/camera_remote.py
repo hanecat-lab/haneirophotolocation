@@ -30,6 +30,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 最初の1回だけ、camera_check.py でペア設定を済ませておくこと。
 同じ場所に camera_check.py と photo_receiver.py が必要。
 写真の原本はカメラのカードに残り、このプログラムは保存しない。
+カメラを連写設定にしていると、1回の合図で連写する。受け取って見せるのは、1回につき最初・真ん中・最後の3枚だけ。
 見返せるのは、動いている間に撮った20枚まで。あふれたら、★のない古い写真から消える。
 
 注意: 同じWi-Fiにつないだ人は誰でもこの画面を開き、シャッターを切れる。
@@ -69,6 +70,7 @@ KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文で撮る枚数
+QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 BURST_GAP = 2               # 続けて撮るときの、撮り終えてから次までの秒数
 
 stop = threading.Event()
@@ -138,7 +140,7 @@ class RemoteCamera(Camera):
     def object_added(self, handle: int):
         if handle not in self.seen:
             self.seen.add(handle)
-            self.added.put(handle)
+            self.added.put((handle, time.monotonic()))
 
     def _read_events(self):
         try:
@@ -281,21 +283,63 @@ def fetch_photo(camera: RemoteCamera, handle: int):
         shared.set(message="")
 
 
+class Burst:
+    """連写を全部は受け取らず、最初・真ん中・最後だけを選ぶ（電池と待ち時間のため）。"""
+
+    def __init__(self):
+        self.waiting, self.todo = [], []    # 選ぶ前の写真と、受け取ると決めた写真
+        self.last_at = None
+
+    def is_first(self, handle: int, at: float) -> bool:
+        """連写の1枚目（1枚だけの撮影も）なら、待たずに見せるために True。"""
+        if self.last_at is not None and at - self.last_at < QUIET_SECONDS:
+            self.waiting.append(handle)
+            self.last_at = at
+            return False
+        self.close()
+        self.last_at = at
+        return True
+
+    def close(self):
+        """ここまでを1回の連写として区切る。"""
+        if self.waiting:
+            count = len(self.waiting) + 1
+            if count > 2:
+                self.todo.append(self.waiting[count // 2 - 1])
+            self.todo.append(self.waiting[-1])
+            if count > 3:
+                print(f"連写{count}枚のうち、3枚だけ受け取ります（全部カードにあります）", flush=True)
+        self.waiting, self.last_at = [], None
+
+    def take(self) -> list:
+        """連写が終わっていれば、受け取る写真を返す。"""
+        if self.last_at is not None and time.monotonic() - self.last_at >= QUIET_SECONDS:
+            self.close()
+        found, self.todo = self.todo, []
+        return found
+
+
 def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at = False, 0.0, 0.0
+    burst = Burst()
     try:
         while not stop.is_set():
             began = time.monotonic()
             if camera.closed:
                 raise ConnectionError("カメラが接続を切った")
             if shared.take_order():
+                burst.close()
                 shoot(camera)
             if began - asked_at > 0.3:
                 asked_at = began
                 camera.poll_events()
             while not camera.added.empty():
-                fetch_photo(camera, camera.added.get())
+                handle, at = camera.added.get()
+                if burst.is_first(handle, at):
+                    fetch_photo(camera, handle)
+            for handle in burst.take():
+                fetch_photo(camera, handle)
 
             wanted = began - shared.watched_at < IDLE_SECONDS
             if wanted and not live and began >= retry_at:
@@ -609,6 +653,17 @@ async function revealPhoto(id, src) {
   if (turn !== turnId) return;
   shutter.toggleAttribute('hidden', true);
   if (!touched) hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
+}
+// 続けて届いたとき：絞りの動きを繰り返さず、写真だけを替える（電池のため）
+function swapPhoto(id, src) {
+  moveId++;
+  resetZoom();
+  photo.src = src;
+  shownId = id;
+  drawPager();
+  if (!shutter.hasAttribute('hidden')) return;      // 1枚目の絞りが動いている間は、しまう時刻もそちらで決まる
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
 }
 async function openPhoto() {        // 小さな写真を押したとき
   const turn = reset();
@@ -952,6 +1007,7 @@ function loadPhoto(id, first) {
     $('thumb').src = image.src;
     thumbId = id;
     if (first) { photo.src = image.src; shownId = id; $('last').hidden = false; drawPager(); }   // 開いた直後は、前の写真を勝手に広げない
+    else if (photoOpen && !touched) swapPhoto(id, image.src);
     else revealPhoto(id, image.src);
   };
   image.onerror = () => { if (id === photoId) photoId = -1; };   // 次の確認でもう一度読む
