@@ -7,7 +7,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   2. 丸いボタンでシャッターを切る（ピントを合わせてから撮影）
   3. 撮った写真を全画面に出す（カメラ本体のシャッターで撮った写真も）
   4. 前の写真に戻る（横になぞる）、拡大する（2回たたく・2本指）
-  5. セルフタイマー（3秒・10秒。もう一度丸いボタンを押すとやめる）
+  5. セルフタイマー（2秒〜5分。もう一度丸いボタンを押すとやめる）
   6. 撮られる人のための、映像の左右反転
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
@@ -66,7 +66,7 @@ FRAME_SECONDS = 1 / 30      # これより速く受け取っても見た目は�
 IDLE_SECONDS = 10           # 誰も見ていなければライブビューを止める
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
-TIMER_SECONDS = (0, 3, 10)
+TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 
 stop = threading.Event()
 
@@ -404,6 +404,15 @@ PAGE = """<!DOCTYPE html>
   #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
     pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
     font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
+  #count.long { font-size:20vmin; align-items:flex-start;     /* 長い間は、映像の真ん中をふさがない */
+    padding-top:calc(72px + env(safe-area-inset-top)); }
+  #delays { width:min(340px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
+    border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
+  #delays::backdrop { background:rgba(0,0,0,.5); }
+  #delays h2 { margin:0 0 12px; font-size:16px; text-align:center; }
+  #delays div { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+  #delays button { min-height:52px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #delays button.on { background:#ffe11a; color:#201c00; }
   #pager { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:flex; align-items:center;
     bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:28px; background:rgba(0,0,0,.6); }
   #pager button { width:56px; height:56px; border:0; background:none; font-size:28px; line-height:1; }
@@ -462,6 +471,7 @@ PAGE = """<!DOCTYPE html>
 </div>
 <div id="count" role="timer" hidden></div>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
+<dialog id="delays" aria-labelledby="delaysTitle"><h2 id="delaysTitle">セルフタイマー</h2><div></div></dialog>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
 <script>
 const $ = id => document.getElementById(id);
@@ -486,15 +496,17 @@ function draw() {
   shootBtn.setAttribute('aria-label', counting ? '撮影をやめる' : 'シャッターを切る');
   $('timer').disabled = shootBtn.disabled || counting;
   $('timer').classList.toggle('on', delay > 0);
-  $('timer').setAttribute('aria-label', 'セルフタイマー ' + (delay ? delay + '秒' : '切'));
-  $('timerText').textContent = delay ? delay + '秒' : '切';
+  $('timer').setAttribute('aria-label', 'セルフタイマー ' + delayText(delay));
+  $('timerText').textContent = delayText(delay);
   drawCount();
   drawPager();
 }
+const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
 function drawCount() {
   const left = Math.ceil((countEnd - performance.now()) / 1000);
   $('count').hidden = !countEnd || left <= 0;
-  if (left > 0) $('count').textContent = left;
+  $('count').classList.toggle('long', left > 10);
+  if (left > 0) $('count').textContent = left < 60 ? left : Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
 }
 setInterval(() => { if (countEnd) drawCount(); }, 100);
 function say(text) { notice = text; noticeUntil = Date.now() + 4000; draw(); }
@@ -973,7 +985,23 @@ async function watchLive() {
   }
 }
 
-$('timer').onclick = () => { delay = { 0: 3, 3: 10, 10: 0 }[delay]; draw(); };
+// 選べる長さ。サーバーは2秒から300秒まで、1秒きざみで受け付ける
+for (const s of [0, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 300]) {
+  const button = document.createElement('button');
+  button.textContent = delayText(s);
+  button.onclick = () => { delay = s; $('delays').close(); draw(); };
+  $('delays').querySelector('div').append(button);
+  button.dataset.seconds = s;
+}
+$('timer').onclick = () => {
+  for (const button of $('delays').querySelectorAll('button')) {
+    const on = +button.dataset.seconds === delay;
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-pressed', on);
+  }
+  $('delays').showModal();
+};
+$('delays').onclick = e => { if (e.target === $('delays')) $('delays').close(); };   // 外側を押したら閉じる
 shootBtn.onclick = async () => {
   hidePhoto();
   const cancel = countEnd > 0;
