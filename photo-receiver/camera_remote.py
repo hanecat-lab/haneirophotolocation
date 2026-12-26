@@ -1087,15 +1087,19 @@ async function watchLive() {
 
 // ===== 撮る合図の音（押した端末だけで鳴らす） =====
 // 音は [撮る何秒前, 高さ, 長さ, 消える速さ, 倍音の倍率, 倍音の大きさ, 倍音の消える速さ]。消える速さ0は、最後まで同じ大きさ
-const faster = [];                  // 残り5秒から、間隔をだんだん詰める
+// start は鳴り始める残り秒数。everySecond があれば、それより前も1秒ごとにその音を鳴らす
+const faster = [], bomb = [];       // 間隔をだんだん詰める音
 for (let r = 5; r > .1; r -= Math.max(.09, r * .2)) faster.push([r, 1800, .07, 22, 2, .25, 0]);
+for (let r = 10; r > .1; r -= Math.max(.07, r * .1)) bomb.push([r, 1400, .07, 12, 3, .3, 0]);
 const SOUNDS = {
-  off: { name: 'なし', notes: [], next: [] },
-  beep: { name: 'ピッピッピー', notes: [3, 2, 1].map(r => [r, 1000, .12, 0, 2, 0, 0]).concat([[0, 2000, .7, 0, 2, 0, 0]]),
+  off: { name: 'なし', start: 0, notes: [], next: [] },
+  beep: { name: 'ピッピッピー', start: 3, notes: [3, 2, 1].map(r => [r, 1000, .12, 0, 2, 0, 0]).concat([[0, 2000, .7, 0, 2, 0, 0]]),
     next: [[0, 1000, .12, 0, 2, 0, 0]] },
-  melody: { name: 'ドミソド', notes: [[3, 1047, .8, 6, 4, .35, 18], [2, 1319, .8, 6, 4, .35, 18], [1, 1568, .8, 6, 4, .35, 18], [0, 2093, 1.5, 3, 4, .35, 18]],
+  melody: { name: 'ドミソド', start: 3, notes: [[3, 1047, .8, 6, 4, .35, 18], [2, 1319, .8, 6, 4, .35, 18], [1, 1568, .8, 6, 4, .35, 18], [0, 2093, 1.5, 3, 4, .35, 18]],
     next: [[0, 1047, .8, 6, 4, .35, 18]] },
-  faster: { name: 'だんだん速く', notes: faster.concat([[0, 1800, 1.1, 4.5, 2, .25, 0]]), next: [[0, 1800, .07, 22, 2, .25, 0]] },
+  faster: { name: 'だんだん速く', start: 5, notes: faster.concat([[0, 1800, 1.1, 4.5, 2, .25, 0]]), next: [[0, 1800, .07, 22, 2, .25, 0]] },
+  bomb: { name: '時限爆弾', start: 10, notes: bomb.concat([[0, 1400, 1.1, 4.5, 3, .3, 6]]), next: [[0, 1400, .07, 12, 3, .3, 0]],
+    everySecond: [1400, .07, 12, 3, .3, 0] },
 };
 let sound = 'faster', audio = null, playing = null;
 let armed = false, cued = '', idle = 0, shotAt = 0;     // armed: この端末で押した撮影の途中。cued: もう鳴らした合図
@@ -1136,10 +1140,18 @@ function playNotes(notes, left) {   // left: 撮るまでの秒数
   }
 }
 function cue() {                    // 撮る時刻が近づいたら、1回だけ合図を鳴らす
-  const left = (countEnd - performance.now()) / 1000, key = between() ? 'next' + state.left : 'first';
-  if (!armed || !countEnd || left > 5.1 || left < -.15 || cued === key) return;
+  if (!armed || !countEnd) return;
+  const left = (countEnd - performance.now()) / 1000, { start, notes, next, everySecond } = SOUNDS[sound];
+  let key = between() ? 'next' + state.left : 'first', play = between() ? next : notes;
+  if (!between() && left > start + .7) {
+    if (!everySecond) return;
+    const second = Math.ceil(left - .7);            // 前の音が鳴り終わってから、次の1秒の分を用意する
+    key = 'second' + second;
+    play = [[second, ...everySecond]];
+  }
+  if (left < -.15 || cued === key) return;
   cued = key;
-  playNotes(between() ? SOUNDS[sound].next : SOUNDS[sound].notes, left);
+  playNotes(play, left);
 }
 
 // ===== 撮り方を選ぶ画面 =====
@@ -1166,7 +1178,7 @@ choices('soundPick', Object.entries(SOUNDS).map(([id, x]) => [id, x.name]), () =
   try { localStorage.setItem('remoteSound', id); } catch {}
   stopSound();
   wakeSound();
-  playNotes(SOUNDS[id].notes, id === 'faster' ? 5 : 3);     // 選んだら、その場で聞かせる
+  playNotes(SOUNDS[id].notes, SOUNDS[id].start);     // 選んだら、その場で聞かせる
 });
 $('timer').onclick = () => { drawChoices(); $('delays').showModal(); };
 $('delaysEnd').onclick = () => $('delays').close();
