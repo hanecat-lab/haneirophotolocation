@@ -1088,8 +1088,10 @@ async function watchLive() {
 // ===== 撮る合図の音（押した端末だけで鳴らす） =====
 // 音は [撮る何秒前, 高さ, 長さ, 消える速さ, 倍音の倍率, 倍音の大きさ, 倍音の消える速さ]。消える速さ0は、最後まで同じ大きさ
 // start は鳴り始める残り秒数。everySecond があれば、それより前も1秒ごとにその音を鳴らす
-const faster = [], bomb = [];       // 間隔をだんだん詰める音
-for (let r = 5; r > .1; r -= Math.max(.09, r * .2)) faster.push([r, 1800, .07, 22, 2, .25, 0]);
+const count = [], bomb = [];
+for (let r = 10; r > 3; r--) count.push([r, 880, .12, 0, 2, 0, 0]);        // 残り10〜4秒は「ピッ」
+for (let r = 3; r > 0; r--) count.push([r, 1320, .08, 0, 2, 0, 0], [r - .14, 1320, .08, 0, 2, 0, 0]);  // 残り3〜1秒は「ピピッ」
+// 間隔をだんだん詰める
 for (let r = 10; r > .1; r -= Math.max(.07, r * .1)) bomb.push([r, 1400, .07, 12, 3, .3, 0]);
 const SOUNDS = {
   off: { name: 'なし', start: 0, notes: [], next: [] },
@@ -1097,11 +1099,11 @@ const SOUNDS = {
     next: [[0, 1000, .12, 0, 2, 0, 0]] },
   melody: { name: 'ドミソド', start: 3, notes: [[3, 1047, .8, 6, 4, .35, 18], [2, 1319, .8, 6, 4, .35, 18], [1, 1568, .8, 6, 4, .35, 18], [0, 2093, 1.5, 3, 4, .35, 18]],
     next: [[0, 1047, .8, 6, 4, .35, 18]] },
-  faster: { name: 'だんだん速く', start: 5, notes: faster.concat([[0, 1800, 1.1, 4.5, 2, .25, 0]]), next: [[0, 1800, .07, 22, 2, .25, 0]] },
+  count: { name: '10秒カウント', start: 10, notes: count.concat([[0, 1760, 1, 4, 2, .2, 0]]), next: [[0, 880, .12, 0, 2, 0, 0]] },
   bomb: { name: '時限爆弾', start: 10, notes: bomb.concat([[0, 1400, 1.1, 4.5, 3, .3, 6]]), next: [[0, 1400, .07, 12, 3, .3, 0]],
     everySecond: [1400, .07, 12, 3, .3, 0] },
 };
-let sound = 'faster', audio = null, playing = null;
+let sound = 'beep', audio = null, playing = null;
 let armed = false, cued = '', idle = 0, shotAt = 0;     // armed: この端末で押した撮影の途中。cued: もう鳴らした合図
 try { if (SOUNDS[localStorage.getItem('remoteSound')]) sound = localStorage.getItem('remoteSound'); } catch {}
 
