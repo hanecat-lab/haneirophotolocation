@@ -18,6 +18,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 そのあと、iPhoneのWi-Fiにつないだ別の機器のブラウザで
   http://172.20.10.1:8765/view
 を開く。撮影中は a-Shell を前面に出したままにする。
+起動すると、iPhoneでも a-Shell の中のブラウザで同じ画面が開く（a-Shellが前面のままなので止まらない）。
+開かせたくないときは --no-open を付ける。
 人に渡す機器では http://172.20.10.1:8765/watch を開く。シャッターのない、見る専用の画面になる。
 
 写真中継（photo_receiver.py）と同じ住所を使う。a-Shellでは同時に1つしか
@@ -34,6 +36,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 
 import argparse
 import json
+import os
 import queue
 import struct
 import socket
@@ -1141,6 +1144,7 @@ def main():
     parser = argparse.ArgumentParser(description="カメラをブラウザから操作する")
     parser.add_argument("--ip", help="カメラの住所（分かっているとき）")
     parser.add_argument("--port", type=int, default=HTTP_PORT)
+    parser.add_argument("--no-open", action="store_true", help="このiPhoneでは画面を開かない")
     args = parser.parse_args()
     state = load_state()
     if not state["paired"]:
@@ -1154,6 +1158,11 @@ def main():
     worker = threading.Thread(target=camera_loop, daemon=True,
                               args=(args.ip, bytes.fromhex(state["guid"])))
     worker.start()
+    if not args.no_open:        # 待ち受けが始まってから、a-Shellの中のブラウザで開く
+        opener = threading.Timer(
+            3, os.system, [f"internalbrowser http://127.0.0.1:{args.port}/view"])
+        opener.daemon = True
+        opener.start()
     try:
         serve(args.port)
     except KeyboardInterrupt:
