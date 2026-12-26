@@ -1069,7 +1069,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/", "/send"):
             self._send(SENDER_PAGE.encode(), "text/html; charset=utf-8")
-        elif self.path in ("/view", "/view?diag=1"):
+        elif self.path in ("/view", "/view?diag=1", "/watch"):    # /watch は、カメラリモコンの見る人用と同じ住所
             url = current_sender_url(self.server.server_address[1])
             ftp_info = ftp_info_text()
             page = (VIEWER_PAGE.replace("__SENDER_URL__", url)
