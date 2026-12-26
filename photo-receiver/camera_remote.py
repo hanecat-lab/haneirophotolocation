@@ -10,6 +10,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   5. セルフタイマー（3秒・10秒。もう一度丸いボタンを押すとやめる）
   6. 撮られる人のための、映像の左右反転
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
+  8. 好きな写真に♥を付け、♥の写真だけを見返す（どの画面で付けても全部の画面に出る）
+  9. 2枚を並べて比べる（拡大は2枚同時に動く）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -25,7 +27,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 最初の1回だけ、camera_check.py でペア設定を済ませておくこと。
 同じ場所に camera_check.py と photo_receiver.py が必要。
 写真の原本はカメラのカードに残り、このプログラムは保存しない。
-見返せるのは、動いている間に撮った新しい20枚まで。
+見返せるのは、動いている間に撮った20枚まで。あふれたら、♥のない古い写真から消える。
 
 注意: 同じWi-Fiにつないだ人は誰でもこの画面を開き、シャッターを切れる。
 """
@@ -78,6 +80,7 @@ class Shared:
         self.shooting = False
         self.frame, self.frame_id = b"", 0
         self.photos = []        # 新しい順の (番号, 中身)
+        self.liked = set()      # ♥の付いた写真の番号
         self.watched_at = 0.0
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
@@ -94,13 +97,14 @@ class Shared:
             self.changed.notify_all()
 
     def add_photo(self, data: bytes):
-        kept, total = [(int(time.time() * 1000), data)], len(data)
-        for item in self.photos[:KEEP_PHOTOS - 1]:
-            total += len(item[1])
-            if total > KEEP_BYTES:
-                break
-            kept.append(item)
-        self.set(photos=kept)
+        with self.changed:
+            kept = [(int(time.time() * 1000), data)] + self.photos
+            while len(kept) > 1 and (len(kept) > KEEP_PHOTOS
+                                     or sum(len(d) for _, d in kept) > KEEP_BYTES):
+                # ♥のない一番古い写真から消す。全部♥なら一番古い写真
+                plain = [i for i in range(1, len(kept)) if kept[i][0] not in self.liked]
+                kept.pop(plain[-1] if plain else -1)
+            self.set(photos=kept, liked=self.liked & {number for number, _ in kept})
 
     def take_order(self) -> bool:
         """撮る時刻になっていれば、注文を受け取って撮影中にする。"""
@@ -390,7 +394,9 @@ PAGE = """<!DOCTYPE html>
   #tools svg { display:block; margin:0 auto 2px; }
   #tools button.on { background:#ffe11a; color:#201c00; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
-  .showing #mirrorBtn, .showing:not(.browsing) #ghostBtn,
+  .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、♥の位置を動かさない */
+  .showing #mirrorBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
+  .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
     pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
@@ -399,6 +405,21 @@ PAGE = """<!DOCTYPE html>
     bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:28px; background:rgba(0,0,0,.6); }
   #pager button { width:56px; height:56px; border:0; background:none; font-size:28px; line-height:1; }
   #pager button:disabled { opacity:.3; }
+  #tools #likeBtn.on, #pager #onlyBtn.on, .pane .like.on { background:#d81e4a; color:#fff; }
+  #pager #onlyBtn { width:72px; margin-left:4px; border-radius:28px; font-size:15px; font-weight:600; }
+  #last.liked::after { content:"♥︎"; position:absolute; right:3px; bottom:3px; width:24px; height:24px;
+    border-radius:50%; background:#d81e4a; font-size:14px; line-height:24px; text-align:center; }
+  #compare { position:fixed; inset:0; z-index:3; display:flex; gap:4px; background:#000; }
+  .pane { position:relative; flex:1 1 0; min-width:0; min-height:0; overflow:hidden; }
+  .pane img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; touch-action:none;
+    -webkit-touch-callout:none; -webkit-user-drag:none; }
+  .pane div { position:absolute; left:50%; transform:translateX(-50%); display:flex; align-items:center;
+    bottom:calc(16px + env(safe-area-inset-bottom)); border-radius:28px; background:rgba(0,0,0,.6); }
+  .pane button { width:56px; height:56px; border:0; border-radius:50%; background:none; font-size:28px; line-height:1; }
+  .pane button:disabled { opacity:.3; }
+  .pane span { min-width:64px; text-align:center; font-variant-numeric:tabular-nums; }
+  #compareEnd { position:absolute; right:calc(16px + env(safe-area-inset-right)); top:calc(16px + env(safe-area-inset-top));
+    height:48px; padding:0 20px; border:0; border-radius:24px; background:rgba(0,0,0,.6); font-weight:600; }
   #place { min-width:64px; text-align:center; font-variant-numeric:tabular-nums; }
   #last { position:fixed; z-index:3; width:72px; height:72px; border-radius:12px; overflow:hidden;
     border:2px solid #fff; background:#222; left:calc(24px + env(safe-area-inset-left));
@@ -410,10 +431,12 @@ PAGE = """<!DOCTYPE html>
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
       bottom:calc(36px + env(safe-area-inset-bottom)); }
     #pager { bottom:calc(128px + env(safe-area-inset-bottom)); }
+    #compare { flex-direction:column; }
   }
   @media (orientation:landscape) and (max-height:500px) {   /* スマホの横向き */
     #tools { flex-direction:row; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
       bottom:calc(30px + env(safe-area-inset-bottom)); }
+    #pager { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
   }
 </style></head><body>
 <img id="live" alt="カメラの映像" hidden>
@@ -423,10 +446,17 @@ PAGE = """<!DOCTYPE html>
 <div id="status" role="status">つないでいます</div>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
 <div id="tools">
+<button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 19C4 14 2 11 2 7.8A4.6 4.6 0 0 1 11 6a4.6 4.6 0 0 1 9 1.8C20 11 18 14 11 19z"/></svg>好き</button>
+<button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
-<div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button></div>
+<div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">♥&#xFE0E;だけ</button></div>
+<div id="compare" hidden>
+<div class="pane"><img alt="比べる写真1"><div><button class="like" aria-label="好き" aria-pressed="false">♡</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
+<div class="pane"><img alt="比べる写真2"><div><button class="like" aria-label="好き" aria-pressed="false">♡</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
+<button id="compareEnd">戻る</button>
+</div>
 <div id="count" role="timer" hidden></div>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
@@ -523,6 +553,8 @@ function reset() {                  // 途中の動きを片づけ、新しい�
 // 撮った写真が届いたとき：映像の上で絞りを閉じ、裏で写真に替えてから開く
 async function revealPhoto(id, src) {
   const turn = reset();
+  endCompare();
+  onlyLiked = false;
   touched = false;
   moveId++;
   drawPager();
@@ -562,6 +594,7 @@ async function openPhoto() {        // 小さな写真を押したとき
 }
 async function hidePhoto() {        // 小さな写真へ縮んで戻る
   const turn = reset();
+  onlyLiked = false;
   if (!photoOpen) { photo.hidden = true; return; }
   photoOpen = false;
   moveId++;
@@ -579,25 +612,35 @@ let shownId = 0, thumbId = 0, moveId = 0;   // 全画面の写真、左下の写
 let touched = false;                // 写真に触ったら、自動ではしまわない
 
 function drawPager() {
-  const ids = state ? state.photos : [], i = ids.indexOf(shownId);
+  if (!liked().length) onlyLiked = false;
+  const ids = idsFor(shownId), i = ids.indexOf(shownId);
   document.body.classList.toggle('showing', photoOpen);
   document.body.classList.toggle('browsing', photoOpen && touched);
   $('ghostBtn').hidden = !thumbId;
-  $('pager').hidden = !photoOpen || !touched || ids.length < 2;
+  $('pager').hidden = !photoOpen || !touched || !state || state.photos.length < 2;
   $('place').textContent = (i < 0 ? '–' : i + 1) + ' / ' + ids.length;
   $('older').disabled = i < 0 || i >= ids.length - 1;
   $('newer').disabled = i === 0;
+  press('likeBtn', liked().includes(shownId));
+  $('likeBtn').disabled = !state;
+  $('compareBtn').hidden = !state || state.photos.length < 2;
+  $('onlyBtn').hidden = !liked().length;
+  press('onlyBtn', onlyLiked);
+  $('last').classList.toggle('liked', liked().includes(thumbId));
+  drawCompare();
 }
 function touchPhoto() {
   clearTimeout(hideTimer);
   if (!touched) { touched = true; drawPager(); }
 }
 function movePhoto(step) {          // 1で前（古い方）、-1で次（新しい方）
-  if (!photoOpen || !state) return;
+  if (!photoOpen || !state || comparing()) return;
   touchPhoto();
-  const ids = state.photos, at = ids.indexOf(shownId);
+  const ids = idsFor(shownId), at = ids.indexOf(shownId);
   const id = ids[(at < 0 ? ids.length : at) + step];    // 覚えている枚数からあふれた写真は、一番古い写真の前とみなす
-  if (!id) return;
+  if (id) showPhoto(id);
+}
+function showPhoto(id) {            // 全画面の写真を取り替える
   const mine = ++moveId, image = new Image();
   image.onload = () => {
     if (mine !== moveId) return;
@@ -615,6 +658,164 @@ addEventListener('keydown', e => {
   if (e.key === 'ArrowLeft') movePhoto(1);
   if (e.key === 'ArrowRight') movePhoto(-1);
 });
+
+// ===== 好きな写真 =====
+let onlyLiked = false, knownLiked = null;   // knownLiked: 前の確認のときの♥
+const ownLikes = new Set();         // この画面で付けた♥は、自分には知らせない
+const liked = () => state ? state.liked : [];
+// 見て回る写真の番号。♥だけのときも、今見ている写真は外さない（♥を外した瞬間に消えないように）
+const idsFor = id => !state ? [] : state.photos.filter(x => !onlyLiked || x === id || state.liked.includes(x));
+
+function markLike(id, on) {
+  if (on) ownLikes.add(id); else ownLikes.delete(id);
+  if (state) state.liked = state.liked.filter(x => x !== id).concat(on ? id : []);
+  drawPager();
+}
+async function toggleLike(id) {
+  if (!state || !id) return;
+  const on = !liked().includes(id);
+  markLike(id, on);
+  try {
+    const res = await fetch('/api/like?id=' + id + '&on=' + (on ? 1 : 0),
+      { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw 0;
+  } catch { markLike(id, !on); say('♥︎を変えられませんでした'); }
+}
+function noticeLikes() {            // 撮る人の画面に、ほかの画面で♥が付いたことを知らせる
+  const fresh = knownLiked && state.liked.some(id => !knownLiked.includes(id) && !ownLikes.has(id));
+  knownLiked = state.liked;
+  if (fresh && !document.body.classList.contains('watch')) say('♥︎ 好きな写真に選ばれました');
+}
+$('likeBtn').onclick = () => { touchPhoto(); toggleLike(shownId); };
+$('onlyBtn').onclick = () => {
+  onlyLiked = !onlyLiked;
+  const newest = state && state.photos.find(id => state.liked.includes(id));
+  if (onlyLiked && newest && !liked().includes(shownId)) showPhoto(newest);
+  drawPager();
+};
+
+// ===== 2枚を並べて比べる =====
+const panes = [...document.querySelectorAll('.pane')].map(box => {
+  const [like, older, newer] = box.querySelectorAll('button');
+  return { box, img: box.querySelector('img'), place: box.querySelector('span'), like, older, newer, id: 0 };
+});
+const comparing = () => !$('compare').hidden;
+const otherPane = pane => panes[pane === panes[0] ? 1 : 0];
+function nextFor(pane, step) {      // 反対側に出ている写真は飛ばす
+  const ids = idsFor(pane.id), at = ids.indexOf(pane.id);
+  let to = (at < 0 ? ids.length : at) + step;
+  if (ids[to] === otherPane(pane).id) to += step;
+  return ids[to];
+}
+function setPane(pane, id) {
+  if (!id) return;
+  pane.id = id;
+  pane.img.src = '/photo?id=' + id;
+  drawCompare();
+}
+function drawCompare() {
+  if (!comparing()) return;
+  for (const pane of panes) {
+    const ids = idsFor(pane.id), at = ids.indexOf(pane.id), on = liked().includes(pane.id);
+    pane.place.textContent = (at < 0 ? '–' : at + 1) + ' / ' + ids.length;
+    pane.older.disabled = !nextFor(pane, 1);
+    pane.newer.disabled = !nextFor(pane, -1);
+    pane.like.textContent = on ? '♥︎' : '♡';     // 付け足した印は、iPhoneで絵文字にさせないため
+    pane.like.classList.toggle('on', on);
+    pane.like.setAttribute('aria-pressed', on);
+    pane.like.disabled = !state;
+  }
+}
+function endCompare() {
+  $('compare').hidden = true;
+  document.body.classList.remove('comparing');
+  touches.clear();
+  touchStart = touchPinch = touchTap = null;
+}
+$('compareBtn').onclick = () => {
+  touchPhoto();
+  clearTimeout(tapTimer);
+  if (idsFor(shownId).length < 2) onlyLiked = false;
+  const ids = idsFor(shownId), at = Math.max(0, ids.indexOf(shownId));
+  const older = Math.min(at + 1, ids.length - 1);     // 今の写真と、その1つ前。左（上）が古い方
+  $('compare').hidden = false;
+  document.body.classList.add('comparing');
+  both = { z: 1, x: 0, y: 0 };
+  moveBoth();
+  panes[0].id = ids[older];
+  panes[1].id = ids[older - 1];
+  panes.forEach(pane => setPane(pane, pane.id));
+};
+$('compareEnd').onclick = endCompare;
+addEventListener('keydown', e => { if (e.key === 'Escape') endCompare(); });
+
+// 拡大と移動は2枚同時（同じ場所の違いを見るため）
+let both = { z: 1, x: 0, y: 0 }, touchStart = null, touchPinch = null, touchTap = null;
+const touches = new Map();
+function moveBoth() {
+  const mx = panes[0].box.clientWidth * (both.z - 1) / 2, my = panes[0].box.clientHeight * (both.z - 1) / 2;
+  both.x = Math.max(-mx, Math.min(mx, both.x));
+  both.y = Math.max(-my, Math.min(my, both.y));
+  for (const { img } of panes)
+    img.style.transform = both.z === 1 ? '' : `translate(${both.x}px,${both.y}px) scale(${both.z})`;
+}
+function zoomBoth(pane, x, y, to) {
+  const box = pane.box.getBoundingClientRect();
+  const px = x - box.x - box.width / 2, py = y - box.y - box.height / 2;
+  both.x = px - (px - both.x) * to / both.z;
+  both.y = py - (py - both.y) * to / both.z;
+  both.z = to;
+  moveBoth();
+}
+const touchPair = () => {
+  const [a, b] = [...touches.values()];
+  return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+};
+for (const pane of panes) {
+  pane.like.onclick = () => toggleLike(pane.id);
+  pane.older.onclick = () => setPane(pane, nextFor(pane, 1));
+  pane.newer.onclick = () => setPane(pane, nextFor(pane, -1));
+  pane.img.onerror = () => { if (comparing()) say('写真を読み込めませんでした'); };
+  pane.img.addEventListener('dragstart', e => e.preventDefault());
+  pane.img.addEventListener('pointerdown', e => {
+    if (e.button > 0) return;
+    pane.img.setPointerCapture(e.pointerId);
+    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    touchStart = touches.size === 1 ? { x: e.clientX, y: e.clientY, t: e.timeStamp } : null;
+    touchPinch = touches.size === 2 ? touchPair() : null;
+    if (touches.size > 1) touchTap = null;
+  });
+  pane.img.addEventListener('pointermove', e => {
+    const f = touches.get(e.pointerId);
+    if (!f) return;
+    const dx = e.clientX - f.x, dy = e.clientY - f.y;
+    f.x = e.clientX; f.y = e.clientY;
+    if (touchPinch) {
+      const now = touchPair();
+      both.x += now.x - touchPinch.x; both.y += now.y - touchPinch.y;
+      zoomBoth(pane, now.x, now.y, Math.max(1, Math.min(12, both.z * now.d / touchPinch.d)));
+      touchPinch = now;
+    } else if (touches.size === 1 && both.z > 1) { both.x += dx; both.y += dy; moveBoth(); }
+  });
+  pane.img.addEventListener('pointerup', e => {
+    if (!touches.delete(e.pointerId)) return;
+    touchPinch = touches.size === 2 ? touchPair() : null;
+    if (touches.size || !touchStart) return;
+    const dx = e.clientX - touchStart.x, dy = e.clientY - touchStart.y;
+    if (Math.hypot(dx, dy) >= 12) {
+      touchTap = null;
+      if (both.z === 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5)
+        setPane(pane, nextFor(pane, dx > 0 ? 1 : -1));
+    } else if (touchTap && touchTap.pane === pane && e.timeStamp - touchTap.t < 350
+        && Math.hypot(e.clientX - touchTap.x, e.clientY - touchTap.y) < 40) {
+      touchTap = null;
+      zoomBoth(pane, e.clientX, e.clientY, both.z > 1 ? 1 : 3);
+    } else touchTap = { pane, x: e.clientX, y: e.clientY, t: e.timeStamp };
+  });
+  for (const name of ['pointercancel', 'lostpointercapture'])
+    pane.img.addEventListener(name, e => { if (touches.delete(e.pointerId)) touchPinch = touchStart = null; });
+}
+addEventListener('resize', moveBoth);
 
 // ===== 拡大（2回たたく・2本指。動きは photo_receiver.py の表示画面と同じ） =====
 let zoom = 1, tx = 0, ty = 0;
@@ -737,6 +938,7 @@ async function watchState() {
       }
       if (noticeId !== null && next.noticeId !== noticeId) say(next.notice);
       noticeId = next.noticeId;
+      noticeLikes();
     } catch { state = null; }
     draw();
     await wait(400);
@@ -823,6 +1025,7 @@ class Handler(BaseHTTPRequestHandler):
                 state = {"connected": shared.connected, "message": shared.message,
                          "shooting": shared.shooting,
                          "photos": [number for number, _ in shared.photos],
+                         "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
@@ -865,8 +1068,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         # この見出しは、よそのページからは付けられない（勝手に撮られないため）
         url = urlsplit(self.path)
-        delay = parse_qs(url.query).get("delay", ["0"])[0]
-        if (url.path not in ("/api/shoot", "/api/cancel") or self.headers.get("X-Remote") != "1"
+        query = parse_qs(url.query)
+        delay = query.get("delay", ["0"])[0]
+        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
@@ -875,6 +1079,12 @@ class Handler(BaseHTTPRequestHandler):
             if url.path == "/api/cancel":
                 ready = shared.shoot_at is not None
                 shared.shoot_at = None
+            elif url.path == "/api/like":
+                wanted = query.get("id", [""])[0]
+                found = {number for number, _ in shared.photos if str(number) == wanted}
+                ready = bool(found)
+                shared.liked = (shared.liked | found if query.get("on") == ["1"]
+                                else shared.liked - found)
             else:
                 ready = shared.connected and not shared.shooting and shared.shoot_at is None
                 if ready:
