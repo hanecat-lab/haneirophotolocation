@@ -8,7 +8,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   3. 撮った写真を全画面に出す（カメラ本体のシャッターで撮った写真も）
   4. 前の写真に戻る（横になぞる）、拡大する（2回たたく・2本指）
   5. セルフタイマー（3秒・10秒。もう一度丸いボタンを押すとやめる）
-  6. 撮られる人のための、映像の左右反転とポーズの見本
+  6. 撮られる人のための、映像の左右反転
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
@@ -389,12 +389,8 @@ PAGE = """<!DOCTYPE html>
     font-size:12px; line-height:1.2; font-weight:600; }
   #tools svg { display:block; margin:0 auto 2px; }
   #tools button.on { background:#ffe11a; color:#201c00; }
-  #poseCard { position:fixed; z-index:3; left:calc(100px + env(safe-area-inset-left));
-    top:calc(16px + env(safe-area-inset-top)); width:40vmin; border:0; border-radius:20px; padding:8px 8px 12px;
-    background:rgba(0,0,0,.6); font-size:max(14px,3vmin); font-weight:600; }
-  #poseCard svg { display:block; width:100%; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
-  .showing #poseCard, .showing #mirrorBtn, .showing #poseBtn, .showing:not(.browsing) #ghostBtn,
+  .showing #mirrorBtn, .showing:not(.browsing) #ghostBtn,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
     pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
@@ -414,7 +410,6 @@ PAGE = """<!DOCTYPE html>
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
       bottom:calc(36px + env(safe-area-inset-bottom)); }
     #pager { bottom:calc(128px + env(safe-area-inset-bottom)); }
-    #poseCard { left:50%; transform:translateX(-50%); top:calc(68px + env(safe-area-inset-top)); }
   }
   @media (orientation:landscape) and (max-height:500px) {   /* スマホの横向き */
     #tools { flex-direction:row; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
@@ -429,10 +424,8 @@ PAGE = """<!DOCTYPE html>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
 <div id="tools">
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
-<button id="poseBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="4" r="2" fill="currentColor"/><path d="M4 4l3 5h8l3-5M11 9v5M11 14l-4 6M11 14l4 6"/></svg>ポーズ</button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
-<button id="poseCard" hidden></button>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button></div>
 <div id="count" role="timer" hidden></div>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
@@ -700,34 +693,9 @@ for (const name of ['pointercancel', 'lostpointercapture'])    // 触ってい�
 photo.addEventListener('dragstart', e => e.preventDefault());
 addEventListener('resize', applyZoom);
 
-// ===== 撮られる人のための表示（反転・ポーズの見本） =====
+// ===== 撮られる人のための表示（反転） =====
 function press(id, on) { $(id).classList.toggle('on', on); $(id).setAttribute('aria-pressed', on); }
 $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle('mirror'));
-
-const person = (x, y, lines) => `<circle cx="${x}" cy="${y}" r="14" fill="currentColor" stroke="none"/><path d="${lines}"/>`;
-const POSES = [
-  ['手を振る', person(100, 34, 'M100 62V116L82 176M100 116L118 176M100 68L72 92L70 120M100 68L132 62L142 28')],
-  ['腰に手', person(100, 34, 'M100 62V116L78 176M100 116L122 176M100 68L66 90L92 110M100 68L134 90L108 110')],
-  ['ピース', person(100, 34, 'M100 62V116L82 176M100 116L118 176M100 68L66 90L92 110M100 68L136 88L142 52M142 52L132 32M142 52L154 34')],
-  ['ばんざい', person(100, 40, 'M100 68V118L78 176M100 118L122 176M100 74L68 52L56 18M100 74L132 52L144 18')],
-  ['ジャンプ', person(100, 34, 'M100 62V104L70 116L48 142M100 104L132 116L158 100M100 68L66 54L44 28M100 68L134 54L156 28M66 178H134')],
-  ['ふたりでハイタッチ', person(52, 54, 'M52 82V128L38 178M52 128L66 178M52 88L28 108L26 132M52 88L80 72L100 40')
-    + person(148, 54, 'M148 82V128L134 178M148 128L162 178M148 88L172 108L174 132M148 88L120 72L100 40')],
-  ['みんなで手を広げる', person(100, 40, 'M100 68V120L86 176M100 120L114 176M100 74L74 54L70 22M100 74L126 54L130 22')
-    + person(46, 66, 'M46 92V132L34 178M46 132L58 178M46 98L22 84L10 58M46 98L70 112')
-    + person(154, 66, 'M154 92V132L142 178M154 132L166 178M154 98L178 84L190 58M154 98L130 112')],
-];
-let pose = 0;
-function drawPose() {
-  const [name, body] = POSES[pose];
-  $('poseCard').innerHTML = `<svg viewBox="0 0 200 190" fill="none" stroke="currentColor" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>${name}`;
-}
-$('poseBtn').onclick = () => {
-  $('poseCard').hidden = !$('poseCard').hidden;
-  press('poseBtn', !$('poseCard').hidden);
-  drawPose();
-};
-$('poseCard').onclick = () => { pose = (pose + 1) % POSES.length; drawPose(); };
 
 // ===== 前の写真を映像に重ねる =====
 // 重ねた写真は、次を撮っても替えない（同じ1枚に合わせ続けるため）
