@@ -7,7 +7,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   2. 丸いボタンでシャッターを切る（ピントを合わせてから撮影）
   3. 撮った写真を全画面に出す（カメラ本体のシャッターで撮った写真も）
   4. 前の写真に戻る（横になぞる）、拡大する（2回たたく・2本指）
-  5. セルフタイマー（2秒〜5分。もう一度丸いボタンを押すとやめる）
+  5. セルフタイマー（2秒〜5分。もう一度丸いボタンを押すとやめる）。
+     3枚・5枚を続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）
   6. 撮られる人のための、映像の左右反転
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
@@ -67,6 +68,8 @@ IDLE_SECONDS = 10           # 誰も見ていなければライブビューを�
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
+SHOT_COUNTS = (1, 3, 5)     # 1回の注文で撮る枚数
+BURST_GAP = 2               # 続けて撮るときの、撮り終えてから次までの秒数
 
 stop = threading.Event()
 
@@ -87,6 +90,7 @@ class Shared:
         self.watched_at = 0.0
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
+        self.left, self.total = 0, 0    # 残りの枚数と、注文された枚数
 
     def set(self, **values):
         with self.changed:
@@ -115,6 +119,7 @@ class Shared:
             if self.shoot_at is None or time.monotonic() < self.shoot_at:
                 return False
             self.shoot_at, self.shooting = None, True
+            self.left -= 1
             return True
 
 
@@ -162,6 +167,7 @@ class RemoteCamera(Camera):
 
 
 def shoot(camera: RemoteCamera):
+    go_on = False
     try:
         code, _ = camera.call(CAPTURE, AF_THEN_SHOOT, 0)    # カードに保存
         if code == OK:
@@ -170,8 +176,12 @@ def shoot(camera: RemoteCamera):
             shared.set(notice="ピントが合わず、撮れませんでした")
         elif code != OK:
             shared.set(notice=f"撮れませんでした（{code_text(code)}）")
+        go_on = code in (OK, OUT_OF_FOCUS)      # カードがいっぱいなどのときは、続きもやめる
     finally:
-        shared.set(shooting=False)
+        with shared.changed:
+            more = go_on and shared.left > 0
+            shared.set(shooting=False, left=shared.left if more else 0,
+                       shoot_at=time.monotonic() + BURST_GAP if more else None)
 
 
 class Refused(Exception):
@@ -345,9 +355,9 @@ def camera_loop(ip, guid: bytes):
         except (OSError, struct.error) as err:
             shared.set(message=f"カメラとの接続が切れました（{err}）")
         finally:
-            if shared.shoot_at is not None:
+            if shared.shoot_at is not None or shared.left:
                 shared.set(notice="カメラとの接続が切れたため、撮影をやめました")
-            shared.set(connected=False, shoot_at=None)
+            shared.set(connected=False, shoot_at=None, left=0)
             if camera:
                 camera.close()
                 searching = time.monotonic()
@@ -409,9 +419,13 @@ PAGE = """<!DOCTYPE html>
   #delays { width:min(340px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
   #delays::backdrop { background:rgba(0,0,0,.5); }
-  #delays h2 { margin:0 0 12px; font-size:16px; text-align:center; }
+  #delays h2 { margin:16px 0 8px; font-size:14px; }
+  #delays h2:first-child { margin-top:0; }
   #delays div { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
   #delays button { min-height:52px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #delays #soundPick { grid-template-columns:repeat(2,1fr); }
+  #delays #shotPick { grid-template-columns:repeat(3,1fr); }
+  #delays #delaysEnd { width:100%; margin-top:16px; }
   #delays button.on { background:#ffe11a; color:#201c00; }
   #pager { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:flex; align-items:center;
     bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:28px; background:rgba(0,0,0,.6); }
@@ -471,7 +485,10 @@ PAGE = """<!DOCTYPE html>
 </div>
 <div id="count" role="timer" hidden></div>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
-<dialog id="delays" aria-labelledby="delaysTitle"><h2 id="delaysTitle">セルフタイマー</h2><div></div></dialog>
+<dialog id="delays" aria-labelledby="delaysTitle"><h2 id="delaysTitle">セルフタイマー</h2><div id="delayPick"></div>
+<h2>続けて撮る枚数</h2><div id="shotPick"></div>
+<h2>撮る合図の音</h2><div id="soundPick"></div>
+<button id="delaysEnd">閉じる</button></dialog>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
 <script>
 const $ = id => document.getElementById(id);
@@ -481,34 +498,37 @@ document.body.classList.toggle('watch', location.pathname === '/watch');    // �
 const PHOTO_SECONDS = 4;            // 撮った写真を自動で見せる長さ
 let state = null, frameId = 0, photoId = null, noticeId = null;
 let notice = '', noticeUntil = 0, hideTimer = 0, sending = false;
-let delay = 0, countEnd = 0;        // countEnd: 撮る時刻（この画面の時計）。数えていなければ0
+let shots = 1, delay = 0, countEnd = 0;        // countEnd: 撮る時刻（この画面の時計）。数えていなければ0
 
 function draw() {
   const lost = !state;
   let text = lost ? 'iPhoneとの接続が切れています' : state.message;
   if (!lost && Date.now() < noticeUntil) text = notice;
   if (!lost && state.shooting) text = '撮影中';
+  if (!lost && between()) text = '撮影中（あと' + state.left + '枚）';
   statusBox.textContent = text;
   statusBox.hidden = !text;
-  shootBtn.disabled = lost || !state.connected || state.shooting || sending;
-  const counting = countEnd > 0;
+  shootBtn.disabled = lost || !state.connected || (state.shooting && !state.left) || sending;
+  const counting = ordered();
   shootBtn.classList.toggle('counting', counting);
   shootBtn.setAttribute('aria-label', counting ? '撮影をやめる' : 'シャッターを切る');
   $('timer').disabled = shootBtn.disabled || counting;
-  $('timer').classList.toggle('on', delay > 0);
-  $('timer').setAttribute('aria-label', 'セルフタイマー ' + delayText(delay));
-  $('timerText').textContent = delayText(delay);
+  $('timer').classList.toggle('on', delay > 0 || shots > 1);
+  $('timer').setAttribute('aria-label', 'セルフタイマー ' + delayText(delay) + '、' + shots + '枚');
+  $('timerText').textContent = shots === 1 ? delayText(delay) : (delay ? delayText(delay) : '') + '×' + shots;
   drawCount();
   drawPager();
 }
+const ordered = () => countEnd > 0 || (!!state && state.left > 0);          // 撮る予定が残っている
+const between = () => !!state && state.left > 0 && state.left < state.total;  // 続けて撮る、1枚目と最後の間
 const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
 function drawCount() {
   const left = Math.ceil((countEnd - performance.now()) / 1000);
-  $('count').hidden = !countEnd || left <= 0;
+  $('count').hidden = !countEnd || left <= 0 || between();
   $('count').classList.toggle('long', left > 10);
   if (left > 0) $('count').textContent = left < 60 ? left : Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
 }
-setInterval(() => { if (countEnd) drawCount(); }, 100);
+setInterval(() => { if (countEnd) { drawCount(); cue(); } }, 100);
 function say(text) { notice = text; noticeUntil = Date.now() + 4000; draw(); }
 
 // ===== 絞り（形は photo_receiver.py の表示画面と同じ） =====
@@ -946,6 +966,8 @@ async function watchState() {
       const first = photoId === null;
       state = next;
       countEnd = next.countdown === null ? 0 : performance.now() + next.countdown * 1000;
+      idle = ordered() || next.shooting ? 0 : idle + 1;
+      if (idle > 1 && armed) { if (performance.now() < shotAt - 200) stopSound(); armed = false; }       // ほかの画面でやめた、接続が切れた、撮り終えた
       const newest = next.photos[0] || 0;
       if (newest !== photoId) {
         photoId = newest;
@@ -985,34 +1007,109 @@ async function watchLive() {
   }
 }
 
-// 選べる長さ。サーバーは2秒から300秒まで、1秒きざみで受け付ける
-for (const s of [0, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 300]) {
-  const button = document.createElement('button');
-  button.textContent = delayText(s);
-  button.onclick = () => { delay = s; $('delays').close(); draw(); };
-  $('delays').querySelector('div').append(button);
-  button.dataset.seconds = s;
-}
-$('timer').onclick = () => {
-  for (const button of $('delays').querySelectorAll('button')) {
-    const on = +button.dataset.seconds === delay;
-    button.classList.toggle('on', on);
-    button.setAttribute('aria-pressed', on);
-  }
-  $('delays').showModal();
+// ===== 撮る合図の音（押した端末だけで鳴らす） =====
+// 音は [撮る何秒前, 高さ, 長さ, 消える速さ, 倍音の倍率, 倍音の大きさ, 倍音の消える速さ]。消える速さ0は、最後まで同じ大きさ
+const faster = [];                  // 残り5秒から、間隔をだんだん詰める
+for (let r = 5; r > .1; r -= Math.max(.09, r * .2)) faster.push([r, 1800, .07, 22, 2, .25, 0]);
+const SOUNDS = {
+  off: { name: 'なし', notes: [], next: [] },
+  beep: { name: 'ピッピッピー', notes: [3, 2, 1].map(r => [r, 1000, .12, 0, 2, 0, 0]).concat([[0, 2000, .7, 0, 2, 0, 0]]),
+    next: [[0, 1000, .12, 0, 2, 0, 0]] },
+  melody: { name: 'ドミソド', notes: [[3, 1047, .8, 6, 4, .35, 18], [2, 1319, .8, 6, 4, .35, 18], [1, 1568, .8, 6, 4, .35, 18], [0, 2093, 1.5, 3, 4, .35, 18]],
+    next: [[0, 1047, .8, 6, 4, .35, 18]] },
+  faster: { name: 'だんだん速く', notes: faster.concat([[0, 1800, 1.1, 4.5, 2, .25, 0]]), next: [[0, 1800, .07, 22, 2, .25, 0]] },
 };
+let sound = 'faster', audio = null, playing = null;
+let armed = false, cued = '', idle = 0, shotAt = 0;     // armed: この端末で押した撮影の途中。cued: もう鳴らした合図
+try { if (SOUNDS[localStorage.getItem('remoteSound')]) sound = localStorage.getItem('remoteSound'); } catch {}
+
+function wakeSound() {              // 音は、押した瞬間に用意しないと鳴らせない
+  if (sound === 'off') return;
+  try {
+    if (navigator.audioSession) navigator.audioSession.type = 'playback';   // iPhoneの消音モードでも鳴らす
+    audio = audio || new AudioContext();
+    audio.resume().catch(() => {});
+  } catch {}
+}
+function stopSound() {
+  armed = false;
+  if (playing) { playing.disconnect(); playing = null; }
+}
+function playNotes(notes, left) {   // left: 撮るまでの秒数
+  if (!audio) return;
+  if (playing) playing.disconnect();
+  playing = audio.createGain();
+  playing.gain.value = .6;
+  playing.connect(audio.destination);
+  shotAt = performance.now() + left * 1000;
+  for (const [before, pitch, length, fade, ratio, extra, extraFade] of notes) {
+    if (before > left + .15) continue;              // もう過ぎた音
+    const rate = audio.sampleRate, wave = audio.createBuffer(1, Math.ceil(rate * length), rate);
+    const data = wave.getChannelData(0), turn = 2 * Math.PI * pitch;
+    for (let i = 0; i < data.length; i++) {
+      const t = i / rate;
+      data[i] = (Math.sin(turn * t) + extra * Math.sin(turn * ratio * t) * Math.exp(-extraFade * t)) / (1 + extra)
+        * Math.exp(-fade * t) * Math.max(0, Math.min(1, t / .004, (length - t) / .02));    // 出だしと終わりの雑音を防ぐ
+    }
+    const tone = audio.createBufferSource();
+    tone.buffer = wave;
+    tone.connect(playing);
+    tone.start(audio.currentTime + Math.max(0, left - before));
+  }
+}
+function cue() {                    // 撮る時刻が近づいたら、1回だけ合図を鳴らす
+  const left = (countEnd - performance.now()) / 1000, key = between() ? 'next' + state.left : 'first';
+  if (!armed || !countEnd || left > 5.1 || left < -.15 || cued === key) return;
+  cued = key;
+  playNotes(between() ? SOUNDS[sound].next : SOUNDS[sound].notes, left);
+}
+
+// ===== 撮り方を選ぶ画面 =====
+function choices(box, list, now, pick) {        // list: [値, 文字]
+  for (const [value, text] of list) {
+    const button = document.createElement('button');
+    button.textContent = text;
+    button.onclick = () => { pick(value); drawChoices(); draw(); };
+    button.isOn = () => now() === value;
+    $(box).append(button);
+  }
+}
+function drawChoices() {
+  for (const button of $('delays').querySelectorAll('div button')) {
+    button.classList.toggle('on', button.isOn());
+    button.setAttribute('aria-pressed', button.isOn());
+  }
+}
+// サーバーは2秒から300秒まで、1秒きざみで受け付ける
+choices('delayPick', [0, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 300].map(s => [s, delayText(s)]), () => delay, s => { delay = s; });
+choices('shotPick', [1, 3, 5].map(n => [n, n + '枚']), () => shots, n => { shots = n; });
+choices('soundPick', Object.entries(SOUNDS).map(([id, x]) => [id, x.name]), () => sound, id => {
+  sound = id;
+  try { localStorage.setItem('remoteSound', id); } catch {}
+  stopSound();
+  wakeSound();
+  playNotes(SOUNDS[id].notes, id === 'faster' ? 5 : 3);     // 選んだら、その場で聞かせる
+});
+$('timer').onclick = () => { drawChoices(); $('delays').showModal(); };
+$('delaysEnd').onclick = () => $('delays').close();
 $('delays').onclick = e => { if (e.target === $('delays')) $('delays').close(); };   // 外側を押したら閉じる
+$('delays').onclose = () => { if (!armed) stopSound(); };
 shootBtn.onclick = async () => {
   hidePhoto();
-  const cancel = countEnd > 0;
+  const cancel = ordered();
+  stopSound();
+  if (!cancel) wakeSound();
   sending = true; draw();
   try {
-    const res = await fetch(cancel ? '/api/cancel' : '/api/shoot?delay=' + delay, { method: 'POST', headers: { 'X-Remote': '1' },
+    const res = await fetch(cancel ? '/api/cancel' : '/api/shoot?delay=' + delay + '&count=' + shots, { method: 'POST', headers: { 'X-Remote': '1' },
       signal: AbortSignal.timeout(4000) });
-    if (cancel) { countEnd = 0; say(res.ok ? '撮影をやめました' : '間に合いませんでした'); }
+    if (cancel) { countEnd = 0; if (state) state.left = 0; say(res.ok ? '撮影をやめました' : '間に合いませんでした'); }
     else if (!res.ok) say('今は撮れません');
-    else if (delay) countEnd = performance.now() + delay * 1000;
-    else if (state) state.shooting = true;
+    else {
+      armed = true; cued = ''; idle = 0;
+      if (delay) { countEnd = performance.now() + delay * 1000; cue(); }
+      else if (state) state.shooting = true;
+    }
   } catch { say('iPhoneに届きませんでした'); }
   sending = false; draw();
 };
@@ -1063,6 +1160,7 @@ class Handler(BaseHTTPRequestHandler):
                 state = {"connected": shared.connected, "message": shared.message,
                          "shooting": shared.shooting,
                          "photos": [number for number, _ in shared.photos],
+                         "left": shared.left, "total": shared.total,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
@@ -1108,15 +1206,17 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         query = parse_qs(url.query)
         delay = query.get("delay", ["0"])[0]
+        count = query.get("count", ["1"])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like") or self.headers.get("X-Remote") != "1"
-                or delay not in map(str, TIMER_SECONDS)):
+                or delay not in map(str, TIMER_SECONDS)
+                or count not in map(str, SHOT_COUNTS)):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
             return
         with shared.changed:
             if url.path == "/api/cancel":
-                ready = shared.shoot_at is not None
-                shared.shoot_at = None
+                ready = shared.shoot_at is not None or shared.left > 0
+                shared.shoot_at, shared.left = None, 0
             elif url.path == "/api/like":
                 wanted = query.get("id", [""])[0]
                 found = {number for number, _ in shared.photos if str(number) == wanted}
@@ -1124,9 +1224,11 @@ class Handler(BaseHTTPRequestHandler):
                 shared.liked = (shared.liked | found if query.get("on") == ["1"]
                                 else shared.liked - found)
             else:
-                ready = shared.connected and not shared.shooting and shared.shoot_at is None
+                ready = (shared.connected and not shared.shooting
+                         and shared.shoot_at is None and not shared.left)
                 if ready:
                     shared.shoot_at = time.monotonic() + int(delay)
+                    shared.left = shared.total = int(count)
         self._send(b"", "text/plain", 200 if ready else 409)
 
 
