@@ -10,7 +10,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   5. セルフタイマー（3秒・10秒。もう一度丸いボタンを押すとやめる）
   6. 撮られる人のための、映像の左右反転
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
-  8. 好きな写真に♥を付け、♥の写真だけを見返す（どの画面で付けても全部の画面に出る）
+  8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
@@ -27,7 +27,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 最初の1回だけ、camera_check.py でペア設定を済ませておくこと。
 同じ場所に camera_check.py と photo_receiver.py が必要。
 写真の原本はカメラのカードに残り、このプログラムは保存しない。
-見返せるのは、動いている間に撮った20枚まで。あふれたら、♥のない古い写真から消える。
+見返せるのは、動いている間に撮った20枚まで。あふれたら、★のない古い写真から消える。
 
 注意: 同じWi-Fiにつないだ人は誰でもこの画面を開き、シャッターを切れる。
 """
@@ -80,7 +80,7 @@ class Shared:
         self.shooting = False
         self.frame, self.frame_id = b"", 0
         self.photos = []        # 新しい順の (番号, 中身)
-        self.liked = set()      # ♥の付いた写真の番号
+        self.liked = set()      # ★の付いた写真の番号
         self.watched_at = 0.0
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
@@ -101,7 +101,7 @@ class Shared:
             kept = [(int(time.time() * 1000), data)] + self.photos
             while len(kept) > 1 and (len(kept) > KEEP_PHOTOS
                                      or sum(len(d) for _, d in kept) > KEEP_BYTES):
-                # ♥のない一番古い写真から消す。全部♥なら一番古い写真
+                # ★のない一番古い写真から消す。全部★なら一番古い写真
                 plain = [i for i in range(1, len(kept)) if kept[i][0] not in self.liked]
                 kept.pop(plain[-1] if plain else -1)
             self.set(photos=kept, liked=self.liked & {number for number, _ in kept})
@@ -394,7 +394,7 @@ PAGE = """<!DOCTYPE html>
   #tools svg { display:block; margin:0 auto 2px; }
   #tools button.on { background:#ffe11a; color:#201c00; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
-  .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、♥の位置を動かさない */
+  .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、★の位置を動かさない */
   .showing #mirrorBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
@@ -405,10 +405,10 @@ PAGE = """<!DOCTYPE html>
     bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:28px; background:rgba(0,0,0,.6); }
   #pager button { width:56px; height:56px; border:0; background:none; font-size:28px; line-height:1; }
   #pager button:disabled { opacity:.3; }
-  #tools #likeBtn.on, #pager #onlyBtn.on, .pane .like.on { background:#d81e4a; color:#fff; }
+  #tools #likeBtn.on, #pager #onlyBtn.on, .pane .like.on { background:#ffe11a; color:#201c00; }
   #pager #onlyBtn { width:72px; margin-left:4px; border-radius:28px; font-size:15px; font-weight:600; }
-  #last.liked::after { content:"♥︎"; position:absolute; right:3px; bottom:3px; width:24px; height:24px;
-    border-radius:50%; background:#d81e4a; font-size:14px; line-height:24px; text-align:center; }
+  #last.liked::after { content:"★"; position:absolute; right:3px; bottom:3px; width:24px; height:24px;
+    border-radius:50%; background:#ffe11a; color:#201c00; font-size:14px; line-height:24px; text-align:center; }
   #compare { position:fixed; inset:0; z-index:3; display:flex; gap:4px; background:#000; }
   .pane { position:relative; flex:1 1 0; min-width:0; min-height:0; overflow:hidden; }
   .pane img { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; touch-action:none;
@@ -446,15 +446,15 @@ PAGE = """<!DOCTYPE html>
 <div id="status" role="status">つないでいます</div>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
 <div id="tools">
-<button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 19C4 14 2 11 2 7.8A4.6 4.6 0 0 1 11 6a4.6 4.6 0 0 1 9 1.8C20 11 18 14 11 19z"/></svg>好き</button>
+<button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
 <button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
-<div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">♥&#xFE0E;だけ</button></div>
+<div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
 <div id="compare" hidden>
-<div class="pane"><img alt="比べる写真1"><div><button class="like" aria-label="好き" aria-pressed="false">♡</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
-<div class="pane"><img alt="比べる写真2"><div><button class="like" aria-label="好き" aria-pressed="false">♡</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
+<div class="pane"><img alt="比べる写真1"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
+<div class="pane"><img alt="比べる写真2"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
 <button id="compareEnd">戻る</button>
 </div>
 <div id="count" role="timer" hidden></div>
@@ -660,10 +660,10 @@ addEventListener('keydown', e => {
 });
 
 // ===== 好きな写真 =====
-let onlyLiked = false, knownLiked = null;   // knownLiked: 前の確認のときの♥
-const ownLikes = new Set();         // この画面で付けた♥は、自分には知らせない
+let onlyLiked = false, knownLiked = null;   // knownLiked: 前の確認のときの★
+const ownLikes = new Set();         // この画面で付けた★は、自分には知らせない
 const liked = () => state ? state.liked : [];
-// 見て回る写真の番号。♥だけのときも、今見ている写真は外さない（♥を外した瞬間に消えないように）
+// 見て回る写真の番号。★だけのときも、今見ている写真は外さない（★を外した瞬間に消えないように）
 const idsFor = id => !state ? [] : state.photos.filter(x => !onlyLiked || x === id || state.liked.includes(x));
 
 function markLike(id, on) {
@@ -679,12 +679,12 @@ async function toggleLike(id) {
     const res = await fetch('/api/like?id=' + id + '&on=' + (on ? 1 : 0),
       { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
     if (!res.ok) throw 0;
-  } catch { markLike(id, !on); say('♥︎を変えられませんでした'); }
+  } catch { markLike(id, !on); say('★を変えられませんでした'); }
 }
-function noticeLikes() {            // 撮る人の画面に、ほかの画面で♥が付いたことを知らせる
+function noticeLikes() {            // 撮る人の画面に、ほかの画面で★が付いたことを知らせる
   const fresh = knownLiked && state.liked.some(id => !knownLiked.includes(id) && !ownLikes.has(id));
   knownLiked = state.liked;
-  if (fresh && !document.body.classList.contains('watch')) say('♥︎ 好きな写真に選ばれました');
+  if (fresh && !document.body.classList.contains('watch')) say('★ 好きな写真に選ばれました');
 }
 $('likeBtn').onclick = () => { touchPhoto(); toggleLike(shownId); };
 $('onlyBtn').onclick = () => {
@@ -720,7 +720,7 @@ function drawCompare() {
     pane.place.textContent = (at < 0 ? '–' : at + 1) + ' / ' + ids.length;
     pane.older.disabled = !nextFor(pane, 1);
     pane.newer.disabled = !nextFor(pane, -1);
-    pane.like.textContent = on ? '♥︎' : '♡';     // 付け足した印は、iPhoneで絵文字にさせないため
+    pane.like.textContent = on ? '★' : '☆';
     pane.like.classList.toggle('on', on);
     pane.like.setAttribute('aria-pressed', on);
     pane.like.disabled = !state;
