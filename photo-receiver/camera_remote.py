@@ -8,11 +8,12 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   3. 撮った写真を全画面に出す（カメラ本体のシャッターで撮った写真も）
   4. 前の写真に戻る（横になぞる）、拡大する（2回たたく・2本指）
   5. セルフタイマー（2秒〜5分。もう一度丸いボタンを押すとやめる）。
-     3枚・5枚を続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）
+     3回・5回続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）
   6. 撮られる人のための、映像の左右反転
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
+ 10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -48,8 +49,8 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
 from camera_check import (
-    BUSY, CAPTURE, CLOSE_SESSION, END_LIVE, LIVE_IMAGE, OK, OPEN_SESSION,
-    START_LIVE, Camera, InitRefused, candidates, code_text, load_state,
+    BUSY, CAPTURE, CLOSE_SESSION, END_LIVE, GET_PROP, LIVE_IMAGE, OK, OPEN_SESSION,
+    PROP_BATTERY, START_LIVE, Camera, InitRefused, candidates, code_text, load_state,
     read_packet, send_packet, try_connect, wait_ready)
 from photo_receiver import (
     JUST_STARTED_SECONDS, ListenerBroken, ViewerServer, started_at)
@@ -69,7 +70,8 @@ IDLE_SECONDS = 10           # 誰も見ていなければライブビューを�
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
-SHOT_COUNTS = (1, 3, 5)     # 1回の注文で撮る枚数
+SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
+BATTERY_SECONDS = 60        # カメラの電池残量を聞き直す間隔
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 BURST_GAP = 2               # 続けて撮るときの、撮り終えてから次までの秒数
 
@@ -93,7 +95,8 @@ class Shared:
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
-        self.left, self.total = 0, 0    # 残りの枚数と、注文された枚数
+        self.left, self.total = 0, 0    # 残りの回数と、注文された回数
+        self.battery = None     # カメラの電池残量（%）。分からなければ None
 
     def set(self, **values):
         with self.changed:
@@ -327,10 +330,16 @@ class Burst:
         return self.last_at is not None or bool(self.todo)
 
 
+def read_battery(camera: RemoteCamera):
+    code, data = camera.call(GET_PROP, PROP_BATTERY)
+    value = int.from_bytes(data[:4], "little")
+    return value if code == OK and 1 <= value <= 100 else None
+
+
 def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at = False, 0.0, 0.0
-    burst = Burst()
+    burst, battery_at = Burst(), 0.0
     try:
         while not stop.is_set():
             began = time.monotonic()
@@ -339,6 +348,9 @@ def work(camera: RemoteCamera):
             if shared.take_order():
                 burst.close()
                 shoot(camera)
+            if began >= battery_at:
+                battery_at = began + BATTERY_SECONDS
+                shared.set(battery=read_battery(camera))
             if began - asked_at > 0.3:
                 asked_at = began
                 camera.poll_events()
@@ -413,7 +425,8 @@ def camera_loop(ip, guid: bytes):
         finally:
             if shared.shoot_at is not None or shared.left:
                 shared.set(notice="カメラとの接続が切れたため、撮影をやめました")
-            shared.set(connected=False, shoot_at=None, left=0, receiving=False)
+            shared.set(connected=False, shoot_at=None, left=0, receiving=False,
+                       battery=None)
             if camera:
                 camera.close()
                 searching = time.monotonic()
@@ -467,6 +480,11 @@ PAGE = """<!DOCTYPE html>
   .showing #mirrorBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
+  #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
+    height:32px; padding:0 10px; border-radius:16px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600;
+    display:flex; align-items:center; gap:5px; pointer-events:none; font-variant-numeric:tabular-nums; }
+  #battery.low { background:#c3201c; }
+  .showing #battery, .watch #battery { display:none; }
   #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
     pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
     font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
@@ -526,6 +544,7 @@ PAGE = """<!DOCTYPE html>
 <img id="ghost" alt="" hidden>
 <img id="photo" alt="撮った写真" hidden>
 <svg id="shutter" aria-hidden="true" hidden></svg>
+<div id="battery" hidden><svg width="20" height="12" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1" y="1" width="15.5" height="10" rx="2.5"/><path d="M18.7 4.5v3" stroke-linecap="round"/><rect id="batteryBar" x="3" y="3" width="11.5" height="6" rx="1" fill="currentColor" stroke="none"/></svg><span id="batteryText"></span></div>
 <div id="status" role="status">つないでいます</div>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
 <div id="tools">
@@ -543,7 +562,7 @@ PAGE = """<!DOCTYPE html>
 <div id="count" role="timer" hidden></div>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
 <dialog id="delays" aria-labelledby="delaysTitle"><h2 id="delaysTitle">セルフタイマー</h2><div id="delayPick"></div>
-<h2>続けて撮る枚数</h2><div id="shotPick"></div>
+<h2>続けて撮る回数</h2><div id="shotPick"></div>
 <h2>撮る合図の音</h2><div id="soundPick"></div>
 <button id="delaysEnd">閉じる</button></dialog>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
@@ -562,22 +581,30 @@ function draw() {
   let text = lost ? 'iPhoneとの接続が切れています' : state.message;
   if (!lost && Date.now() < noticeUntil) text = notice;
   if (!lost && state.shooting) text = '撮影中';
-  if (!lost && between()) text = '撮影中（あと' + state.left + '枚）';
+  if (!lost && between()) text = '撮影中（あと' + state.left + '回）';
   statusBox.textContent = text;
   statusBox.hidden = !text;
+  const battery = lost ? null : state.battery;
+  $('battery').hidden = !battery;
+  if (battery) {
+    $('batteryText').textContent = battery + '%';
+    $('battery').setAttribute('aria-label', 'カメラの電池 ' + battery + '%');
+    $('battery').classList.toggle('low', battery <= 20);
+    $('batteryBar').setAttribute('width', 11.5 * battery / 100);
+  }
   shootBtn.disabled = lost || !state.connected || (state.shooting && !state.left) || sending;
   const counting = ordered();
   shootBtn.classList.toggle('counting', counting);
   shootBtn.setAttribute('aria-label', counting ? '撮影をやめる' : 'シャッターを切る');
   $('timer').disabled = shootBtn.disabled || counting;
   $('timer').classList.toggle('on', delay > 0 || shots > 1);
-  $('timer').setAttribute('aria-label', 'セルフタイマー ' + delayText(delay) + '、' + shots + '枚');
+  $('timer').setAttribute('aria-label', 'セルフタイマー ' + delayText(delay) + '、' + shots + '回');
   $('timerText').textContent = shots === 1 ? delayText(delay) : (delay ? delayText(delay) : '') + '×' + shots;
   drawCount();
   drawPager();
 }
 const ordered = () => countEnd > 0 || (!!state && state.left > 0);          // 撮る予定が残っている
-const between = () => !!state && state.left > 0 && state.left < state.total;  // 続けて撮る、1枚目と最後の間
+const between = () => !!state && state.left > 0 && state.left < state.total;  // 続けて撮る、1回目と最後の間
 const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
 function drawCount() {
   const left = Math.ceil((countEnd - performance.now()) / 1000);
@@ -1176,7 +1203,7 @@ function drawChoices() {
 }
 // サーバーは2秒から300秒まで、1秒きざみで受け付ける
 choices('delayPick', [0, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 300].map(s => [s, delayText(s)]), () => delay, s => { delay = s; });
-choices('shotPick', [1, 3, 5].map(n => [n, n + '枚']), () => shots, n => { shots = n; });
+choices('shotPick', [1, 3, 5].map(n => [n, n + '回']), () => shots, n => { shots = n; });
 choices('soundPick', Object.entries(SOUNDS).map(([id, x]) => [id, x.name,
   x.everySecond ? '最初から（残り' + x.start + '秒で加速）' : x.start ? '残り' + x.start + '秒から' : '鳴らさない']), () => sound, id => {
   sound = id;
@@ -1255,6 +1282,7 @@ class Handler(BaseHTTPRequestHandler):
                 state = {"connected": shared.connected, "message": shared.message,
                          "shooting": shared.shooting,
                          "photos": [number for number, _ in shared.photos],
+                         "battery": shared.battery,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
