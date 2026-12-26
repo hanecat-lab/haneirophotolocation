@@ -37,9 +37,12 @@ from camera_check import (
 from photo_receiver import ListenerBroken, ViewerServer
 
 HTTP_PORT = 8766
-OBJECT_INFO, GET_OBJECT, LARGE_THUMB, GET_EVENT = 0x1008, 0x1009, 0x90C4, 0x90C7
+GET_STORAGES, GET_OBJECT, LARGE_THUMB, GET_EVENT = 0x1004, 0x1009, 0x90C4, 0x90C7
+# 「コンピューターと接続」では標準の読み出し（1008・1009）が断られるため、
+# Nikon独自の命令で大きさを聞き、少しずつ読む
+OBJECT_SIZE, READ_PART, LIST_OBJECTS = 0x9421, 0x9431, 0x9434
+READ_CHUNK = 1024 * 1024
 EVENT_OBJECT_ADDED = 0x4002
-FORMAT_JPEG = 0x3801
 AF_THEN_SHOOT = 0xFFFFFFFE
 OUT_OF_FOCUS = 0xA002
 
@@ -62,6 +65,7 @@ class Shared:
         self.frame, self.frame_id = b"", 0
         self.photo, self.photo_id = b"", 0
         self.watched_at = 0.0
+        self.explained = False
         self.orders = queue.Queue()
 
     def set(self, **values):
@@ -133,20 +137,101 @@ def shoot(camera: RemoteCamera):
         shared.set(shooting=False)
 
 
-def fetch_photo(camera: RemoteCamera, handle: int):
-    code, info = camera.call(OBJECT_INFO, handle)
-    kind = struct.unpack_from("<H", info, 4)[0] if code == OK and len(info) >= 6 else 0
-    # JPEGは原本を、RAWなどはカメラが作った大きめの見本を受け取る
-    tries = [GET_OBJECT, LARGE_THUMB] if kind == FORMAT_JPEG else [LARGE_THUMB]
-    for op in tries:
+class Refused(Exception):
+    """カメラが写真の読み出しを断った。"""
+
+
+def read_part(camera: RemoteCamera, handle: int, offset: int, size: int) -> bytes:
+    data = b""
+    while len(data) < size:
+        at, want = offset + len(data), min(READ_CHUNK, size - len(data))
+        for _ in range(20):         # 書き込み中などは、少し待って聞き直す
+            code, part = camera.call(READ_PART, handle, at & 0xFFFFFFFF, at >> 32, want, 0)
+            if code != BUSY:
+                break
+            time.sleep(0.1)
+        if code != OK or not part:
+            raise Refused(f"命令 {READ_PART:04X}: {code_text(code)}、{len(part)}バイト")
+        data += part
+    return data
+
+
+def raw_preview_place(read) -> tuple:
+    """RAW（NEF）の中にある、一番大きいJPEGの (位置, 長さ) を返す。"""
+    head = read(0, 8)
+    order = "<" if head[:2] == b"II" else ">"
+    todo, best = [struct.unpack_from(order + "I", head, 4)[0]], (0, 0)
+    for _ in range(12):             # 壊れたファイルで回り続けないため
+        if not todo:
+            break
+        place = todo.pop(0)
+        count = struct.unpack(order + "H", read(place, 2))[0]
+        table = read(place + 2, count * 12)
+        jpeg = {}
+        for i in range(count):
+            tag, _, number, value = struct.unpack_from(order + "HHII", table, i * 12)
+            if tag in (0x201, 0x202):       # 中のJPEGの位置と長さ
+                jpeg[tag] = value
+            elif tag == 0x14A:              # 別の画像の目次
+                todo += [value] if number == 1 else struct.unpack(
+                    f"{order}{min(number, 8)}I", read(value, 4 * min(number, 8)))
+        if jpeg.get(0x202, 0) > best[1] and 0x201 in jpeg:
+            best = (jpeg[0x201], jpeg[0x202])
+    return best
+
+
+def read_photo(camera: RemoteCamera, handle: int) -> bytes:
+    code, data = camera.call(OBJECT_SIZE, handle)
+    if code != OK or len(data) < 4:
+        raise Refused(f"命令 {OBJECT_SIZE:04X}: {code_text(code)}、{len(data)}バイト")
+    size = int.from_bytes(data[:8], "little")
+
+    def read(offset, length):
+        return read_part(camera, handle, offset, length)
+
+    head = read(0, min(size, 16))
+    if head[:3] == b"\xff\xd8\xff":
+        return read(0, size)
+    if head[:4] in (b"II*\0", b"MM\0*"):
+        place, length = raw_preview_place(read)
+        if length:
+            return read(place, length)
+    raise Refused(f"表示できない種類のファイル（先頭 {head.hex(' ')}）")
+
+
+def explain_refusal(camera: RemoteCamera, handle: int):
+    """どの方法も断られたとき、次の手を決める材料を1回だけ書き出す。"""
+    if shared.explained:
+        return
+    shared.explained = True
+    print(f"調査: 写真の番号 {handle:08X}")
+    for op in (GET_OBJECT, LARGE_THUMB):
         code, data = camera.call(op, handle)
-        start = data.find(b"\xff\xd8\xff")
-        if code == OK and start >= 0:
-            shared.set(photo=data[start:], photo_id=int(time.time() * 1000))
-            print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、命令 {op:04X}）", flush=True)
-            return
-        print(f"写真の受け取り 命令 {op:04X}: {code_text(code)}", flush=True)
-    shared.set(notice=f"撮れましたが、写真を取り出せません（{code_text(code)}）")
+        print(f"調査: 命令 {op:04X}: {code_text(code)}、{len(data)}バイト")
+    code, data = camera.call(GET_STORAGES)
+    print(f"調査: カードの一覧: {code_text(code)} {data.hex(' ')}")
+    count = min(struct.unpack_from("<I", data)[0], 4) if len(data) >= 4 else 0
+    for storage in struct.unpack_from(f"<{count}I", data, 4) if count else ():
+        code, found = camera.call(LIST_OBJECTS, storage)
+        print(f"調査: カード {storage:08X} の写真の一覧: {code_text(code)}、{len(found)}バイト、"
+              f"この番号は{'ある' if struct.pack('<I', handle) in found else 'ない'}、"
+              f"末尾 {found[-16:].hex(' ')}")
+    print("調査: ここまで", flush=True)
+
+
+def fetch_photo(camera: RemoteCamera, handle: int):
+    shared.set(message="写真を受け取り中")
+    began = time.monotonic()
+    try:
+        data = read_photo(camera, handle)
+        shared.set(photo=data, photo_id=int(time.time() * 1000))
+        print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、"
+              f"{time.monotonic() - began:.1f}秒）", flush=True)
+    except Refused as err:
+        shared.set(notice=f"撮れましたが、写真を取り出せません（{err}）")
+        explain_refusal(camera, handle)
+    finally:
+        shared.set(message="")
 
 
 def work(camera: RemoteCamera):
