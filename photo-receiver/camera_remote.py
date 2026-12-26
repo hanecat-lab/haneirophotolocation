@@ -17,6 +17,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
  10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）。押すと、向きの調査用の表示が下に出る
+     数分使うと、最近の減り方から「あと約何分」も出す
  11. シャッタースピード・絞り・ISO感度を変える（/view だけ。カメラのダイヤルも使える）
  12. テスト記録（電池・接続の途切れ・映像の速さを自動で残し、終わりに結果を文字で出す。/view だけ）
  13. ピント枠を映像に出す。映像を押すと、そこへ枠を動かしてピントを合わせる（合うと緑になる）。
@@ -27,6 +28,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  14. 1分間だれも触らなければ、映像を止めてカメラの電池を節約する。どの画面でも、押すと再開する
      （シャッターは止まったままでも押せる。タイマーの間と撮影中は止めない）
      「自動停止」を押すと、1分・30秒・切に替わる（全部の画面に効く。起動し直すと1分に戻る）
+ 15. 写真を見ているとき「ピント」を押すと、撮ったときにピント枠があった場所を拡大する
+     （映像が止まっている間にカメラ側で撮った写真は、枠の場所が分からないので押せない）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -165,6 +168,10 @@ class Shared:
         self.settings = {}      # 名前 → {"now": 今の値, "list": 選べる値, "ok": 変えられるか}
         self.wishes = {}        # ブラウザから頼まれた、名前 → 新しい値
         self.battery = None     # カメラの電池残量（%）。分からなければ None
+        self.battery_left = None    # 電池があと何分もつか。まだ分からなければ None
+        self.spot = None        # 今のピント枠の (横, 縦, 全体の幅, 全体の高さ)。映像を止めている間は None
+        self.shot_spots = {}    # まだ受け取っていない写真の番号 → 撮ったときの spot
+        self.spots = {}         # 写真の番号 → 撮ったときの spot と、写真の回し方（EXIFの値）
 
     def set(self, **values):
         with self.changed:
@@ -190,7 +197,9 @@ class Shared:
                 # ★のない一番古い写真から消す。全部★なら一番古い写真
                 plain = [i for i in range(1, len(kept)) if kept[i][0] not in self.liked]
                 kept.pop(plain[-1] if plain else -1)
-            self.set(photos=kept, liked=self.liked & {number for number, _ in kept})
+            ids = {number for number, _ in kept}
+            self.set(photos=kept, liked=self.liked & ids,
+                     spots={number: spot for number, spot in self.spots.items() if number in ids})
 
     def take_order(self) -> bool:
         """撮る時刻になっていれば、注文を受け取って撮影中にする。"""
@@ -586,11 +595,31 @@ def explain_refusal(camera: RemoteCamera, handle: int):
     print("調査: ここまで", flush=True)
 
 
+def photo_turn(data: bytes) -> int:
+    """JPEGのEXIFにある、写真の回し方（1・3・6・8）。なければ 1。"""
+    at = data.find(b"Exif\0\0", 0, 4096) + 6
+    order = {b"II": "<", b"MM": ">"}.get(data[at:at + 2])
+    if at < 6 or not order:
+        return 1
+    try:
+        table = at + struct.unpack_from(order + "I", data, at + 4)[0]
+        for i in range(struct.unpack_from(order + "H", data, table)[0]):
+            tag, _, _, value = struct.unpack_from(order + "HHIH", data, table + 2 + 12 * i)
+            if tag == 0x112:
+                return value
+    except struct.error:
+        pass
+    return 1
+
+
 def fetch_photo(camera: RemoteCamera, handle: int, number: int):
     shared.set(message="写真を受け取り中")
     began = time.monotonic()
     try:
         data = read_photo(camera, handle)
+        spot = shared.shot_spots.pop(number, None)
+        if spot:
+            shared.spots[number] = (*spot, photo_turn(data))
         shared.add_photo(data, number)
         print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、"
               f"{time.monotonic() - began:.1f}秒）", flush=True)
@@ -644,6 +673,44 @@ def read_battery(camera: RemoteCamera):
     code, data = camera.call(GET_PROP, PROP_BATTERY)
     value = int.from_bytes(data[:4], "little")
     return value if code == OK and 1 <= value <= 100 else None
+
+
+class BatteryClock:
+    """残量の減り方から、あと何分もつかを見積もる。数字が減った瞬間だけを使う（数字が粗くてもずれにくい）。"""
+
+    GAP = 150           # 残量を読めない間がこれより空いたら、測り直す（秒）
+
+    def __init__(self):
+        self.drops, self.low, self.seen_at = [], None, 0.0      # drops: 減った (時刻, 残量)
+
+    def add(self, now: float, value):
+        """残量を1回分覚えて、残りの分を返す。まだ分からなければ None。"""
+        if value is None:
+            return None
+        if self.low is None or now - self.seen_at > self.GAP or value > self.low + 2:       # 電池を替えた、充電した
+            self.drops, self.low = [], value
+        self.seen_at = now
+        if value < self.low:
+            self.drops.append((now, value))
+            self.low = value
+        return self._left(now)
+
+    def _left(self, now: float):
+        if len(self.drops) < 2:
+            return None
+        end, last = self.drops[-1]
+        for began, first in reversed(self.drops[:-1]):      # 使い方が変わったら追いつけるように、最近の分だけで見る
+            if first - last >= 5 and end - began >= 240:
+                break
+        if first - last < 3 or end - began < 120:
+            return None
+        rate = (first - last) / (end - began)
+        step = min(a[1] - b[1] for a, b in zip(self.drops, self.drops[1:]))
+        rate = min(rate, (first - last + step) / (now - began))     # しばらく減っていなければ、遅くなったとみなす
+        return max(1, round((last / rate - (now - end)) / 60))
+
+
+battery_clock = BatteryClock()
 
 
 def read_setting(camera: RemoteCamera, name: str):
@@ -758,6 +825,14 @@ def tell_lens(code: int):
             code, f"ピントを動かせませんでした（{code_text(code)}）"))
 
 
+def find_spot(view: str):
+    """映像に付く情報から、ピント枠の場所を覚える。拡大中は枠が読めないので、見えている範囲の中心で代える。"""
+    words = [int(v) for v in view.split(",") if v]
+    if len(words) >= 10 and words[0] and words[1]:
+        place = words[8:10] if words[6] else words[4:6]
+        shared.spot = (*place, words[0], words[1])
+
+
 def watch_frame(view: str):
     """固定した後にカメラ側で枠を動かしたら、合わせ直すつもりとみなして固定を解く。"""
     words = [int(v) for v in view.split(",") if v]
@@ -799,7 +874,7 @@ def work(camera: RemoteCamera):
     burst, battery_at = Burst(), 0.0
     moving, then_zoom = None, None      # ピントを動かしている途中なら、終わったときに呼ぶもの（映像は止めずに待つ）
     shared.live_size, shared.nudge = None, 0
-    shared.resting = False
+    shared.resting, shared.spot, shared.shot_spots = False, None, {}
     shared.touch()
     lock_focus(False)
     order, setting_at = ["mode", *SETTINGS], 0.0
@@ -838,13 +913,16 @@ def work(camera: RemoteCamera):
                 order.append(order.pop(0))
             if began >= battery_at:
                 battery_at = began + BATTERY_SECONDS
-                shared.set(battery=read_battery(camera))
+                battery = read_battery(camera)
+                shared.set(battery=battery, battery_left=battery_clock.add(time.time(), battery))
             if began - asked_at > 0.3:
                 asked_at = began
                 camera.poll_events()
             while not camera.added.empty():
                 handle, number, at = camera.added.get()
                 shared.touch()
+                if shared.spot:
+                    shared.shot_spots[number] = shared.spot
                 test_log.count("photos")
                 if burst.is_first((handle, number), at):
                     shared.set(receiving=True)
@@ -872,7 +950,7 @@ def work(camera: RemoteCamera):
                            f"映像を始められません（{code_text(code)}）")
             elif live and not wanted:
                 camera.call(END_LIVE)
-                live = False
+                live, shared.spot = False, None     # 止めている間に枠を動かしても分からない
             shared.resting = watched and not wanted
             if live and (began - shared.fast_at < 1 or began - frame_at >= SLOW_SECONDS):
                 frame_at = began
@@ -885,6 +963,7 @@ def work(camera: RemoteCamera):
                     shared.angle = read_angle(data[:start])
                     shared.view = read_view(data[:start])
                     watch_frame(shared.view)
+                    find_spot(shared.view)
                     if data[start:] != shared.frame:
                         shared.set(frame=data[start:], frame_id=shared.frame_id + 1)
                 elif code != BUSY:      # 再生画面を開いたときなど、映像が止まった
@@ -987,12 +1066,13 @@ PAGE = """<!DOCTYPE html>
   #tools button { width:60px; height:60px; border-radius:50%; border:0; background:rgba(0,0,0,.55);
     font-size:12px; line-height:1.2; font-weight:600; }
   #tools svg { display:block; margin:0 auto 2px; }
+  #spotBtn:disabled { opacity:.4; }
   #tools button.on { background:#ffe11a; color:#201c00; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
   .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、★の位置を動かさない */
   .showing #mirrorBtn, .showing #turnBtn, .showing #flipBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
-  .showing #zoomBtn, .watch #zoomBtn, .zoomed #ghost,
+  .showing #zoomBtn, body:not(.showing) #spotBtn, .watch #zoomBtn, .zoomed #ghost,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
     height:32px; padding:0 10px; border-radius:16px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600;
@@ -1126,6 +1206,7 @@ PAGE = """<!DOCTYPE html>
 <div id="tools">
 <button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
 <button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
+<button id="spotBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 7V3h4M15 3h4v4M19 15v4h-4M7 19H3v-4"/><circle cx="11" cy="11" r="2.5"/></svg>ピント</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
 <button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
 <button id="flipBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18V4M3 8l4-4 4 4M15 4v14M11 14l4 4 4-4"/></svg>上下</button>
@@ -1196,8 +1277,9 @@ function draw() {
   const battery = lost ? null : state.battery;
   $('battery').hidden = !battery;
   if (battery) {
-    $('batteryText').textContent = battery + '%';
-    $('battery').setAttribute('aria-label', 'カメラの電池 ' + battery + '%');
+    const m = state.batteryLeft, left = !m || text ? '' : ' 約' + (m >= 90 ? Math.round(m / 30) / 2 + '時間' : (m >= 20 ? Math.round(m / 5) * 5 : m) + '分');       // お知らせが出ている間は、重なるので出さない
+    $('batteryText').textContent = battery + '%' + left;
+    $('battery').setAttribute('aria-label', 'カメラの電池 ' + battery + '%' + (left && '、あと' + left));
     $('battery').classList.toggle('low', battery <= 20);
     $('batteryBar').setAttribute('width', 11.5 * battery / 100);
   }
@@ -1500,6 +1582,7 @@ function drawPager() {
   $('newer').disabled = i === 0;
   press('likeBtn', liked().includes(shownId));
   $('likeBtn').disabled = !state;
+  $('spotBtn').disabled = !state || !state.spots[shownId];
   $('compareBtn').hidden = !state || state.photos.length < 2;
   $('onlyBtn').hidden = !liked().length;
   press('onlyBtn', onlyLiked);
@@ -1715,6 +1798,21 @@ function zoomAt(x, y, to) {         // 指した場所が動かないように�
   zoom = to;
   applyZoom();
 }
+// 撮ったときにピント枠があった場所を拡大する。もう一度押すと戻す
+$('spotBtn').onclick = () => {
+  const spot = state && state.spots[shownId];
+  if (!photoOpen || !spot) return;
+  touchPhoto();
+  if (zoom > 1) { resetZoom(); return; }
+  const [x, y, W, H, turn] = spot, w = photo.naturalWidth, h = photo.naturalHeight;
+  // 写真は、センサーの真ん中を縦横比どおりに切り取ったもの。1画素あたりの大きさをそろえ、中心からの向きを写真に合わせて回す
+  const k = 1 / Math.min(W / (turn > 4 ? h : w), H / (turn > 4 ? w : h)), dx = (x - W / 2) * k, dy = (y - H / 2) * k;
+  const [px, py] = turn === 6 ? [-dy, dx] : turn === 8 ? [dy, -dx] : turn === 3 ? [-dx, -dy] : [dx, dy];
+  zoom = fullZoom();
+  tx = -px * fitScale() * zoom;
+  ty = -py * fitScale() * zoom;
+  applyZoom();
+};
 const fingers = new Map();
 let start = null, pinch = null, lastTap = null, tapTimer = 0;
 const pinchState = () => {
@@ -2344,7 +2442,7 @@ class Handler(BaseHTTPRequestHandler):
                          "exposure": None if shared.exposure is None else
                          max(0, sum(shared.exposure) - time.monotonic()),     # 露光の残り秒数
                          "photos": [number for number, _ in shared.photos],
-                         "battery": shared.battery,
+                         "battery": shared.battery, "batteryLeft": shared.battery_left, "spots": shared.spots,
                          "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "look": shared.look, "version": VERSION,
