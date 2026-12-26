@@ -8,7 +8,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   3. 撮った写真を全画面に出す（カメラ本体のシャッターで撮った写真も）
   4. 前の写真に戻る（横になぞる）、拡大する（2回たたく・2本指）
   5. セルフタイマー（2秒〜5分。もう一度丸いボタンを押すとやめる）。
-     3回・5回続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）
+     3回・5回続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）。
+     残り10秒からの動きは、絞りが閉じる・光のふちが減る、の2つから選ぶ（全部の画面に出る）
   6. 撮られる人のための、映像の左右反転
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
@@ -74,6 +75,7 @@ IDLE_SECONDS = 10           # 誰も見ていなければライブビューを�
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
+LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
 # 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
 GET_DESC, SET_PROP, PROP_MODE = 0x1014, 0x1016, 0x500E
@@ -112,6 +114,7 @@ class Shared:
         self.watched_at = 0.0
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
+        self.look = LOOKS[0]    # カウントダウンの動き。押した端末で選んだものを、全部の画面に出す
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.exposure = None    # 長い露光の (始めた時刻, 秒数)。していなければ None
         self.left, self.total = 0, 0    # 残りの回数と、注文された回数
@@ -838,6 +841,11 @@ PAGE = """<!DOCTYPE html>
     font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
   #count.long { font-size:20vmin; align-items:flex-start;     /* 長い間は、映像の真ん中をふさがない */
     padding-top:calc(72px + env(safe-area-inset-top)); }
+  /* 残り10秒から。体と顔をふさがないよう、数字は下に出す */
+  #count.near { align-items:flex-end; font-size:30vmin; padding-bottom:calc(84px + env(safe-area-inset-bottom)); }
+  #count.near.late { font-size:38vmin; }
+  #count.red { color:#ff6a5e; }
+  #edge { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   #delays { width:min(340px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
   #delays::backdrop { background:rgba(0,0,0,.5); }
@@ -845,7 +853,7 @@ PAGE = """<!DOCTYPE html>
   #delays h2:first-child { margin-top:0; }
   #delays div { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
   #delays button { min-height:52px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
-  #delays #soundPick { grid-template-columns:repeat(2,1fr); }
+  #delays #soundPick, #delays #lookPick { grid-template-columns:repeat(2,1fr); }
   #delays small { display:block; margin-top:2px; font-size:11px; font-weight:400; opacity:.75; }
   #delays #shotPick { grid-template-columns:repeat(3,1fr); }
   #delays #delaysEnd { width:100%; margin-top:16px; }
@@ -880,6 +888,7 @@ PAGE = """<!DOCTYPE html>
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
       bottom:calc(36px + env(safe-area-inset-bottom)); }
     #pager, #settings { bottom:calc(128px + env(safe-area-inset-bottom)); }
+    body:not(.watch) #count.near { padding-bottom:calc(188px + env(safe-area-inset-bottom)); }
     #compare { flex-direction:column; }
   }
   @media (orientation:landscape) and (max-height:500px) {   /* スマホの横向き */
@@ -892,6 +901,7 @@ PAGE = """<!DOCTYPE html>
 <img id="ghost" alt="" hidden>
 <img id="photo" alt="撮った写真" hidden>
 <svg id="shutter" aria-hidden="true" hidden></svg>
+<canvas id="edge" aria-hidden="true" hidden></canvas>
 <div id="battery" hidden><svg width="20" height="12" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1" y="1" width="15.5" height="10" rx="2.5"/><path d="M18.7 4.5v3" stroke-linecap="round"/><rect id="batteryBar" x="3" y="3" width="11.5" height="6" rx="1" fill="currentColor" stroke="none"/></svg><span id="batteryText"></span></div>
 <div id="status" role="status">つないでいます</div>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
@@ -913,6 +923,7 @@ PAGE = """<!DOCTYPE html>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
 <dialog id="delays" aria-labelledby="delaysTitle"><h2 id="delaysTitle">セルフタイマー</h2><div id="delayPick"></div>
 <h2>続けて撮る回数</h2><div id="shotPick"></div>
+<h2>残り10秒からの動き</h2><div id="lookPick"></div>
 <h2>撮る合図の音</h2><div id="soundPick"></div>
 <button id="delaysEnd">閉じる</button></dialog>
 <button id="testBtn" hidden></button>
@@ -930,6 +941,8 @@ document.body.classList.toggle('watch', location.pathname === '/watch');    // �
 const PHOTO_SECONDS = 4;            // 撮った写真を自動で見せる長さ
 let state = null, frameId = 0, photoId = null, noticeId = null;
 let notice = '', noticeUntil = 0, hideTimer = 0, sending = false;
+let look = 'iris';                  // この端末で選んだ、残り10秒からの動き
+try { if (localStorage.getItem('remoteLook') === 'edge') look = 'edge'; } catch {}
 let shots = 1, delay = 0, countEnd = 0;        // countEnd: 撮る時刻（この画面の時計）。数えていなければ0
 
 function draw() {
@@ -975,23 +988,27 @@ const between = () => !!state && state.left > 0 && state.left < state.total;  //
 const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
 function drawCount() {
-  const left = Math.ceil((countEnd - performance.now()) / 1000);
+  const left = stage === 'count' ? Math.ceil((stageEnd - performance.now()) / 1000) : Math.ceil((countEnd - performance.now()) / 1000);
   $('count').hidden = !countEnd || left <= 0 || between();
+  $('count').classList.toggle('near', left <= 10);
+  $('count').classList.toggle('late', left <= 3);
+  $('count').classList.toggle('red', left <= 3 && !!state && state.look === 'edge');
   $('count').classList.toggle('long', left > 10);
   if (left > 0) $('count').textContent = left < 60 ? left : clock(left);
 }
-setInterval(() => { if (countEnd) { drawCount(); cue(); } }, 100);
+setInterval(() => { if (countEnd || stage) stepStage(); if (countEnd) { drawCount(); cue(); } }, 100);
 function say(text) { notice = text; noticeUntil = Date.now() + 4000; draw(); }
 
 // ===== 絞り（形は photo_receiver.py の表示画面と同じ） =====
 // 8枚の羽の真ん中に八角形の穴が開く。d は真ん中から穴の辺までの長さ、R は羽の外側の半径
 const ease = k => k < .5 ? 2 * k * k : 1 - 2 * (1 - k) * (1 - k);
 const shutter = $('shutter');
+let irisTurn = 0;                   // 閉じるにつれて回る角度。カウントダウンで閉じたときだけ使う
 function drawIris(open) {           // open: 0で閉じきり、1で全開
   const w = innerWidth, h = innerHeight, R = Math.hypot(w, h) * .56, d = R * open;
   if (!shutter.firstChild) shutter.innerHTML = '<g><path fill="#071a30" fill-rule="evenodd"/>'
     + [...Array(8)].map((_, i) => `<path transform="rotate(${i * 45})" stroke="#fff" stroke-width="2"/>`).join('') + '</g>';
-  shutter.firstChild.setAttribute('transform', `translate(${w / 2} ${h / 2})`);
+  shutter.firstChild.setAttribute('transform', `translate(${w / 2} ${h / 2}) rotate(${irisTurn * (1 - open)})`);
   const [blades, ...seams] = shutter.firstChild.children;
   const half = d * Math.tan(Math.PI / 8), v = d / Math.cos(Math.PI / 8);
   const hole = [...Array(8)].map((_, i) => {
@@ -1034,18 +1051,127 @@ function reset() {                  // 途中の動きを片づけ、新しい�
   clearTimeout(hideTimer);
   if (motion) { motion.cancel(); motion = null; }
   shutter.toggleAttribute('hidden', true);
+  irisTurn = 0;
   return ++turnId;
+}
+
+// ===== 残り10秒からの動き（絞りが閉じる・光のふちが減る） =====
+// stage: '' なし、'count' 数えている、'shut' 撮った直後、'back' 写真が来ないので映像へ戻る
+const OPEN = [0, .15, .25, .36, .5, .56, .62, .68, .74, .8, .86];    // 残り秒数ごとの、絞りの開き
+const STAGE_SECONDS = 10, SHUT_SECONDS = 2.5;       // 写真がこれより遅いとき（ピントが合わない、長い露光）は、先に開く
+let stage = '', stageEnd = 0, stageAt = 0, stageFrom = 0, stageOpen = 1, stageLook = '', stageFrame = 0, revealing = -1;
+const calm = matchMedia('(prefers-reduced-motion: reduce)');        // 動きを減らす設定なら、なめらかにせず一段ずつ替える
+const unit = k => Math.max(0, Math.min(1, k));
+
+function drawEdge(left) {           // left: 残り秒数。0以下は、撮った瞬間の光
+  const box = $('edge'), size = Math.min(2, devicePixelRatio || 1);
+  const w = Math.round(innerWidth * size), h = Math.round(innerHeight * size), m = Math.min(w, h), x = box.getContext('2d');
+  if (box.width !== w || box.height !== h) { box.width = w; box.height = h; }
+  box.hidden = false;
+  x.clearRect(0, 0, w, h);
+  if (left <= 0) {
+    x.fillStyle = `rgba(255,255,255,${1 - unit((-left - .15) / .6)})`;
+    x.fillRect(0, 0, w, h);
+    return;
+  }
+  const n = Math.ceil(left), late = n <= 3, line = m * (late ? .075 : .05), g = line / 2, r = m * .07, W = w - line, H = h - line;
+  if (late && !calm.matches) {      // 1秒ごとに、ふちから内側へ光る
+    const deep = m * .3, power = .75 * (1 - (n - left)) ** 2;
+    for (const [x0, y0, x1, y1] of [[0, 0, deep, 0], [w, 0, w - deep, 0], [0, 0, 0, deep], [0, h, 0, h - deep]]) {
+      const light = x.createLinearGradient(x0, y0, x1, y1);
+      light.addColorStop(0, `rgba(255,59,46,${power})`);
+      light.addColorStop(1, 'rgba(255,59,46,0)');
+      x.fillStyle = light;
+      x.fillRect(0, 0, w, h);
+    }
+  }
+  x.beginPath();                    // 上の真ん中から時計回り
+  x.moveTo(w / 2, g);
+  x.arcTo(g + W, g, g + W, g + H, r); x.arcTo(g + W, g + H, g, g + H, r); x.arcTo(g, g + H, g, g, r); x.arcTo(g, g, g + W, g, r);
+  x.closePath();
+  const long = 2 * (W + H) - 8 * r + 2 * Math.PI * r, rest = long * Math.min(1, left / stageFrom);
+  x.lineWidth = line;
+  x.strokeStyle = 'rgba(0,0,0,.45)';
+  x.stroke();
+  x.strokeStyle = late ? '#ff3b2e' : '#ffe11a';
+  x.setLineDash([rest, long]);
+  x.lineDashOffset = rest - long;
+  x.stroke();
+  x.setLineDash([]);
+}
+function setStage(name) {
+  stage = name;
+  stageAt = performance.now();
+  if (name) return;
+  $('edge').hidden = true;
+  if (!photoOpen && revealing !== turnId) { shutter.toggleAttribute('hidden', true); irisTurn = 0; }
+}
+// 画面の更新が止まる端末でも閉じたままにならないよう、0.1秒ごとの時計からも呼ぶ
+function stepStage() {
+  const now = performance.now();
+  if (countEnd && !between() && stage !== 'count') {
+    const left = (countEnd - now) / 1000;
+    if (left > .5 && left <= STAGE_SECONDS) {
+      stageEnd = countEnd;
+      stageFrom = Math.max(1, Math.round(left));
+      stageOpen = 1;
+      setStage('count');
+      cancelAnimationFrame(stageFrame);
+      stageFrame = requestAnimationFrame(playStage);
+    }
+  }
+  if (!stage) return;
+  // 残り時間は問い合わせのたびに少しずれる。小さいずれでは動かさない（数字や羽が行き来するため）
+  if (stage === 'count' && countEnd && Math.abs(countEnd - stageEnd) > 300) stageEnd = countEnd;
+  const left = (stageEnd - now) / 1000, passed = (now - stageAt) / 1000;
+  if (state && stage === 'count') stageLook = state.look;
+  const iris = stageLook === 'iris';
+  if (stage === 'count') {
+    if (left > STAGE_SECONDS + .5) return setStage('');             // 別の注文に替わった
+    if (!countEnd && left > .6) return setStage(iris ? 'back' : '');    // 途中でやめた
+    if (left <= 0 || !countEnd) { setStage('shut'); return stepStage(); }
+    if (!iris) {
+      if (photoOpen) $('edge').hidden = true; else drawEdge(left);
+      return;
+    }
+    const n = Math.ceil(left), before = n >= stageFrom ? 1 : OPEN[Math.min(10, n + 1)];
+    stageOpen = before + (OPEN[Math.min(10, n)] - before) * (calm.matches ? 1 : ease(unit((n - left) / .24)));
+  } else if (stage === 'shut') {
+    if (!iris) return passed > .75 || photoOpen ? setStage('') : drawEdge(-passed);
+    if (passed > SHUT_SECONDS) return setStage('back');
+    stageOpen = OPEN[1] * (1 - ease(unit(passed / .13)));
+  } else {
+    if (!iris || passed > .3) return setStage('');
+    stageOpen += (1 - stageOpen) * unit(passed / .3);
+  }
+  $('edge').hidden = true;
+  if (photoOpen || revealing === turnId) return;    // 写真を見せている間は、そちらの絞りに任せる
+  irisTurn = 34;
+  shutter.toggleAttribute('hidden', false);
+  drawIris(stageOpen);
+}
+function playStage() {
+  if (!stage) return;
+  stepStage();
+  stageFrame = requestAnimationFrame(playStage);
 }
 
 // 撮った写真が届いたとき：映像の上で絞りを閉じ、裏で写真に替えてから開く
 async function revealPhoto(id, src) {
-  const turn = reset();
+  const closed = stage === 'shut' && stageLook === 'iris' && !photoOpen;    // カウントダウンで、もう閉じている
+  const turn = revealing = reset();
+  if (closed) {
+    setStage('');
+    irisTurn = 34;
+    drawIris(0);
+    shutter.toggleAttribute('hidden', false);
+  }
   endCompare();
   onlyLiked = false;
   touched = false;
   moveId++;
   drawPager();
-  await moveIris(1, 0, 180, turn);
+  if (!closed) await moveIris(1, 0, 180, turn);
   if (turn !== turnId) return;
   resetZoom();
   photo.src = src;
@@ -1645,6 +1771,10 @@ function drawChoices() {
 // サーバーは2秒から300秒まで、1秒きざみで受け付ける
 choices('delayPick', [0, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 300].map(s => [s, delayText(s)]), () => delay, s => { delay = s; });
 choices('shotPick', [1, 3, 5].map(n => [n, n + '回']), () => shots, n => { shots = n; });
+choices('lookPick', [['iris', '絞り', '羽が閉じていく'], ['edge', '光のふち', '光の帯が減っていく']], () => look, id => {
+  look = id;
+  try { localStorage.setItem('remoteLook', id); } catch {}
+});
 choices('soundPick', Object.entries(SOUNDS).map(([id, x]) => [id, x.name,
   x.everySecond ? '最初から（残り' + x.start + '秒で加速）' : x.start ? '残り' + x.start + '秒から' : '鳴らさない']), () => sound, id => {
   sound = id;
@@ -1736,12 +1866,13 @@ shootBtn.onclick = async () => {
   if (!cancel) wakeSound();
   sending = true; draw();
   try {
-    const res = await fetch(cancel ? '/api/cancel' : '/api/shoot?delay=' + delay + '&count=' + shots, { method: 'POST', headers: { 'X-Remote': '1' },
+    const res = await fetch(cancel ? '/api/cancel' : '/api/shoot?delay=' + delay + '&count=' + shots + '&look=' + look, { method: 'POST', headers: { 'X-Remote': '1' },
       signal: AbortSignal.timeout(4000) });
     if (cancel) { countEnd = 0; if (state) state.left = 0; say(res.ok ? '撮影をやめました' : '間に合いませんでした'); }
     else if (!res.ok) say('今は撮れません');
     else {
       armed = true; cued = ''; idle = 0;
+      if (state) state.look = look;
       if (delay) { countEnd = performance.now() + delay * 1000; cue(); }
       else if (state) state.shooting = true;
     }
@@ -1800,6 +1931,7 @@ class Handler(BaseHTTPRequestHandler):
                          "battery": shared.battery,
                          "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
+                         "look": shared.look,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
@@ -1849,9 +1981,10 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
+        look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
-                or count not in map(str, SHOT_COUNTS)):
+                or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
             return
@@ -1887,6 +2020,7 @@ class Handler(BaseHTTPRequestHandler):
                 if ready:
                     shared.shoot_at = time.monotonic() + int(delay)
                     shared.left = shared.total = int(count)
+                    shared.look = look
         if ready and url.path == "/api/shoot" and delay != "0":
             test_log.count("timers")
         self._send(b"", "text/plain", 200 if ready else 409)
