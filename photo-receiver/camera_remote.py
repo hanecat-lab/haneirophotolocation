@@ -10,8 +10,12 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
 そのあと、iPhoneのWi-Fiにつないだ別の機器のブラウザで
-  http://172.20.10.1:8766/
+  http://172.20.10.1:8765/view
 を開く。撮影中は a-Shell を前面に出したままにする。
+
+写真中継（photo_receiver.py）と同じ住所を使う。a-Shellでは同時に1つしか
+動かせないので、タブレット側のQRコードやボタン、止めるためのショートカットを
+どちらでもそのまま使えるようにするため。
 
 最初の1回だけ、camera_check.py でペア設定を済ませておくこと。
 同じ場所に camera_check.py と photo_receiver.py が必要。
@@ -32,11 +36,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from camera_check import (
     BUSY, CAPTURE, CLOSE_SESSION, END_LIVE, LIVE_IMAGE, OK, OPEN_SESSION,
-    START_LIVE, Camera, InitRefused, code_text, find_camera, load_state,
-    read_packet, send_packet, wait_ready)
-from photo_receiver import ListenerBroken, ViewerServer
+    START_LIVE, Camera, InitRefused, candidates, code_text, load_state,
+    read_packet, send_packet, try_connect, wait_ready)
+from photo_receiver import (
+    JUST_STARTED_SECONDS, ListenerBroken, ViewerServer, started_at)
 
-HTTP_PORT = 8766
+HTTP_PORT = 8765
 GET_STORAGES, GET_OBJECT, LARGE_THUMB, GET_EVENT = 0x1004, 0x1009, 0x90C4, 0x90C7
 # 「コンピューターと接続」では標準の読み出し（1008・1009）が断られるため、
 # Nikon独自の命令で大きさを聞き、少しずつ読む
@@ -286,13 +291,17 @@ def work(camera: RemoteCamera):
 
 def camera_loop(ip, guid: bytes):
     """切れてもつなぎ直し続ける。"""
+    searching = time.monotonic()
     while not stop.is_set():
         camera = None
         pause = 2
-        shared.set(connected=False, message="カメラを探しています")
+        shared.set(connected=False, message="カメラを探しています"
+                   if time.monotonic() - searching < 30 else
+                   "カメラが見つかりません。カメラで「コンピューターと接続」を始めてください")
         try:
-            sock = find_camera(ip, 30)
+            sock = try_connect([ip] if ip else candidates())
             if sock is None:
+                pause = 1
                 continue
             camera = RemoteCamera(sock, guid)
             code, _ = camera.call(OPEN_SESSION, 1)
@@ -312,6 +321,7 @@ def camera_loop(ip, guid: bytes):
             shared.set(connected=False)
             if camera:
                 camera.close()
+                searching = time.monotonic()
         stop.wait(pause)
 
 
@@ -462,6 +472,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         for name, value in headers:
             self.send_header(name, value)
+        if stop.is_set():       # 止めた後に、古い接続を残さない
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -477,7 +489,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._from_local():
             return
         url = urlsplit(self.path)
-        if url.path == "/":
+        if url.path in ("/", "/view"):
             self._send(PAGE.encode(), "text/html; charset=utf-8")
         elif url.path == "/api/state":
             with shared.changed:
@@ -499,6 +511,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
         elif url.path == "/photo" and shared.photo:
             self._send(shared.photo, "image/jpeg")
+        elif url.path in ("/stop", "/stop-old"):
+            # photo_receiver.py と同じ約束。止められるのは動いている機器自身だけで、
+            # /stop-old は、起動したばかりなら止めない
+            if self.client_address[0] != "127.0.0.1":
+                self._send(b"not allowed", "text/plain", 403)
+            elif (url.path == "/stop-old"
+                    and time.time() - started_at < JUST_STARTED_SECONDS):
+                self._send(b"just started", "text/plain")
+            else:
+                stop.set()
+                self._send(b"stopped", "text/plain")
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
         else:
             self._send(b"", "text/plain", 404)
 
@@ -551,6 +575,8 @@ def serve(port: int):
                 pass
             current["server"].server_close()
             while True:
+                if stop.is_set():
+                    return
                 try:
                     current["server"] = RemoteServer(("0.0.0.0", port), Handler)
                     break
@@ -570,7 +596,7 @@ def main():
         print("先に camera_check.py でペア設定を済ませてください")
         return
     print("別の機器のブラウザで開く住所:")
-    print(f"  http://172.20.10.1:{args.port}/")
+    print(f"  http://172.20.10.1:{args.port}/view")
     print("止めるときは Ctrl+C", flush=True)
     worker = threading.Thread(target=camera_loop, daemon=True,
                               args=(args.ip, bytes.fromhex(state["guid"])))
