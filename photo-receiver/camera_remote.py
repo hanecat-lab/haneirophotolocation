@@ -480,6 +480,7 @@ PAGE = """<!DOCTYPE html>
   #delays div { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
   #delays button { min-height:52px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #delays #soundPick { grid-template-columns:repeat(2,1fr); }
+  #delays small { display:block; margin-top:2px; font-size:11px; font-weight:400; opacity:.75; }
   #delays #shotPick { grid-template-columns:repeat(3,1fr); }
   #delays #delaysEnd { width:100%; margin-top:16px; }
   #delays button.on { background:#ffe11a; color:#201c00; }
@@ -1089,8 +1090,8 @@ async function watchLive() {
 // 音は [撮る何秒前, 高さ, 長さ, 消える速さ, 倍音の倍率, 倍音の大きさ, 倍音の消える速さ]。消える速さ0は、最後まで同じ大きさ
 // start は鳴り始める残り秒数。everySecond があれば、それより前も1秒ごとにその音を鳴らす
 const count = [], bomb = [];
-for (let r = 10; r > 3; r--) count.push([r, 880, .12, 0, 2, 0, 0]);        // 残り10〜4秒は「ピッ」
-for (let r = 3; r > 0; r--) count.push([r, 1320, .08, 0, 2, 0, 0], [r - .14, 1320, .08, 0, 2, 0, 0]);  // 残り3〜1秒は「ピピッ」
+for (let r = 10; r > 3; r--) count.push([r, r % 2 ? 1900 : 2600, .05, 70, 1.7, .6, 40]);    // 残り10〜4秒は、時計の「チッ、タッ」
+for (let r = 3; r > 0; r--) count.push([r, 440, .35, 0, 2, .15, 0]);     // 残り3〜1秒は、時報の「ポッ」
 // 間隔をだんだん詰める
 for (let r = 10; r > .1; r -= Math.max(.07, r * .1)) bomb.push([r, 1400, .07, 12, 3, .3, 0]);
 const SOUNDS = {
@@ -1099,7 +1100,7 @@ const SOUNDS = {
     next: [[0, 1000, .12, 0, 2, 0, 0]] },
   melody: { name: 'ドミソド', start: 3, notes: [[3, 1047, .8, 6, 4, .35, 18], [2, 1319, .8, 6, 4, .35, 18], [1, 1568, .8, 6, 4, .35, 18], [0, 2093, 1.5, 3, 4, .35, 18]],
     next: [[0, 1047, .8, 6, 4, .35, 18]] },
-  count: { name: '10秒カウント', start: 10, notes: count.concat([[0, 1760, 1, 4, 2, .2, 0]]), next: [[0, 880, .12, 0, 2, 0, 0]] },
+  count: { name: '10秒カウント', start: 10, notes: count.concat([[0, 880, 1.4, 2, 2, .15, 0]]), next: [[0, 2600, .05, 70, 1.7, .6, 40]] },
   bomb: { name: '時限爆弾', start: 10, notes: bomb.concat([[0, 1400, 1.1, 4.5, 3, .3, 6]]), next: [[0, 1400, .07, 12, 3, .3, 0]],
     everySecond: [1400, .07, 12, 3, .3, 0] },
 };
@@ -1157,10 +1158,11 @@ function cue() {                    // 撮る時刻が近づいたら、1回だ�
 }
 
 // ===== 撮り方を選ぶ画面 =====
-function choices(box, list, now, pick) {        // list: [値, 文字]
-  for (const [value, text] of list) {
+function choices(box, list, now, pick) {        // list: [値, 文字, 小さい説明]
+  for (const [value, text, note] of list) {
     const button = document.createElement('button');
-    button.textContent = text;
+    button.append(text);
+    if (note) button.append(Object.assign(document.createElement('small'), { textContent: note }));
     button.onclick = () => { pick(value); drawChoices(); draw(); };
     button.isOn = () => now() === value;
     $(box).append(button);
@@ -1175,7 +1177,8 @@ function drawChoices() {
 // サーバーは2秒から300秒まで、1秒きざみで受け付ける
 choices('delayPick', [0, 2, 3, 5, 10, 15, 20, 30, 60, 120, 180, 300].map(s => [s, delayText(s)]), () => delay, s => { delay = s; });
 choices('shotPick', [1, 3, 5].map(n => [n, n + '枚']), () => shots, n => { shots = n; });
-choices('soundPick', Object.entries(SOUNDS).map(([id, x]) => [id, x.name]), () => sound, id => {
+choices('soundPick', Object.entries(SOUNDS).map(([id, x]) => [id, x.name,
+  x.everySecond ? '最初から（残り' + x.start + '秒で加速）' : x.start ? '残り' + x.start + '秒から' : '鳴らさない']), () => sound, id => {
   sound = id;
   try { localStorage.setItem('remoteSound', id); } catch {}
   stopSound();
