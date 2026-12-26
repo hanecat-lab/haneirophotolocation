@@ -26,6 +26,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      合わせたピントは固定され、撮るときに合わせ直さない（撮り終わるか、解除すると元に戻る）
  14. 1分間だれも触らなければ、映像を止めてカメラの電池を節約する。どの画面でも、押すと再開する
      （シャッターは止まったままでも押せる。タイマーの間と撮影中は止めない）
+     止めたくないときは「自動停止」を切にする（全部の画面に効く。起動し直すと1分に戻る）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -141,6 +142,7 @@ class Shared:
         self.watched_at = 0.0
         self.fast_at = 0.0      # なめらかな映像を求められた最後の時刻
         self.touched_at = 0.0   # どこかの画面で触ったか、撮った最後の時刻
+        self.may_rest = True    # 触っていなければ映像を止めてよいか
         self.resting = False    # 触っていないので、映像を止めているか
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
@@ -856,7 +858,7 @@ def work(camera: RemoteCamera):
             if shared.shoot_at is not None or shared.left or shared.shooting or shared.receiving or moving:
                 shared.touch()
             watched = began - shared.watched_at < IDLE_SECONDS
-            wanted = watched and began - shared.touched_at < REST_SECONDS
+            wanted = watched and (not shared.may_rest or began - shared.touched_at < REST_SECONDS)
             if wanted and not live and began >= retry_at:
                 code, _ = camera.call(START_LIVE)
                 if code in (OK, BUSY):
@@ -1001,8 +1003,11 @@ PAGE = """<!DOCTYPE html>
   .showing #battery, .watch #battery { display:none; }
   #testBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; }
+  #restBtn { position:fixed; z-index:3; left:calc(144px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
+    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
+  #restBtn.on { background:#ffe11a; color:#201c00; }
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
-  .showing #testBtn, .comparing #testBtn, .watch #testBtn { display:none; }
+  .showing #testBtn, .comparing #testBtn, .watch #testBtn, .showing #restBtn, .comparing #restBtn, .watch #restBtn { display:none; }
   #test { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
   #test::backdrop { background:rgba(0,0,0,.5); }
@@ -1144,6 +1149,7 @@ PAGE = """<!DOCTYPE html>
 <h2>撮る合図の音</h2><div id="soundPick"></div>
 <button id="delaysEnd">閉じる</button></dialog>
 <button id="testBtn" hidden></button>
+<button id="restBtn" hidden></button>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
 <div id="testForm"><p id="testNote"></p><label for="testIphone">今のiPhoneの電池残量</label><select id="testIphone"></select>
 <div id="testAsks"></div><button id="testGo"></button></div>
@@ -1197,7 +1203,11 @@ function draw() {
   }
   $('rest').hidden = lost || !state.resting;
   if ($('rest').hidden) $('rest').textContent = '電池の節約中　押すと映像を再開';
-  $('testBtn').hidden = lost;
+  $('testBtn').hidden = $('restBtn').hidden = lost;
+  if (!lost) {
+    $('restBtn').textContent = '自動停止 ' + (state.mayRest ? '1分' : '切');
+    $('restBtn').classList.toggle('on', !state.mayRest);
+  }
   if (!lost) {
     $('testBtn').textContent = state.test === null ? 'テスト開始' : state.test < 0 ? 'テスト結果' : 'テスト中 ' + state.test + '分';
     $('testBtn').classList.toggle('on', state.test !== null && state.test >= 0);
@@ -1884,6 +1894,7 @@ live.addEventListener('pointerup', e => {
 live.addEventListener('contextmenu', e => e.preventDefault());
 for (const button of document.querySelectorAll('#focusBar [data-by]'))
   button.onclick = () => ask('/api/nudge?by=' + button.dataset.by, '撮影の間は、ピントを動かせません');
+$('restBtn').onclick = () => ask('/api/rest?on=' + (state && state.mayRest ? 0 : 1), '変えられませんでした');
 $('unlockBtn').onclick = () => ask('/api/unlock', '解除できませんでした');
 $('zoomBtn').onclick = () => {
   if (!view) return;
@@ -2338,7 +2349,7 @@ class Handler(BaseHTTPRequestHandler):
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "look": shared.look, "version": VERSION,
                          "liked": sorted(shared.liked),
-                         "resting": shared.resting,
+                         "resting": shared.resting, "mayRest": shared.may_rest,
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
@@ -2394,14 +2405,16 @@ class Handler(BaseHTTPRequestHandler):
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
-                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake") or self.headers.get("X-Remote") != "1"
+                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
             return
         shared.touch()
-        if url.path == "/api/wake":
+        if url.path == "/api/rest":
+            shared.may_rest = query.get("on") != ["0"]
+        if url.path in ("/api/wake", "/api/rest"):
             self._send(b"", "text/plain")
             return
         if url.path == "/api/test":
