@@ -16,7 +16,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
- 10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）
+ 10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）。押すと、向きの調査用の表示が下に出る
  11. シャッタースピード・絞り・ISO感度を変える（/view だけ。カメラのダイヤルも使える）
  12. テスト記録（電池・接続の途切れ・映像の速さを自動で残し、終わりに結果を文字で出す。/view だけ）
 
@@ -43,6 +43,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -63,6 +64,7 @@ from photo_receiver import (
     JUST_STARTED_SECONDS, ListenerBroken, ViewerServer, started_at)
 
 HTTP_PORT = 8765
+VERSION = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:4]      # 今動いている版の見分け（中身が変われば変わる）
 GET_STORAGES, GET_OBJECT, LARGE_THUMB, GET_EVENT = 0x1004, 0x1009, 0x90C4, 0x90C7
 # 「コンピューターと接続」では標準の読み出し（1008・1009）が断られるため、
 # Nikon独自の命令で大きさを聞き、少しずつ読む
@@ -123,6 +125,7 @@ class Shared:
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.look = LOOKS[0]    # カウントダウンの動き。押した端末で選んだものを、全部の画面に出す
         self.turn = 0           # カメラを縦に構えたときに、映像を回す角度
+        self.held = None        # カメラが送ってきた向きの値そのまま（調査用）
         self.angle = None       # カメラを左へ傾けた角度（右は負）。分からなければ None
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.exposure = None    # 長い露光の (始めた時刻, 秒数)。していなければ None
@@ -716,7 +719,8 @@ def work(camera: RemoteCamera):
                 start = data.find(b"\xff\xd8\xff")
                 if code == OK and start >= 0:
                     if start > HELD_AT:         # 知らない値なら、直前の向きのまま
-                        shared.turn = HELD.get(data[HELD_AT], shared.turn)
+                        shared.held = data[HELD_AT]
+                        shared.turn = HELD.get(shared.held, shared.turn)
                     shared.angle = read_angle(data[:start])
                     if data[start:] != shared.frame:
                         shared.set(frame=data[start:], frame_id=shared.frame_id + 1)
@@ -824,7 +828,9 @@ PAGE = """<!DOCTYPE html>
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
     height:32px; padding:0 10px; border-radius:16px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600;
-    display:flex; align-items:center; gap:5px; pointer-events:none; font-variant-numeric:tabular-nums; }
+    display:flex; align-items:center; gap:5px; font-variant-numeric:tabular-nums; }
+  #probe { position:fixed; left:0; right:0; bottom:0; z-index:9; margin:0; padding:4px 8px; background:#ffe11a; color:#000;
+    font:700 13px/1.35 ui-monospace,Menlo,monospace; white-space:pre-wrap; pointer-events:none; }
   #battery.low { background:#c3201c; }
   .showing #battery, .watch #battery { display:none; }
   #testBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
@@ -964,7 +970,9 @@ PAGE = """<!DOCTYPE html>
 <div id="testDone"><textarea id="testText" readonly aria-label="テスト結果"></textarea><button id="testCopy">結果をコピー</button><button id="testNew">結果を消して、新しく始める</button></div>
 <button id="testEnd">閉じる</button></dialog>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
-</div><script>
+</div>
+<pre id="probe" hidden></pre>
+<script>
 const $ = id => document.getElementById(id);
 const live = $('live'), photo = $('photo'), statusBox = $('status'), shootBtn = $('shoot');
 // 「縦のまま」で画面全体（#ui）を回している間は、大きさと指の場所を、回した中での値に読み替える
@@ -1606,6 +1614,16 @@ function goalTurn() {
   const k = unit((Math.abs(cameraAngle) - 15) / 60);
   return -Math.sign(cameraAngle) * 90 * k * k * (3 - 2 * k);
 }
+// ===== 向きの調査用の表示（電池残量を押すと出る） =====
+let cameraHeld = '';
+$('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; drawProbe(); };
+function drawProbe() {
+  if ($('probe').hidden) return;
+  const server = state ? state.version : '?', page = '__VERSION__';
+  $('probe').textContent = `版 ${page}${server === page ? '' : ' ≠ 本体 ' + server}  ${HOLDS[hold]}${spin ? '（全体を回転' + (flip ? '・上下' : '') + '）' : ''}`
+    + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}`
+    + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）`;
+}
 function changeSpin(whole) {
   spin = whole;
   document.body.classList.toggle('spin', spin);
@@ -1701,7 +1719,9 @@ async function watchLive() {
         }
         cameraTurn = +res.headers.get('X-Turn');
         cameraAngle = res.headers.get('X-Angle') ? +res.headers.get('X-Angle') : null;
+        cameraHeld = res.headers.get('X-Held');
         drawTurn();
+        drawProbe();
         live.getContext('2d').drawImage(image, 0, 0);
         live.hidden = false;
       } catch {}                            // 壊れた1コマは飛ばし、前の絵を残す
@@ -1986,7 +2006,7 @@ $('last').onclick = () => photoOpen ? hidePhoto() : openPhoto();
 watchState();
 watchLive();
 </script></body></html>
-""".replace("__ASKS__", json.dumps(TestLog.ANSWERS, ensure_ascii=False))
+""".replace("__ASKS__", json.dumps(TestLog.ANSWERS, ensure_ascii=False)).replace("__VERSION__", VERSION)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2034,7 +2054,7 @@ class Handler(BaseHTTPRequestHandler):
                          "battery": shared.battery,
                          "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
-                         "look": shared.look,
+                         "look": shared.look, "version": VERSION,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
@@ -2049,7 +2069,7 @@ class Handler(BaseHTTPRequestHandler):
                     lambda: shared.frame and str(shared.frame_id) != after, 1)
                 frame, number, turn, angle = shared.frame, shared.frame_id, shared.turn, shared.angle
             if fresh:
-                self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn)),
+                self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn)), ("X-Held", str(shared.held)),
                                                          ("X-Angle", "" if angle is None else f"{angle:.1f}")])
             else:
                 self.send_response(204)
