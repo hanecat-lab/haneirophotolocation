@@ -10,7 +10,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   5. セルフタイマー（2秒〜5分。もう一度丸いボタンを押すとやめる）。
      3回・5回続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）。
      残り10秒からの動きは、絞りが閉じる・光のふちが減る、の2つから選ぶ（全部の画面に出る）
-  6. 撮られる人のための、映像の左右反転。縦に構えたときの、映像の回転（全部の画面に出る）
+  6. 撮られる人のための、映像の左右反転。カメラを縦に構えると、映像も縦になる
+     （全部の画面で自動。「回転」ボタンで直すこともでき、次に持ち替えるまで続く）
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
@@ -77,6 +78,8 @@ KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数�
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
 TURNS = (0, 90, 270)        # 映像を時計回りに回す角度
+# 映像1コマごとに付く情報の、カメラの向きの場所と値（Z5IIで確かめた。横・縦でボタンが上・縦でボタンが下）
+HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
 # 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
 GET_DESC, SET_PROP, PROP_MODE = 0x1014, 0x1016, 0x500E
@@ -649,6 +652,7 @@ def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at = False, 0.0, 0.0
     burst, battery_at = Burst(), 0.0
+    held = None             # カメラの向き。変わったときだけ映像を回す（ボタンで直した分を残すため）
     order, setting_at = ["mode", *SETTINGS], 0.0
     for name in order:
         read_setting(camera, name)
@@ -700,6 +704,9 @@ def work(camera: RemoteCamera):
                 code, data = camera.call(LIVE_IMAGE)
                 start = data.find(b"\xff\xd8\xff")
                 if code == OK and start >= 0:
+                    if start > HELD_AT and data[HELD_AT] != held and data[HELD_AT] in HELD:
+                        held = data[HELD_AT]
+                        shared.turn = HELD[held]
                     if data[start:] != shared.frame:
                         shared.set(frame=data[start:], frame_id=shared.frame_id + 1)
                 elif code != BUSY:      # 再生画面を開いたときなど、映像が止まった
@@ -1545,19 +1552,20 @@ function press(id, on) { $(id).classList.toggle('on', on); $(id).setAttribute('a
 $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle('mirror'));
 
 // ===== カメラを縦に構えたときの回転 =====
-// カメラから届く映像は、縦に構えても横長のまま。押すたびに 横 → 縦（ボタンが上） → 縦（ボタンが下） と替える
+// カメラから届く映像は、縦に構えても横長のまま。向きは1コマごとに届くので、それに合わせて回す
+// ボタンは、自動と違う向きにしたいとき用。押すたびに 横 → 縦（ボタンが上） → 縦（ボタンが下） と替える
 const TURNS = [0, 270, 90];
-let turnUntil = 0;                  // 押した直後は、古い返事で戻さない
+let turned = -1, turnUntil = 0;     // turnUntil: 押した直後は、古いコマの向きに戻さない
 function drawTurn(turn) {
+  if (turn === turned) return;
+  turned = turn;
   document.body.style.setProperty('--turn', turn + 'deg');
   document.body.classList.toggle('turned', turn > 0);
   $('turnBtn').classList.toggle('on', turn > 0);
   $('turnBtn').setAttribute('aria-label', '映像の回転 ' + ['なし', '縦（ボタンが上）', '縦（ボタンが下）'][TURNS.indexOf(turn)]);
 }
 $('turnBtn').onclick = async () => {
-  if (!state) return;
-  const turn = TURNS[(TURNS.indexOf(state.turn) + 1) % TURNS.length];
-  state.turn = turn;
+  const turn = TURNS[(TURNS.indexOf(turned) + 1) % TURNS.length];
   turnUntil = performance.now() + 1000;
   drawTurn(turn);
   try {
@@ -1598,7 +1606,6 @@ async function watchState() {
       const next = await (await fetch('/api/state',
         { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
       const first = photoId === null;
-      if (performance.now() < turnUntil && state) next.turn = state.turn; else drawTurn(next.turn);
       state = next;
       countEnd = next.countdown === null ? 0 : performance.now() + next.countdown * 1000;
       idle = ordered() || next.shooting ? 0 : idle + 1;
@@ -1634,6 +1641,7 @@ async function watchLive() {
           live.width = image.naturalWidth;
           live.height = image.naturalHeight;
         }
+        if (performance.now() > turnUntil) drawTurn(+res.headers.get('X-Turn'));
         live.getContext('2d').drawImage(image, 0, 0);
         live.hidden = false;
       } catch {}                            // 壊れた1コマは飛ばし、前の絵を残す
@@ -1966,7 +1974,7 @@ class Handler(BaseHTTPRequestHandler):
                          "battery": shared.battery,
                          "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
-                         "look": shared.look, "turn": shared.turn,
+                         "look": shared.look,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
@@ -1979,9 +1987,9 @@ class Handler(BaseHTTPRequestHandler):
             with shared.changed:
                 fresh = shared.changed.wait_for(
                     lambda: shared.frame and str(shared.frame_id) != after, 1)
-                frame, number = shared.frame, shared.frame_id
+                frame, number, turn = shared.frame, shared.frame_id, shared.turn
             if fresh:
-                self._send(frame, "image/jpeg", headers=[("X-Frame", str(number))])
+                self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn))])
             else:
                 self.send_response(204)
                 self.end_headers()
@@ -2044,7 +2052,7 @@ class Handler(BaseHTTPRequestHandler):
                 wanted = query.get("to", [""])[0]
                 ready = wanted in map(str, TURNS)
                 if ready:
-                    shared.turn = int(wanted)
+                    shared.set(turn=int(wanted), frame_id=shared.frame_id + 1)      # 今の1コマを、新しい向きで送り直す
             elif url.path == "/api/cancel":
                 ready = shared.shoot_at is not None or shared.left > 0
                 shared.shoot_at, shared.left = None, 0
