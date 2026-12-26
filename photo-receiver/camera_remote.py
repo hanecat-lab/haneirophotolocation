@@ -989,7 +989,7 @@ const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
 function drawCount() {
   const left = stage === 'count' ? Math.ceil((stageEnd - performance.now()) / 1000) : Math.ceil((countEnd - performance.now()) / 1000);
-  $('count').hidden = !countEnd || left <= 0 || between();
+  $('count').hidden = !countEnd || left <= 0 || between() || stage === 'shut';
   $('count').classList.toggle('near', left <= 10);
   $('count').classList.toggle('late', left <= 3);
   $('count').classList.toggle('red', left <= 3 && !!state && state.look === 'edge');
@@ -1057,9 +1057,11 @@ function reset() {                  // 途中の動きを片づけ、新しい�
 
 // ===== 残り10秒からの動き（絞りが閉じる・光のふちが減る） =====
 // stage: '' なし、'count' 数えている、'shut' 撮った直後、'back' 写真が来ないので映像へ戻る
-const OPEN = [0, .15, .25, .36, .5, .56, .62, .68, .74, .8, .86];    // 残り秒数ごとの、絞りの開き
-const STAGE_SECONDS = 10, SHUT_SECONDS = 2.5;       // 写真がこれより遅いとき（ピントが合わない、長い露光）は、先に開く
-let stage = '', stageEnd = 0, stageAt = 0, stageFrom = 0, stageOpen = 1, stageLook = '', stageFrame = 0, revealing = -1;
+const OPEN = [0, .15, .25, .36, .49, .55, .6, .64, .68, .72, .76];    // 残り秒数ごとの、絞りの開き
+const STAGE_SECONDS = 10;
+// 撮影と受け取りの間は閉じて待ち、終わってもこの秒数だけ写真が来なければ開く。長い露光と、待ちすぎのときも開く
+const SHUT_SECONDS = 1.5, SHUT_LIMIT = 8;
+let stage = '', stageEnd = 0, stageAt = 0, stageFrom = 0, stageOpen = 1, stageLook = '', busyAt = 0, stageFrame = 0, revealing = -1;
 const calm = matchMedia('(prefers-reduced-motion: reduce)');        // 動きを減らす設定なら、なめらかにせず一段ずつ替える
 const unit = k => Math.max(0, Math.min(1, k));
 
@@ -1101,7 +1103,7 @@ function drawEdge(left) {           // left: 残り秒数。0以下は、撮っ�
 }
 function setStage(name) {
   stage = name;
-  stageAt = performance.now();
+  stageAt = busyAt = performance.now();
   if (name) return;
   $('edge').hidden = true;
   if (!photoOpen && revealing !== turnId) { shutter.toggleAttribute('hidden', true); irisTurn = 0; }
@@ -1137,8 +1139,10 @@ function stepStage() {
     const n = Math.ceil(left), before = n >= stageFrom ? 1 : OPEN[Math.min(10, n + 1)];
     stageOpen = before + (OPEN[Math.min(10, n)] - before) * (calm.matches ? 1 : ease(unit((n - left) / .24)));
   } else if (stage === 'shut') {
+    if (countEnd - now > 600 && !between()) return setStage(iris ? 'back' : '');     // もう次の注文が来た
     if (!iris) return passed > .75 || photoOpen ? setStage('') : drawEdge(-passed);
-    if (passed > SHUT_SECONDS) return setStage('back');
+    if (state && state.exposure == null && (state.shooting || state.receiving)) busyAt = now;
+    if ((now - busyAt) / 1000 > SHUT_SECONDS || passed > SHUT_LIMIT) return setStage('back');
     stageOpen = OPEN[1] * (1 - ease(unit(passed / .13)));
   } else {
     if (!iris || passed > .3) return setStage('');
@@ -1153,6 +1157,7 @@ function stepStage() {
 function playStage() {
   if (!stage) return;
   stepStage();
+  drawCount();                      // 数字も、羽や光と同じコマで替える
   stageFrame = requestAnimationFrame(playStage);
 }
 
