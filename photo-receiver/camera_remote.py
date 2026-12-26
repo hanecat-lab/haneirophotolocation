@@ -442,7 +442,7 @@ PAGE = """<!DOCTYPE html>
     #pager { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
   }
 </style></head><body>
-<img id="live" alt="カメラの映像" hidden>
+<canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
 <img id="ghost" alt="" hidden>
 <img id="photo" alt="撮った写真" hidden>
 <svg id="shutter" aria-hidden="true" hidden></svg>
@@ -469,7 +469,7 @@ const live = $('live'), photo = $('photo'), statusBox = $('status'), shootBtn = 
 const wait = ms => new Promise(r => setTimeout(r, ms));
 document.body.classList.toggle('watch', location.pathname === '/watch');    // 見る専用の画面
 const PHOTO_SECONDS = 4;            // 撮った写真を自動で見せる長さ
-let state = null, frameId = 0, liveUrl = '', photoId = null, noticeId = null;
+let state = null, frameId = 0, photoId = null, noticeId = null;
 let notice = '', noticeUntil = 0, hideTimer = 0, sending = false;
 let delay = 0, countEnd = 0;        // countEnd: 撮る時刻（この画面の時計）。数えていなければ0
 
@@ -956,12 +956,19 @@ async function watchLive() {
         { cache: 'no-store', signal: AbortSignal.timeout(4000) });
       if (res.status !== 200) continue;     // 新しい映像がまだない（サーバー側で待っている）
       frameId = +res.headers.get('X-Frame');
-      const url = URL.createObjectURL(await res.blob());
-      const old = liveUrl;
-      live.src = liveUrl = url;
-      try { await live.decode(); } catch {}
-      live.hidden = false;
-      if (old) URL.revokeObjectURL(old);
+      // 画像を直接差し替えると、iPhoneでは次の絵が整うまでの一瞬が黒くなる。整ってから上に描く
+      const url = URL.createObjectURL(await res.blob()), image = new Image();
+      try {
+        image.src = url;
+        await image.decode();
+        if (live.width !== image.naturalWidth || live.height !== image.naturalHeight) {
+          live.width = image.naturalWidth;
+          live.height = image.naturalHeight;
+        }
+        live.getContext('2d').drawImage(image, 0, 0);
+        live.hidden = false;
+      } catch {}                            // 壊れた1コマは飛ばし、前の絵を残す
+      URL.revokeObjectURL(url);
     } catch { await wait(500); }
   }
 }
