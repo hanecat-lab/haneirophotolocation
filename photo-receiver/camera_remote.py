@@ -2,10 +2,12 @@
 """
 Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 
-できることは3つだけ:
+できること:
   1. カメラが見ている映像（ライブビュー）を全画面に出す
   2. 丸いボタンでシャッターを切る（ピントを合わせてから撮影）
   3. 撮った写真を全画面に出す（カメラ本体のシャッターで撮った写真も）
+  4. 前の写真に戻る（横になぞる）、拡大する（2回たたく・2本指）
+  5. セルフタイマー（3秒・10秒。もう一度丸いボタンを押すとやめる）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -20,6 +22,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 最初の1回だけ、camera_check.py でペア設定を済ませておくこと。
 同じ場所に camera_check.py と photo_receiver.py が必要。
 写真の原本はカメラのカードに残り、このプログラムは保存しない。
+見返せるのは、動いている間に撮った新しい20枚まで。
 
 注意: 同じWi-Fiにつないだ人は誰でもこの画面を開き、シャッターを切れる。
 """
@@ -53,6 +56,9 @@ OUT_OF_FOCUS = 0xA002
 
 FRAME_SECONDS = 1 / 30      # これより速く受け取っても見た目は変わらず、電池だけ減る
 IDLE_SECONDS = 10           # 誰も見ていなければライブビューを止める
+KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
+KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
+TIMER_SECONDS = (0, 3, 10)
 
 stop = threading.Event()
 
@@ -68,10 +74,10 @@ class Shared:
         self.notice_id = 0
         self.shooting = False
         self.frame, self.frame_id = b"", 0
-        self.photo, self.photo_id = b"", 0
+        self.photos = []        # 新しい順の (番号, 中身)
         self.watched_at = 0.0
         self.explained = False
-        self.orders = queue.Queue()
+        self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
 
     def set(self, **values):
         with self.changed:
@@ -83,6 +89,23 @@ class Shared:
             for name, value in values.items():
                 setattr(self, name, value)
             self.changed.notify_all()
+
+    def add_photo(self, data: bytes):
+        kept, total = [(int(time.time() * 1000), data)], len(data)
+        for item in self.photos[:KEEP_PHOTOS - 1]:
+            total += len(item[1])
+            if total > KEEP_BYTES:
+                break
+            kept.append(item)
+        self.set(photos=kept)
+
+    def take_order(self) -> bool:
+        """撮る時刻になっていれば、注文を受け取って撮影中にする。"""
+        with self.changed:
+            if self.shoot_at is None or time.monotonic() < self.shoot_at:
+                return False
+            self.shoot_at, self.shooting = None, True
+            return True
 
 
 shared = Shared()
@@ -129,7 +152,6 @@ class RemoteCamera(Camera):
 
 
 def shoot(camera: RemoteCamera):
-    shared.set(shooting=True)
     try:
         code, _ = camera.call(CAPTURE, AF_THEN_SHOOT, 0)    # カードに保存
         if code == OK:
@@ -229,7 +251,7 @@ def fetch_photo(camera: RemoteCamera, handle: int):
     began = time.monotonic()
     try:
         data = read_photo(camera, handle)
-        shared.set(photo=data, photo_id=int(time.time() * 1000))
+        shared.add_photo(data)
         print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、"
               f"{time.monotonic() - began:.1f}秒）", flush=True)
     except Refused as err:
@@ -247,11 +269,8 @@ def work(camera: RemoteCamera):
             began = time.monotonic()
             if camera.closed:
                 raise ConnectionError("カメラが接続を切った")
-            try:
-                shared.orders.get_nowait()
+            if shared.take_order():
                 shoot(camera)
-            except queue.Empty:
-                pass
             if began - asked_at > 0.3:
                 asked_at = began
                 camera.poll_events()
@@ -307,8 +326,6 @@ def camera_loop(ip, guid: bytes):
             code, _ = camera.call(OPEN_SESSION, 1)
             if code not in (OK, 0x201E):
                 raise ConnectionError(code_text(code))
-            while not shared.orders.empty():    # 切れている間に押された分は捨てる
-                shared.orders.get_nowait()
             shared.set(connected=True, message="カメラとつながりました")
             work(camera)
         except InitRefused as err:
@@ -318,7 +335,9 @@ def camera_loop(ip, guid: bytes):
         except (OSError, struct.error) as err:
             shared.set(message=f"カメラとの接続が切れました（{err}）")
         finally:
-            shared.set(connected=False)
+            if shared.shoot_at is not None:
+                shared.set(notice="カメラとの接続が切れたため、撮影をやめました")
+            shared.set(connected=False, shoot_at=None)
             if camera:
                 camera.close()
                 searching = time.monotonic()
@@ -337,7 +356,7 @@ PAGE = """<!DOCTYPE html>
     font:16px/1.5 system-ui,-apple-system,"Hiragino Sans",sans-serif;
     -webkit-user-select:none; user-select:none; touch-action:manipulation; }
   #live,#photo { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
-  #photo { z-index:2; }
+  #photo { z-index:2; touch-action:none; -webkit-touch-callout:none; -webkit-user-drag:none; }
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   [hidden] { display:none !important; }
   #status { position:fixed; z-index:4; left:50%; top:calc(16px + env(safe-area-inset-top));
@@ -351,6 +370,21 @@ PAGE = """<!DOCTYPE html>
   #shoot::before { content:""; position:absolute; inset:5px; border-radius:50%; background:#fff; }
   #shoot:active::before { background:#bbb; }
   #shoot:disabled { opacity:.35; }
+  #shoot.counting::before { inset:22px; border-radius:6px; background:#ff4b3e; }
+  #timer { position:fixed; z-index:3; width:60px; height:60px; border-radius:50%; border:0;
+    background:rgba(0,0,0,.55); font-size:13px; line-height:1.2; font-weight:600;
+    right:calc(36px + env(safe-area-inset-right)); top:50%; margin-top:-118px; }
+  #timer svg { display:block; margin:0 auto 1px; }
+  #timer.on { background:#ffe11a; color:#201c00; }
+  #timer:disabled { opacity:.35; }
+  #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
+    pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
+    font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
+  #pager { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:flex; align-items:center;
+    bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:28px; background:rgba(0,0,0,.6); }
+  #pager button { width:56px; height:56px; border:0; background:none; font-size:28px; line-height:1; }
+  #pager button:disabled { opacity:.3; }
+  #place { min-width:64px; text-align:center; font-variant-numeric:tabular-nums; }
   #last { position:fixed; z-index:3; width:72px; height:72px; border-radius:12px; overflow:hidden;
     border:2px solid #fff; background:#222; left:calc(24px + env(safe-area-inset-left));
     bottom:calc(24px + env(safe-area-inset-bottom)); }
@@ -358,6 +392,9 @@ PAGE = """<!DOCTYPE html>
   @media (orientation:portrait) {
     #shoot { right:auto; left:50%; margin-left:-42px; top:auto; margin-top:0;
       bottom:calc(24px + env(safe-area-inset-bottom)); }
+    #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
+      bottom:calc(36px + env(safe-area-inset-bottom)); }
+    #pager { bottom:calc(128px + env(safe-area-inset-bottom)); }
   }
 </style></head><body>
 <img id="live" alt="カメラの映像" hidden>
@@ -365,6 +402,9 @@ PAGE = """<!DOCTYPE html>
 <svg id="shutter" aria-hidden="true" hidden></svg>
 <div id="status" role="status">つないでいます</div>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
+<div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button></div>
+<div id="count" role="timer" hidden></div>
+<button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
 <script>
 const $ = id => document.getElementById(id);
@@ -373,6 +413,7 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 const PHOTO_SECONDS = 4;            // 撮った写真を自動で見せる長さ
 let state = null, frameId = 0, liveUrl = '', photoId = null, noticeId = null;
 let notice = '', noticeUntil = 0, hideTimer = 0, sending = false;
+let delay = 0, countEnd = 0;        // countEnd: 撮る時刻（この画面の時計）。数えていなければ0
 
 function draw() {
   const lost = !state;
@@ -382,7 +423,22 @@ function draw() {
   statusBox.textContent = text;
   statusBox.hidden = !text;
   shootBtn.disabled = lost || !state.connected || state.shooting || sending;
+  const counting = countEnd > 0;
+  shootBtn.classList.toggle('counting', counting);
+  shootBtn.setAttribute('aria-label', counting ? '撮影をやめる' : 'シャッターを切る');
+  $('timer').disabled = shootBtn.disabled || counting;
+  $('timer').classList.toggle('on', delay > 0);
+  $('timer').setAttribute('aria-label', 'セルフタイマー ' + (delay ? delay + '秒' : '切'));
+  $('timerText').textContent = delay ? delay + '秒' : '切';
+  drawCount();
+  drawPager();
 }
+function drawCount() {
+  const left = Math.ceil((countEnd - performance.now()) / 1000);
+  $('count').hidden = !countEnd || left <= 0;
+  if (left > 0) $('count').textContent = left;
+}
+setInterval(() => { if (countEnd) drawCount(); }, 100);
 function say(text) { notice = text; noticeUntil = Date.now() + 4000; draw(); }
 
 // ===== 絞り（形は photo_receiver.py の表示画面と同じ） =====
@@ -428,7 +484,7 @@ function flyPhoto(opening) {
   const scale = box.width / (Math.min(photo.naturalWidth, photo.naturalHeight) * size);
   const small = { transform: `translate(${box.x + box.width / 2 - w / 2}px,${box.y + box.height / 2 - h / 2}px) scale(${scale})`,
     opacity: .3, background: 'transparent' };
-  const full = { transform: 'none', opacity: 1, background: 'transparent' };
+  const full = { transform: photo.style.transform || 'none', opacity: 1, background: 'transparent' };
   motion = photo.animate(opening ? [small, full] : [full, small],
     { duration: 350, easing: 'cubic-bezier(.3,0,.2,1)', fill: 'forwards' });
 }
@@ -440,11 +496,16 @@ function reset() {                  // 途中の動きを片づけ、新しい�
 }
 
 // 撮った写真が届いたとき：映像の上で絞りを閉じ、裏で写真に替えてから開く
-async function revealPhoto(src) {
+async function revealPhoto(id, src) {
   const turn = reset();
+  touched = false;
+  moveId++;
+  drawPager();
   await moveIris(1, 0, 180, turn);
   if (turn !== turnId) return;
+  resetZoom();
   photo.src = src;
+  shownId = id;
   photo.hidden = false;
   photoOpen = true;
   // 大きい写真は描く準備に時間がかかるので、整ってから開く（長くても0.8秒で開く）
@@ -454,12 +515,21 @@ async function revealPhoto(src) {
   await moveIris(0, 1, 500, turn);
   if (turn !== turnId) return;
   shutter.toggleAttribute('hidden', true);
-  hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
+  if (!touched) hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
 }
 async function openPhoto() {        // 小さな写真を押したとき
   const turn = reset();
+  moveId++;
+  resetZoom();
+  if (shownId !== thumbId) {        // 前の写真を見ていたら、最新の写真に戻す
+    photo.src = $('thumb').src;
+    shownId = thumbId;
+    await Promise.race([photo.decode().catch(() => {}), wait(800)]);
+    if (turn !== turnId) return;
+  }
   photo.hidden = false;
-  photoOpen = true;
+  photoOpen = touched = true;
+  drawPager();
   flyPhoto(true);
   await wait(350);
   if (turn === turnId) reset();
@@ -468,20 +538,140 @@ async function hidePhoto() {        // 小さな写真へ縮んで戻る
   const turn = reset();
   if (!photoOpen) { photo.hidden = true; return; }
   photoOpen = false;
+  moveId++;
+  drawPager();
   flyPhoto(false);
+  resetZoom();                      // 動きが優先されるので、見た目は拡大したまま縮んでいく
   await wait(350);
   if (turn !== turnId) return;
   photo.hidden = true;
   reset();
 }
 
+// ===== 前の写真・次の写真 =====
+let shownId = 0, thumbId = 0, moveId = 0;   // 全画面の写真、左下の写真、読み込みの番号
+let touched = false;                // 写真に触ったら、自動ではしまわない
+
+function drawPager() {
+  const ids = state ? state.photos : [], i = ids.indexOf(shownId);
+  $('pager').hidden = !photoOpen || !touched || ids.length < 2;
+  $('place').textContent = (i < 0 ? '–' : i + 1) + ' / ' + ids.length;
+  $('older').disabled = i < 0 || i >= ids.length - 1;
+  $('newer').disabled = i === 0;
+}
+function touchPhoto() {
+  clearTimeout(hideTimer);
+  if (!touched) { touched = true; drawPager(); }
+}
+function movePhoto(step) {          // 1で前（古い方）、-1で次（新しい方）
+  if (!photoOpen || !state) return;
+  touchPhoto();
+  const ids = state.photos, at = ids.indexOf(shownId);
+  const id = ids[(at < 0 ? ids.length : at) + step];    // 覚えている枚数からあふれた写真は、一番古い写真の前とみなす
+  if (!id) return;
+  const mine = ++moveId, image = new Image();
+  image.onload = () => {
+    if (mine !== moveId) return;
+    resetZoom();
+    photo.src = image.src;
+    shownId = id;
+    drawPager();
+  };
+  image.onerror = () => { if (mine === moveId) say('写真を読み込めませんでした'); };
+  image.src = '/photo?id=' + id;
+}
+$('older').onclick = () => movePhoto(1);
+$('newer').onclick = () => movePhoto(-1);
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft') movePhoto(1);
+  if (e.key === 'ArrowRight') movePhoto(-1);
+});
+
+// ===== 拡大（2回たたく・2本指。動きは photo_receiver.py の表示画面と同じ） =====
+let zoom = 1, tx = 0, ty = 0;
+const fitScale = () => Math.min(innerWidth / photo.naturalWidth, innerHeight / photo.naturalHeight) || 1;
+function applyZoom() {
+  const s = fitScale() * zoom;
+  const mx = Math.max(0, (photo.naturalWidth * s - innerWidth) / 2);
+  const my = Math.max(0, (photo.naturalHeight * s - innerHeight) / 2);
+  tx = Math.max(-mx, Math.min(mx, tx));
+  ty = Math.max(-my, Math.min(my, ty));
+  photo.style.transform = zoom === 1 ? '' : `translate(${tx}px,${ty}px) scale(${zoom})`;
+}
+function resetZoom() { zoom = 1; tx = ty = 0; applyZoom(); }
+// 写真の1画素が画面の1画素になる倍率（小さい写真でも3倍にはする）
+const fullZoom = () => Math.max(3, Math.min(10, 1 / (fitScale() * (devicePixelRatio || 1))));
+function zoomAt(x, y, to) {         // 指した場所が動かないように拡大する
+  const px = x - innerWidth / 2, py = y - innerHeight / 2;
+  tx = px - (px - tx) * to / zoom;
+  ty = py - (py - ty) * to / zoom;
+  zoom = to;
+  applyZoom();
+}
+const fingers = new Map();
+let start = null, pinch = null, lastTap = null, tapTimer = 0;
+const pinchState = () => {
+  const [a, b] = [...fingers.values()];
+  return { d: Math.hypot(a.x - b.x, a.y - b.y) || 1, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+};
+photo.addEventListener('pointerdown', e => {
+  if (!photoOpen || e.button > 0) return;
+  touchPhoto();
+  clearTimeout(tapTimer);
+  photo.setPointerCapture(e.pointerId);
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (fingers.size === 1) start = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+  else { start = lastTap = null; if (fingers.size === 2) pinch = pinchState(); }
+});
+photo.addEventListener('pointermove', e => {
+  const f = fingers.get(e.pointerId);
+  if (!f) return;
+  const dx = e.clientX - f.x, dy = e.clientY - f.y;
+  f.x = e.clientX; f.y = e.clientY;
+  if (fingers.size === 2 && pinch) {
+    const now = pinchState();
+    tx += now.x - pinch.x; ty += now.y - pinch.y;
+    zoomAt(now.x, now.y, Math.max(1, Math.min(12, zoom * now.d / pinch.d)));
+    pinch = now;
+  } else if (fingers.size === 1 && zoom > 1) { tx += dx; ty += dy; applyZoom(); }
+});
+photo.addEventListener('pointerup', e => {
+  if (!fingers.delete(e.pointerId)) return;
+  pinch = fingers.size === 2 ? pinchState() : null;
+  if (fingers.size) return;
+  if (zoom < 1.05) resetZoom();
+  if (!start || !photoOpen) return;
+  const dx = e.clientX - start.x, dy = e.clientY - start.y;
+  if (Math.hypot(dx, dy) < 12) {
+    if (e.timeStamp - start.t > 400) { lastTap = null; return; }
+    if (lastTap && e.timeStamp - lastTap.t < 350
+        && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
+      lastTap = null;
+      if (zoom > 1) resetZoom(); else zoomAt(e.clientX, e.clientY, fullZoom());
+    } else {
+      lastTap = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+      // 1回だけなら写真をしまう。2回目が来ないと分かるまで待つ
+      if (zoom === 1) { const turn = turnId; tapTimer = setTimeout(() => { if (turn === turnId) hidePhoto(); }, 360); }
+    }
+  } else {
+    lastTap = null;
+    // 右へなぞると前の写真、左へなぞると次の写真
+    if (zoom === 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) movePhoto(dx > 0 ? 1 : -1);
+  }
+});
+for (const name of ['pointercancel', 'lostpointercapture'])    // 触っている間に写真がしまわれたとき
+  photo.addEventListener(name, e => { if (fingers.delete(e.pointerId)) pinch = start = null; });
+photo.addEventListener('dragstart', e => e.preventDefault());
+addEventListener('resize', applyZoom);
+
 function loadPhoto(id, first) {
   const image = new Image();
   image.onload = () => {
     if (id !== photoId) return;
     $('thumb').src = image.src;
-    if (first) { photo.src = image.src; $('last').hidden = false; }   // 開いた直後は、前の写真を勝手に広げない
-    else revealPhoto(image.src);
+    thumbId = id;
+    if (first) { photo.src = image.src; shownId = id; $('last').hidden = false; }   // 開いた直後は、前の写真を勝手に広げない
+    else revealPhoto(id, image.src);
   };
   image.onerror = () => { if (id === photoId) photoId = -1; };   // 次の確認でもう一度読む
   image.src = '/photo?id=' + id;
@@ -494,8 +684,10 @@ async function watchState() {
         { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
       const first = photoId === null;
       state = next;
-      if (next.photo !== photoId) {
-        photoId = next.photo;
+      countEnd = next.countdown === null ? 0 : performance.now() + next.countdown * 1000;
+      const newest = next.photos[0] || 0;
+      if (newest !== photoId) {
+        photoId = newest;
         if (photoId) loadPhoto(photoId, first);
       }
       if (noticeId !== null && next.noticeId !== noticeId) say(next.notice);
@@ -524,17 +716,21 @@ async function watchLive() {
   }
 }
 
+$('timer').onclick = () => { delay = { 0: 3, 3: 10, 10: 0 }[delay]; draw(); };
 shootBtn.onclick = async () => {
   hidePhoto();
+  const cancel = countEnd > 0;
   sending = true; draw();
   try {
-    const res = await fetch('/api/shoot', { method: 'POST', headers: { 'X-Remote': '1' },
+    const res = await fetch(cancel ? '/api/cancel' : '/api/shoot?delay=' + delay, { method: 'POST', headers: { 'X-Remote': '1' },
       signal: AbortSignal.timeout(4000) });
-    if (res.ok) { if (state) state.shooting = true; } else say('今は撮れません');
+    if (cancel) { countEnd = 0; say(res.ok ? '撮影をやめました' : '間に合いませんでした'); }
+    else if (!res.ok) say('今は撮れません');
+    else if (delay) countEnd = performance.now() + delay * 1000;
+    else if (state) state.shooting = true;
   } catch { say('iPhoneに届きませんでした'); }
   sending = false; draw();
 };
-photo.onclick = hidePhoto;
 $('last').onclick = () => photoOpen ? hidePhoto() : openPhoto();
 watchState();
 watchLive();
@@ -550,11 +746,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def _send(self, body: bytes, kind: str, status: int = 200, headers=()):
+    def _send(self, body: bytes, kind: str, status: int = 200, headers=(),
+              cache: str = "no-store"):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         for name, value in headers:
             self.send_header(name, value)
         if stop.is_set():       # 止めた後に、古い接続を残さない
@@ -579,7 +776,10 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/api/state":
             with shared.changed:
                 state = {"connected": shared.connected, "message": shared.message,
-                         "shooting": shared.shooting, "photo": shared.photo_id,
+                         "shooting": shared.shooting,
+                         "photos": [number for number, _ in shared.photos],
+                         "countdown": None if shared.shoot_at is None else
+                         max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
             self._send(json.dumps(state).encode(), "application/json")
         elif url.path == "/api/frame":
@@ -594,8 +794,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_response(204)
                 self.end_headers()
-        elif url.path == "/photo" and shared.photo:
-            self._send(shared.photo, "image/jpeg")
+        elif url.path == "/photo":
+            wanted = parse_qs(url.query).get("id", [""])[0]
+            data = next((d for n, d in shared.photos if str(n) == wanted), b"")
+            # 番号ごとに中身は変わらないので、見返すときに読み直させない
+            self._send(data, "image/jpeg" if data else "text/plain", 200 if data else 404,
+                       cache="private, max-age=86400" if data else "no-store")
         elif url.path in ("/stop", "/stop-old"):
             # photo_receiver.py と同じ約束。止められるのは動いている機器自身だけで、
             # /stop-old は、起動したばかりなら止めない
@@ -615,14 +819,21 @@ class Handler(BaseHTTPRequestHandler):
         if not self._from_local():
             return
         # この見出しは、よそのページからは付けられない（勝手に撮られないため）
-        if self.path != "/api/shoot" or self.headers.get("X-Remote") != "1":
+        url = urlsplit(self.path)
+        delay = parse_qs(url.query).get("delay", ["0"])[0]
+        if (url.path not in ("/api/shoot", "/api/cancel") or self.headers.get("X-Remote") != "1"
+                or delay not in map(str, TIMER_SECONDS)):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
             return
         with shared.changed:
-            ready = shared.connected and not shared.shooting and shared.orders.empty()
-            if ready:
-                shared.orders.put("shoot")
+            if url.path == "/api/cancel":
+                ready = shared.shoot_at is not None
+                shared.shoot_at = None
+            else:
+                ready = shared.connected and not shared.shooting and shared.shoot_at is None
+                if ready:
+                    shared.shoot_at = time.monotonic() + int(delay)
         self._send(b"", "text/plain", 200 if ready else 409)
 
 
