@@ -14,6 +14,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
  10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）
+ 11. シャッタースピード・絞り・ISO感度を変える（/view だけ。カメラのダイヤルも使える）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -71,6 +72,13 @@ KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
+# 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
+GET_DESC, SET_PROP, PROP_MODE = 0x1014, 0x1016, 0x500E
+SETTINGS = {"shutter": 0xD100, "aperture": 0x5007, "iso": 0x500F}
+VALUE_SIZES = {3: 2, 4: 2, 5: 4, 6: 4}      # 値の種類ごとのバイト数
+MODES = {1: "M", 2: "P", 3: "A", 4: "S", 0x8010: "AUTO"}
+FIXED = {"shutter": ("P", "A", "AUTO"), "aperture": ("P", "S", "AUTO"), "iso": ("AUTO",)}   # カメラが決めるモード
+SETTING_SECONDS = 0.4       # 設定を1つ聞き直す間隔（ダイヤルで変えたときに追いかけるため）
 BATTERY_SECONDS = 60        # カメラの電池残量を聞き直す間隔
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 BURST_GAP = 2               # 続けて撮るときの、撮り終えてから次までの秒数
@@ -96,6 +104,9 @@ class Shared:
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.left, self.total = 0, 0    # 残りの回数と、注文された回数
+        self.mode = ""          # 撮影モード（M・S・A・P）。分からなければ空
+        self.settings = {}      # 名前 → {"now": 今の値, "list": 選べる値, "ok": 変えられるか}
+        self.wishes = {}        # ブラウザから頼まれた、名前 → 新しい値
         self.battery = None     # カメラの電池残量（%）。分からなければ None
 
     def set(self, **values):
@@ -163,6 +174,18 @@ class RemoteCamera(Camera):
         except (OSError, ValueError):
             pass
         self.closed = True
+
+    def set_prop(self, prop: int, data: bytes) -> int:
+        """設定を1つ書き込む。call は受け取り専用なので、送る形はここで組み立てる。"""
+        number = self.transaction
+        self.transaction = number + 1
+        send_packet(self.cmd, 6, struct.pack("<IHII", 2, SET_PROP, number, prop))
+        send_packet(self.cmd, 9, struct.pack("<IQ", number, len(data)))
+        send_packet(self.cmd, 12, struct.pack("<I", number) + data)
+        while True:
+            kind, body = read_packet(self.cmd)
+            if kind == 7:
+                return struct.unpack_from("<H", body)[0]
 
     def poll_events(self):
         """お知らせ用の接続に届かない場合に備え、カメラにも直接聞く。"""
@@ -336,10 +359,58 @@ def read_battery(camera: RemoteCamera):
     return value if code == OK and 1 <= value <= 100 else None
 
 
+def read_setting(camera: RemoteCamera, name: str):
+    """設定の今の値と、選べる値を読み直す。"""
+    if name == "mode":
+        code, data = camera.call(GET_PROP, PROP_MODE)
+        if code == OK and data:
+            shared.set(mode=MODES.get(int.from_bytes(data, "little"), ""))
+        return
+    code, data = camera.call(GET_DESC, SETTINGS[name])
+    if code == BUSY:
+        return
+    size = VALUE_SIZES.get(struct.unpack_from("<H", data, 2)[0]) if len(data) >= 5 else None
+    settings = {key: value for key, value in shared.settings.items() if key != name}
+    if code == OK and size and len(data) >= 5 + 2 * size:
+        def value(at):
+            return int.from_bytes(data[at:at + size], "little")
+
+        at, found = 5 + 2 * size, []
+        if len(data) >= at + 3 and data[at] == 2:       # 2は、選べる値を並べた形
+            count = min(struct.unpack_from("<H", data, at + 1)[0], (len(data) - at - 3) // size)
+            found = [value(at + 3 + size * i) for i in range(count)]
+        # 終わり近くの大きな数は、バルブなどの特別な印。撮影が終わらなくなるので選ばせない
+        found = [v for v in dict.fromkeys(found) if 0 < v < (1 << 8 * size) - 16]
+        settings[name] = {"now": value(5 + size), "list": found, "size": size,
+                          "ok": bool(data[4] and found and shared.mode not in FIXED[name])}
+    shared.set(settings=settings)
+
+
+def write_settings(camera: RemoteCamera):
+    """ブラウザから頼まれた設定を、カメラに書き込む。"""
+    with shared.changed:
+        wishes, shared.wishes = shared.wishes, {}
+    for name, value in wishes.items():
+        if name not in shared.settings:     # 頼まれた後に読めなくなった
+            continue
+        data = value.to_bytes(shared.settings[name]["size"], "little")
+        for _ in range(20):         # 書き込み中などは、少し待って頼み直す
+            code = camera.set_prop(SETTINGS[name], data)
+            if code != BUSY:
+                break
+            time.sleep(0.05)
+        if code != OK:
+            shared.set(notice=f"カメラの設定を変えられませんでした（{code_text(code)}）")
+        read_setting(camera, name)
+
+
 def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at = False, 0.0, 0.0
     burst, battery_at = Burst(), 0.0
+    order, setting_at = ["mode", *SETTINGS], 0.0
+    for name in order:
+        read_setting(camera, name)
     try:
         while not stop.is_set():
             began = time.monotonic()
@@ -348,6 +419,12 @@ def work(camera: RemoteCamera):
             if shared.take_order():
                 burst.close()
                 shoot(camera)
+            if shared.wishes:
+                write_settings(camera)
+            elif began >= setting_at and began - shared.watched_at < IDLE_SECONDS:
+                setting_at = began + SETTING_SECONDS
+                read_setting(camera, order[0])
+                order.append(order.pop(0))
             if began >= battery_at:
                 battery_at = began + BATTERY_SECONDS
                 shared.set(battery=read_battery(camera))
@@ -426,7 +503,7 @@ def camera_loop(ip, guid: bytes):
             if shared.shoot_at is not None or shared.left:
                 shared.set(notice="カメラとの接続が切れたため、撮影をやめました")
             shared.set(connected=False, shoot_at=None, left=0, receiving=False,
-                       battery=None)
+                       battery=None, mode="", settings={}, wishes={})
             if camera:
                 camera.close()
                 searching = time.monotonic()
@@ -485,6 +562,22 @@ PAGE = """<!DOCTYPE html>
     display:flex; align-items:center; gap:5px; pointer-events:none; font-variant-numeric:tabular-nums; }
   #battery.low { background:#c3201c; }
   .showing #battery, .watch #battery { display:none; }
+  #settings { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:flex; align-items:center; white-space:nowrap;
+    bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:24px; background:rgba(0,0,0,.6); padding:0 6px; }
+  #settings span { padding:0 4px 0 10px; font-size:14px; font-weight:700; opacity:.75; }
+  #settings button { height:48px; padding:0 11px; border:0; background:none; font-size:16px; font-weight:600;
+    font-variant-numeric:tabular-nums; }
+  #settings button:disabled { opacity:.4; }
+  .showing #settings, .watch #settings { display:none; }
+  /* 選んでいる間も映像の明るさが見えるよう、下に細く出す */
+  #choose { width:100%; max-width:100%; margin:auto 0 0; padding:12px 0 calc(16px + env(safe-area-inset-bottom)); border:0;
+    border-radius:20px 20px 0 0; background:rgba(28,28,30,.94); color:#fff; }
+  #choose::backdrop { background:none; }
+  #choose h2 { margin:0 0 10px; font-size:14px; text-align:center; }
+  #choose div { display:flex; gap:8px; overflow-x:auto; padding:0 calc(50% - 40px); -webkit-overflow-scrolling:touch; }
+  #choose button { flex:none; min-width:76px; height:52px; padding:0 12px; border:0; border-radius:14px; background:#3a3a3c;
+    font-weight:600; font-variant-numeric:tabular-nums; }
+  #choose button.on { background:#ffe11a; color:#201c00; }
   #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
     pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
     font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
@@ -531,13 +624,13 @@ PAGE = """<!DOCTYPE html>
       bottom:calc(24px + env(safe-area-inset-bottom)); }
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
       bottom:calc(36px + env(safe-area-inset-bottom)); }
-    #pager { bottom:calc(128px + env(safe-area-inset-bottom)); }
+    #pager, #settings { bottom:calc(128px + env(safe-area-inset-bottom)); }
     #compare { flex-direction:column; }
   }
   @media (orientation:landscape) and (max-height:500px) {   /* スマホの横向き */
     #tools { flex-direction:row; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
       bottom:calc(30px + env(safe-area-inset-bottom)); }
-    #pager { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
+    #pager, #settings { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
   }
 </style></head><body>
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
@@ -559,6 +652,8 @@ PAGE = """<!DOCTYPE html>
 <div class="pane"><img alt="比べる写真2"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
 <button id="compareEnd">戻る</button>
 </div>
+<div id="settings" hidden><span id="mode"></span><button data-name="shutter"></button><button data-name="aperture"></button><button data-name="iso"></button></div>
+<dialog id="choose" aria-labelledby="chooseTitle"><h2 id="chooseTitle"></h2><div></div></dialog>
 <div id="count" role="timer" hidden></div>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
 <dialog id="delays" aria-labelledby="delaysTitle"><h2 id="delaysTitle">セルフタイマー</h2><div id="delayPick"></div>
@@ -602,6 +697,7 @@ function draw() {
   $('timerText').textContent = shots === 1 ? delayText(delay) : (delay ? delayText(delay) : '') + '×' + shots;
   drawCount();
   drawPager();
+  drawSettings();
 }
 const ordered = () => countEnd > 0 || (!!state && state.left > 0);          // 撮る予定が残っている
 const between = () => !!state && state.left > 0 && state.left < state.total;  // 続けて撮る、1回目と最後の間
@@ -1184,6 +1280,77 @@ function cue() {                    // 撮る時刻が近づいたら、1回だ�
   playNotes(play, left);
 }
 
+// ===== カメラの設定（シャッタースピード・絞り・ISO感度） =====
+const SETTINGS = {
+  shutter: { name: 'シャッタースピード', text: v => {      // 上の16ビットが分子、下が分母
+    if (v >= 0xFFFFFFF0) return v === 0xFFFFFFFF ? 'バルブ' : 'タイム';
+    const above = v >>> 16, below = v & 0xFFFF;
+    return above < below ? '1/' + +(below / above).toFixed(1) : +(above / below).toFixed(1) + '秒';
+  } },
+  aperture: { name: '絞り', text: v => 'F' + +(v / 100).toFixed(1) },
+  iso: { name: 'ISO感度', text: v => 'ISO ' + v },
+};
+let choosing = '';                  // 選んでいる最中の設定
+const wished = {};                  // 頼んだばかりの値。カメラの返事が届くまで、こちらを見せる
+function settingNow(name) {
+  const { now } = state.settings[name], wish = wished[name];
+  if (wish && (wish.value === now || performance.now() > wish.until)) delete wished[name];
+  return wished[name] ? wish.value : now;
+}
+function drawSettings() {
+  const all = state ? state.settings : {};
+  $('settings').hidden = !Object.keys(all).length;
+  $('mode').textContent = state ? state.mode : '';
+  $('mode').hidden = !$('mode').textContent;
+  for (const button of $('settings').querySelectorAll('button')) {
+    const name = button.dataset.name;
+    button.hidden = !all[name];
+    if (!all[name]) continue;
+    button.textContent = SETTINGS[name].text(settingNow(name));
+    button.setAttribute('aria-label', SETTINGS[name].name + ' ' + button.textContent);
+    button.disabled = !all[name].ok;
+  }
+  if (!choosing) return;
+  if (!all[choosing] || !all[choosing].ok) { $('choose').close(); return; }     // 切れた、モードが変わった
+  const box = $('choose').querySelector('div'), list = all[choosing].list, now = settingNow(choosing);
+  const first = box.dataset.list !== choosing + list;
+  if (first) {
+    box.dataset.list = choosing + list;
+    box.replaceChildren(...list.map(value => {
+      const button = document.createElement('button');
+      button.textContent = SETTINGS[choosing].text(value);
+      button.value = value;
+      button.onclick = () => setValue(choosing, value);
+      return button;
+    }));
+  }
+  for (const button of box.children) {
+    const on = +button.value === now;
+    if (on && (first || !button.classList.contains('on')))      // 今の値を真ん中に出す
+      box.scrollTo({ left: button.offsetLeft - (box.clientWidth - button.offsetWidth) / 2, behavior: first ? 'auto' : 'smooth' });
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-pressed', on);
+  }
+}
+async function setValue(name, value) {
+  wished[name] = { value, until: performance.now() + 3000 };
+  drawSettings();
+  try {
+    const res = await fetch('/api/set?name=' + name + '&value=' + value,
+      { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw 0;
+  } catch { delete wished[name]; say('設定を変えられませんでした'); }
+}
+for (const button of $('settings').querySelectorAll('button')) button.onclick = () => {
+  choosing = button.dataset.name;
+  $('chooseTitle').textContent = SETTINGS[choosing].name;
+  $('choose').querySelector('div').dataset.list = '';
+  $('choose').showModal();
+  drawSettings();
+};
+$('choose').onclick = e => { if (e.target === $('choose') && e.offsetY < 0) $('choose').close(); };   // 映像の方を押したら閉じる
+$('choose').onclose = () => { choosing = ''; };
+
 // ===== 撮り方を選ぶ画面 =====
 function choices(box, list, now, pick) {        // list: [値, 文字, 小さい説明]
   for (const [value, text, note] of list) {
@@ -1283,6 +1450,7 @@ class Handler(BaseHTTPRequestHandler):
                          "shooting": shared.shooting,
                          "photos": [number for number, _ in shared.photos],
                          "battery": shared.battery,
+                         "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
@@ -1330,14 +1498,20 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
-        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like") or self.headers.get("X-Remote") != "1"
+        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS)):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
             return
         with shared.changed:
-            if url.path == "/api/cancel":
+            if url.path == "/api/set":
+                name, value = (query.get(key, [""])[0] for key in ("name", "value"))
+                setting = shared.settings.get(name, {"ok": False})
+                ready = setting["ok"] and value in map(str, setting["list"])
+                if ready:
+                    shared.wishes[name] = int(value)
+            elif url.path == "/api/cancel":
                 ready = shared.shoot_at is not None or shared.left > 0
                 shared.shoot_at, shared.left = None, 0
             elif url.path == "/api/like":
