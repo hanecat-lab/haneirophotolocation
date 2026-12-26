@@ -40,6 +40,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 
 import argparse
 import json
+import math
 import os
 import queue
 import struct
@@ -50,7 +51,7 @@ from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
 from camera_check import (
-    BUSY, CAPTURE, CLOSE_SESSION, END_LIVE, GET_PROP, LIVE_IMAGE, OK, OPEN_SESSION,
+    BUSY, CAPTURE, CLOSE_SESSION, DEVICE_READY, END_LIVE, GET_PROP, LIVE_IMAGE, OK, OPEN_SESSION,
     PROP_BATTERY, START_LIVE, Camera, InitRefused, candidates, code_text, load_state,
     read_packet, send_packet, try_connect, wait_ready)
 from photo_receiver import (
@@ -80,6 +81,9 @@ MODES = {1: "M", 2: "P", 3: "A", 4: "S", 0x8010: "AUTO"}
 FIXED = {"shutter": ("P", "A", "AUTO"), "aperture": ("P", "S", "AUTO"), "iso": ("AUTO",)}   # カメラが決めるモード
 SETTING_SECONDS = 0.4       # 設定を1つ聞き直す間隔（ダイヤルで変えたときに追いかけるため）
 BATTERY_SECONDS = 60        # カメラの電池残量を聞き直す間隔
+LONG_SECONDS = 2            # これ以上の露光は、残り時間を画面に出す
+SHOT_SECONDS = 2 * 900 + 120    # 撮り終わるのを待つ長さ。一番長い露光（15分）と、同じだけかかるノイズ低減の分
+WORKING = (BUSY, 0xA200, 0xA201, 0xA202)    # カメラが撮影中・処理中のときの返事
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 BURST_GAP = 2               # 続けて撮るときの、撮り終えてから次までの秒数
 
@@ -103,6 +107,7 @@ class Shared:
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
+        self.exposure = None    # 長い露光の (始めた時刻, 秒数)。していなければ None
         self.left, self.total = 0, 0    # 残りの回数と、注文された回数
         self.mode = ""          # 撮影モード（M・S・A・P）。分からなければ空
         self.settings = {}      # 名前 → {"now": 今の値, "list": 選べる値, "ok": 変えられるか}
@@ -199,21 +204,53 @@ class RemoteCamera(Camera):
                 self.object_added(handle)
 
 
+def exposure_seconds() -> float:
+    """今のシャッタースピードで、実際に露光する秒数。バルブなどや、分からないときは 0。"""
+    value = shared.settings.get("shutter", {}).get("now", 0)
+    above, below = value >> 16, value & 0xFFFF
+    if not above or not below or value >= 0xFFFFFFF0:
+        return 0
+    seconds = above / below
+    # 1〜30秒は、表示より少し違う長さで撮られる（15秒は16秒、30秒は32秒）
+    return 2 ** (round(3 * math.log2(seconds)) / 3) if 1 < seconds <= 30 else seconds
+
+
+def wait_shot(camera: RemoteCamera, limit: float, pause: float) -> int:
+    """撮り終わるまで待ち、結果の番号を返す。"""
+    end = time.monotonic() + limit
+    while True:
+        code, _ = camera.call(DEVICE_READY)
+        if code not in WORKING or time.monotonic() > end or stop.is_set():
+            return code
+        if camera.closed:
+            raise ConnectionError("カメラが接続を切った")
+        stop.wait(pause)
+
+
 def shoot(camera: RemoteCamera):
     go_on = False
+    seconds = exposure_seconds()
+    long = seconds >= LONG_SECONDS and shared.mode in ("M", "S")
+    bulb = shared.settings.get("shutter", {}).get("now", 0) >= 0xFFFFFFF0
+    normal = camera.cmd.gettimeout() if long else None
     try:
+        if long:        # 露光が終わるまで返事をしないカメラでも、切れたと間違えないように待つ
+            camera.cmd.settimeout(normal + 2 * seconds)
+            shared.set(exposure=(time.monotonic(), seconds))
         code, _ = camera.call(CAPTURE, AF_THEN_SHOOT, 0)    # カードに保存
         if code == OK:
-            code = wait_ready(camera, 60)       # 長時間露光の間も待つ
+            code = wait_shot(camera, 60 if bulb else SHOT_SECONDS, 0.25 if long else 0.05)
         if code == OUT_OF_FOCUS:
             shared.set(notice="ピントが合わず、撮れませんでした")
         elif code != OK:
             shared.set(notice=f"撮れませんでした（{code_text(code)}）")
         go_on = code in (OK, OUT_OF_FOCUS)      # カードがいっぱいなどのときは、続きもやめる
     finally:
+        if long:
+            camera.cmd.settimeout(normal)
         with shared.changed:
             more = go_on and shared.left > 0
-            shared.set(shooting=False, left=shared.left if more else 0,
+            shared.set(shooting=False, exposure=None, left=shared.left if more else 0,
                        shoot_at=time.monotonic() + BURST_GAP if more else None)
 
 
@@ -677,6 +714,11 @@ function draw() {
   if (!lost && Date.now() < noticeUntil) text = notice;
   if (!lost && state.shooting) text = '撮影中';
   if (!lost && between()) text = '撮影中（あと' + state.left + '回）';
+  if (!lost && state.exposure != null) {
+    const left = Math.ceil(state.exposure);
+    text = (left ? '露光中 あと' + (left < 60 ? left + '秒' : clock(left)) : 'カメラが処理中です')
+      + (state.left ? '（残り' + state.left + '回）' : '');
+  }
   statusBox.textContent = text;
   statusBox.hidden = !text;
   const battery = lost ? null : state.battery;
@@ -701,12 +743,13 @@ function draw() {
 }
 const ordered = () => countEnd > 0 || (!!state && state.left > 0);          // 撮る予定が残っている
 const between = () => !!state && state.left > 0 && state.left < state.total;  // 続けて撮る、1回目と最後の間
+const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
 function drawCount() {
   const left = Math.ceil((countEnd - performance.now()) / 1000);
   $('count').hidden = !countEnd || left <= 0 || between();
   $('count').classList.toggle('long', left > 10);
-  if (left > 0) $('count').textContent = left < 60 ? left : Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+  if (left > 0) $('count').textContent = left < 60 ? left : clock(left);
 }
 setInterval(() => { if (countEnd) { drawCount(); cue(); } }, 100);
 function say(text) { notice = text; noticeUntil = Date.now() + 4000; draw(); }
@@ -1308,7 +1351,7 @@ function drawSettings() {
     if (!all[name]) continue;
     button.textContent = SETTINGS[name].text(settingNow(name));
     button.setAttribute('aria-label', SETTINGS[name].name + ' ' + button.textContent);
-    button.disabled = !all[name].ok;
+    button.disabled = !all[name].ok || state.exposure != null;
   }
   if (!choosing) return;
   if (!all[choosing] || !all[choosing].ok) { $('choose').close(); return; }     // 切れた、モードが変わった
@@ -1448,6 +1491,8 @@ class Handler(BaseHTTPRequestHandler):
             with shared.changed:
                 state = {"connected": shared.connected, "message": shared.message,
                          "shooting": shared.shooting,
+                         "exposure": None if shared.exposure is None else
+                         max(0, sum(shared.exposure) - time.monotonic()),     # 露光の残り秒数
                          "photos": [number for number, _ in shared.photos],
                          "battery": shared.battery,
                          "mode": shared.mode, "settings": shared.settings,
