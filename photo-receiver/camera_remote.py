@@ -40,6 +40,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 を開く。撮影中は a-Shell を前面に出したままにする。
 起動すると、iPhoneでも a-Shell の中のブラウザで同じ画面が開く（a-Shellが前面のままなので止まらない）。
 開かせたくないときは --no-open を付ける。
+写真中継の「撮影に戻る」は、押した時刻を --resume に付けて起動する。前のリモコンが動いたままだと、
+この起動は順番待ちになり、止めた後に動き出してしまう。押してから時間がたっていれば、何もせずに終わる。
 人に渡す機器では http://172.20.10.1:8765/watch を開く。シャッターのない、見る専用の画面になる。
 
 写真中継（photo_receiver.py）と同じ住所を使う。a-Shellでは同時に1つしか
@@ -126,6 +128,7 @@ TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト
 TEST_ROW_SECONDS = 60       # 電池と映像の速さを残す間隔（細かく書くと、それ自体が電池を使う）
 TEST_PAUSE_SECONDS = 10     # 1秒ごとの見回りがこれ以上空いたら、リモコンが止まっていたとみなす
 TEST_RESUME_SECONDS = 3600  # 途中で落ちても、この間に起動し直せばテストを続ける
+RESUME_SECONDS = 20         # 「撮影に戻る」を押してからこれより遅れて始まったら、順番待ちだった古い起動とみなす
 BURST_GAP = 2               # 続けて撮るときの、撮り終えてから次までの秒数
 
 stop = threading.Event()
@@ -2678,7 +2681,11 @@ def main():
     parser.add_argument("--ip", help="カメラの住所（分かっているとき）")
     parser.add_argument("--port", type=int, default=HTTP_PORT)
     parser.add_argument("--no-open", action="store_true", help="このiPhoneでは画面を開かない")
+    parser.add_argument("--resume", type=float, help="「撮影に戻る」を押した時刻（1970年からの秒数）")
     args = parser.parse_args()
+    if args.resume is not None and abs(time.time() - args.resume) > RESUME_SECONDS:
+        print("リモコンは動いていたので、もう一度は起動しません")
+        return
     state = load_state()
     if not state["paired"]:
         print("先に camera_check.py でペア設定を済ませてください")
@@ -2695,7 +2702,7 @@ def main():
     threading.Thread(target=test_log.run, daemon=True).start()
     if not args.no_open:        # 待ち受けが始まってから、a-Shellの中のブラウザで開く
         opener = threading.Timer(
-            3, os.system, [f"internalbrowser http://127.0.0.1:{args.port}/view"])
+            3 if args.resume is None else 1, os.system, [f"internalbrowser http://127.0.0.1:{args.port}/view"])
         opener.daemon = True
         opener.start()
     try:
