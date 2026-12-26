@@ -81,6 +81,8 @@ LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち
 # 映像1コマごとに付く情報の、カメラの向きの場所と、値ごとの映像を時計回りに回す角度
 # （Z5IIで確かめた。0は横、1は縦でボタンが上、2は縦でボタンが下）
 HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
+# 同じく、傾きの角度の場所。65536で1度。横で0度、左へ傾けると増え、縦でボタンが上なら90度、下なら270度
+ANGLE_AT = 52
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
 # 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
 GET_DESC, SET_PROP, PROP_MODE = 0x1014, 0x1016, 0x500E
@@ -121,6 +123,7 @@ class Shared:
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.look = LOOKS[0]    # カウントダウンの動き。押した端末で選んだものを、全部の画面に出す
         self.turn = 0           # カメラを縦に構えたときに、映像を回す角度
+        self.angle = None       # カメラを左へ傾けた角度（右は負）。分からなければ None
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.exposure = None    # 長い露光の (始めた時刻, 秒数)。していなければ None
         self.left, self.total = 0, 0    # 残りの回数と、注文された回数
@@ -649,6 +652,14 @@ def write_settings(camera: RemoteCamera):
         read_setting(camera, name)
 
 
+def read_angle(head: bytes):
+    raw = int.from_bytes(head[ANGLE_AT:ANGLE_AT + 4], "big", signed=True) if len(head) >= ANGLE_AT + 4 else -1
+    angle = raw / 65536
+    if not 0 <= angle <= 360:       # 真上や真下に向けると、角度の代わりに -1 が届く
+        return None
+    return angle - 360 if angle > 180 else angle
+
+
 def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at = False, 0.0, 0.0
@@ -706,6 +717,7 @@ def work(camera: RemoteCamera):
                 if code == OK and start >= 0:
                     if start > HELD_AT:         # 知らない値なら、直前の向きのまま
                         shared.turn = HELD.get(data[HELD_AT], shared.turn)
+                    shared.angle = read_angle(data[:start])
                     if data[start:] != shared.frame:
                         shared.set(frame=data[start:], frame_id=shared.frame_id + 1)
                 elif code != BUSY:      # 再生画面を開いたときなど、映像が止まった
@@ -772,15 +784,12 @@ PAGE = """<!DOCTYPE html>
   #live,#photo { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
   #ghost { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; z-index:1;
     opacity:.45; pointer-events:none; image-orientation:none; }   /* 映像は縦位置でも回らないので、写真も回さない */
-  .mirror #live, .mirror #ghost { transform:scaleX(-1); }
-  /* 縦に構えたとき。縦横を入れ替えた箱を、画面の真ん中で回す */
-  .turned #live, .turned #ghost { width:100dvh; height:100dvw; inset:calc(50% - 50dvw) auto auto calc(50% - 50dvh);
-    transform:rotate(var(--turn)); }
+  #live, #ghost { transform:var(--turn,none); }
   /* 縦のまま。画面全体を横長の箱にして、時計回りに回す。小さい画面（dialog）は箱の外に出るので、別に回す */
   .spin #ui { position:fixed; left:0; top:0; width:100dvh; height:100dvw; transform-origin:0 0; transform:translateX(100dvw) rotate(90deg); }
   .spin.flip #ui { transform:translateY(100dvh) rotate(-90deg); }
   body:not(.spin) #flipBtn { display:none; }
-  .turned.mirror #live, .turned.mirror #ghost { transform:scaleX(-1) rotate(var(--turn)); }
+  .mirror #live, .mirror #ghost { transform:scaleX(-1) var(--turn,scale(1)); }
   #photo { z-index:2; touch-action:none; -webkit-touch-callout:none; -webkit-user-drag:none; }
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   [hidden] { display:none !important; }
@@ -1574,17 +1583,30 @@ $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle
 // 横のまま: 回さない。縦のまま: カメラが横のときは、画面全体を回して縦画面いっぱいに出す（端末が縦に固定されているとき用）
 const HOLDS = { auto: '自動回転', wide: '横のまま', tall: '縦のまま' };
 const tallMedia = $('tallCss').media, flatMedia = $('flatCss').media;
-let cameraTurn = 0, turned = 0, hold = 'auto';
+let cameraTurn = 0, cameraAngle = null, turned = 0, hold = 'auto';     // turned: 今、映像を時計回りに回している角度
 try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); flip = localStorage.getItem('remoteFlip') === '1'; } catch {}
 document.body.classList.toggle('flip', flip);
 function drawTurn() {
-  const turn = hold === 'wide' ? 0 : cameraTurn, whole = hold === 'tall' && !cameraTurn && innerHeight > innerWidth;
-  if (turn !== turned) {
-    turned = turn;
-    document.body.style.setProperty('--turn', turn + 'deg');
-    document.body.classList.toggle('turned', turn > 0);
-  }
-  if (whole === spin) return;
+  const whole = hold === 'tall' && !cameraTurn && innerHeight > innerWidth;
+  const goal = goalTurn(), rest = goal - turned;
+  turned = calm.matches || Math.abs(rest) < .5 ? goal : turned + rest * .4;      // 1コマごとに近づける
+  if (whole !== spin) { turned = goal; changeSpin(whole); }
+  // 回した四角が画面に収まる大きさにする
+  const fit = Math.min(viewW() / live.width, viewH() / live.height), w = live.width * fit, h = live.height * fit;
+  const c = Math.abs(Math.cos(turned * Math.PI / 180)), n = Math.abs(Math.sin(turned * Math.PI / 180));
+  const size = Math.min(viewW() / (w * c + h * n), viewH() / (w * n + h * c));
+  document.body.style.setProperty('--turn', turned ? `rotate(${turned.toFixed(2)}deg) scale(${size.toFixed(4)})` : 'scale(1)');
+}
+// 枠が動かないままだと、カメラを左へ傾けたとき景色が右へ回って見える。途中の角度でも、枠をカメラと同じ方へ回す
+// 15度までと75度からは動かさない（手で持ったときの小さな傾きで、枠が揺れないように）
+function goalTurn() {
+  if (hold === 'wide') return 0;
+  const held = cameraTurn > 180 ? cameraTurn - 360 : cameraTurn;
+  if (hold === 'tall' || calm.matches || cameraAngle === null || Math.abs(cameraAngle) > 135) return held;
+  const k = unit((Math.abs(cameraAngle) - 15) / 60);
+  return -Math.sign(cameraAngle) * 90 * k * k * (3 - 2 * k);
+}
+function changeSpin(whole) {
   spin = whole;
   document.body.classList.toggle('spin', spin);
   $('tallCss').media = spin ? 'not all' : tallMedia;          // 並べ方も、横向きの画面のものを使う
@@ -1678,6 +1700,7 @@ async function watchLive() {
           live.height = image.naturalHeight;
         }
         cameraTurn = +res.headers.get('X-Turn');
+        cameraAngle = res.headers.get('X-Angle') ? +res.headers.get('X-Angle') : null;
         drawTurn();
         live.getContext('2d').drawImage(image, 0, 0);
         live.hidden = false;
@@ -2024,9 +2047,10 @@ class Handler(BaseHTTPRequestHandler):
             with shared.changed:
                 fresh = shared.changed.wait_for(
                     lambda: shared.frame and str(shared.frame_id) != after, 1)
-                frame, number, turn = shared.frame, shared.frame_id, shared.turn
+                frame, number, turn, angle = shared.frame, shared.frame_id, shared.turn, shared.angle
             if fresh:
-                self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn))])
+                self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn)),
+                                                         ("X-Angle", "" if angle is None else f"{angle:.1f}")])
             else:
                 self.send_response(204)
                 self.end_headers()
