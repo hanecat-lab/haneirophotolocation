@@ -338,6 +338,7 @@ PAGE = """<!DOCTYPE html>
     -webkit-user-select:none; user-select:none; touch-action:manipulation; }
   #live,#photo { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; background:#000; }
   #photo { z-index:2; }
+  #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   [hidden] { display:none !important; }
   #status { position:fixed; z-index:4; left:50%; top:calc(16px + env(safe-area-inset-top));
     transform:translateX(-50%); max-width:90%; padding:8px 18px; border-radius:20px;
@@ -361,6 +362,7 @@ PAGE = """<!DOCTYPE html>
 </style></head><body>
 <img id="live" alt="カメラの映像" hidden>
 <img id="photo" alt="撮った写真" hidden>
+<svg id="shutter" aria-hidden="true" hidden></svg>
 <div id="status" role="status">つないでいます</div>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
@@ -383,20 +385,103 @@ function draw() {
 }
 function say(text) { notice = text; noticeUntil = Date.now() + 4000; draw(); }
 
-function showPhoto(auto) {
-  clearTimeout(hideTimer);
-  photo.hidden = false;
-  if (auto) hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
+// ===== 絞り（形は photo_receiver.py の表示画面と同じ） =====
+// 8枚の羽の真ん中に八角形の穴が開く。d は真ん中から穴の辺までの長さ、R は羽の外側の半径
+const ease = k => k < .5 ? 2 * k * k : 1 - 2 * (1 - k) * (1 - k);
+const shutter = $('shutter');
+function drawIris(open) {           // open: 0で閉じきり、1で全開
+  const w = innerWidth, h = innerHeight, R = Math.hypot(w, h) * .56, d = R * open;
+  if (!shutter.firstChild) shutter.innerHTML = '<g><path fill="#071a30" fill-rule="evenodd"/>'
+    + [...Array(8)].map((_, i) => `<path transform="rotate(${i * 45})" stroke="#fff" stroke-width="2"/>`).join('') + '</g>';
+  shutter.firstChild.setAttribute('transform', `translate(${w / 2} ${h / 2})`);
+  const [blades, ...seams] = shutter.firstChild.children;
+  const half = d * Math.tan(Math.PI / 8), v = d / Math.cos(Math.PI / 8);
+  const hole = [...Array(8)].map((_, i) => {
+    const a = (i + .5) * Math.PI / 4;
+    return (v * Math.cos(a)).toFixed(2) + ' ' + (v * Math.sin(a)).toFixed(2);
+  }).join('L');
+  blades.setAttribute('d', `M${R} 0A${R} ${R} 0 1 1 ${-R} 0A${R} ${R} 0 1 1 ${R} 0ZM${hole}Z`);
+  const end = Math.sqrt(Math.max(0, R * R - d * d));
+  seams.forEach(x => x.setAttribute('d', end > half ? `M${half.toFixed(2)} ${(-d).toFixed(2)}H${end.toFixed(2)}` : ''));
 }
-function hidePhoto() { clearTimeout(hideTimer); photo.hidden = true; }
+// 絞りを動かす。画面の更新が止まる端末でも先へ進むよう、終わりは時計で決める
+async function moveIris(from, to, ms, turn) {
+  const began = performance.now();
+  shutter.toggleAttribute('hidden', false);
+  (function tick() {
+    const k = Math.min(1, (performance.now() - began) / ms);
+    if (turn !== turnId || k >= 1) return;
+    drawIris(from + (to - from) * ease(k));
+    requestAnimationFrame(tick);
+  })();
+  await wait(ms);
+  if (turn === turnId) drawIris(to);
+}
+
+// ===== 写真を見せる・しまう =====
+let turnId = 0, photoOpen = false, motion = null;   // turnId: 新しい動きが始まったら、前の動きをやめる
+
+// 左下の小さな写真と、全画面との間を行き来する動き
+function flyPhoto(opening) {
+  const box = $('last').getBoundingClientRect(), w = innerWidth, h = innerHeight;
+  const size = Math.min(w / photo.naturalWidth, h / photo.naturalHeight);
+  const scale = box.width / (Math.min(photo.naturalWidth, photo.naturalHeight) * size);
+  const small = { transform: `translate(${box.x + box.width / 2 - w / 2}px,${box.y + box.height / 2 - h / 2}px) scale(${scale})`,
+    opacity: .3, background: 'transparent' };
+  const full = { transform: 'none', opacity: 1, background: 'transparent' };
+  motion = photo.animate(opening ? [small, full] : [full, small],
+    { duration: 350, easing: 'cubic-bezier(.3,0,.2,1)', fill: 'forwards' });
+}
+function reset() {                  // 途中の動きを片づけ、新しい番号を返す
+  clearTimeout(hideTimer);
+  if (motion) { motion.cancel(); motion = null; }
+  shutter.toggleAttribute('hidden', true);
+  return ++turnId;
+}
+
+// 撮った写真が届いたとき：映像の上で絞りを閉じ、裏で写真に替えてから開く
+async function revealPhoto(src) {
+  const turn = reset();
+  await moveIris(1, 0, 180, turn);
+  if (turn !== turnId) return;
+  photo.src = src;
+  photo.hidden = false;
+  photoOpen = true;
+  // 大きい写真は描く準備に時間がかかるので、整ってから開く（長くても0.8秒で開く）
+  await Promise.race([photo.decode().catch(() => {}), wait(800)]);
+  if (turn !== turnId) return;
+  $('last').hidden = false;
+  await moveIris(0, 1, 500, turn);
+  if (turn !== turnId) return;
+  shutter.toggleAttribute('hidden', true);
+  hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
+}
+async function openPhoto() {        // 小さな写真を押したとき
+  const turn = reset();
+  photo.hidden = false;
+  photoOpen = true;
+  flyPhoto(true);
+  await wait(350);
+  if (turn === turnId) reset();
+}
+async function hidePhoto() {        // 小さな写真へ縮んで戻る
+  const turn = reset();
+  if (!photoOpen) { photo.hidden = true; return; }
+  photoOpen = false;
+  flyPhoto(false);
+  await wait(350);
+  if (turn !== turnId) return;
+  photo.hidden = true;
+  reset();
+}
 
 function loadPhoto(id, first) {
   const image = new Image();
   image.onload = () => {
     if (id !== photoId) return;
-    photo.src = $('thumb').src = image.src;
-    $('last').hidden = false;
-    if (!first) showPhoto(true);    // 開いた直後は、前の写真を勝手に広げない
+    $('thumb').src = image.src;
+    if (first) { photo.src = image.src; $('last').hidden = false; }   // 開いた直後は、前の写真を勝手に広げない
+    else revealPhoto(image.src);
   };
   image.onerror = () => { if (id === photoId) photoId = -1; };   // 次の確認でもう一度読む
   image.src = '/photo?id=' + id;
@@ -423,7 +508,7 @@ async function watchState() {
 
 async function watchLive() {
   for (;;) {
-    if (!photo.hidden || document.hidden) { await wait(100); continue; }
+    if (photoOpen || document.hidden) { await wait(100); continue; }
     try {
       const res = await fetch('/api/frame?after=' + frameId,
         { cache: 'no-store', signal: AbortSignal.timeout(4000) });
@@ -450,7 +535,7 @@ shootBtn.onclick = async () => {
   sending = false; draw();
 };
 photo.onclick = hidePhoto;
-$('last').onclick = () => photo.hidden ? showPhoto(false) : hidePhoto();
+$('last').onclick = () => photoOpen ? hidePhoto() : openPhoto();
 watchState();
 watchLive();
 </script></body></html>
