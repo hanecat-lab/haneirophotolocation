@@ -22,6 +22,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  13. ピント枠を映像に出す。映像を押すと、そこへ枠を動かしてピントを合わせる（合うと緑になる）。
      「拡大」で枠のまわりを大きくする（3倍・6倍・24倍。6倍で、カメラの1画素がそのまま見える）。拡大中は、なぞると
      見る場所が動く。撮るときは自動で全体に戻る（操作は /view だけ。拡大した映像は全部の画面に出る）
+     長く押すと、ピントを合わせてから6倍にする。拡大中は「手前」「奥」でピントを少しずつ動かせる。
+     合わせたピントは固定され、撮るときに合わせ直さない（撮り終わるか、解除すると元に戻る）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -74,8 +76,8 @@ GET_STORAGES, GET_OBJECT, LARGE_THUMB, GET_EVENT = 0x1004, 0x1009, 0x90C4, 0x90C
 OBJECT_SIZE, READ_PART, LIST_OBJECTS = 0x9421, 0x9431, 0x9434
 READ_CHUNK = 1024 * 1024
 EVENT_OBJECT_ADDED = 0x4002
-AF_THEN_SHOOT = 0xFFFFFFFE
-OUT_OF_FOCUS = 0xA002
+AF_THEN_SHOOT, SHOOT_AS_IS = 0xFFFFFFFE, 0xFFFFFFFF      # ピントを合わせてから撮る、今のピントのまま撮る
+OUT_OF_FOCUS, LENS_END, STEP_SMALL = 0xA002, 0xA00C, 0xA00E
 
 FRAME_SECONDS = 1 / 30      # これより速く受け取っても見た目は変わらず、電池だけ減る
 SLOW_SECONDS = 0.2          # なめらかな映像が要らない間（長いタイマーの待ち時間、写真を見ている間）の、映像の間隔
@@ -91,7 +93,10 @@ HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
 ANGLE_AT = 52
 # 同じく、ピントの情報の場所。12番目から2バイトずつ、全体の幅・高さ、見えている範囲の幅・高さ・中心、枠の幅・高さ・位置
 VIEW_AT, FOCUSED_AT = 12, 48        # 48番目は、ピントが合うと2
-AF_DRIVE, MOVE_FRAME = 0x90C1, 0x9205
+AF_DRIVE, MOVE_FRAME, MOVE_LENS = 0x90C1, 0x9205, 0x9204
+NEARER, FARTHER = 1, 2      # MOVE_LENS の向き
+LENS_MOST = 3000            # 一度に動かすピントの量の上限
+FRAME_SLIP = 100            # 枠がこれより動いたら、カメラ側で動かしたとみなす（画素）
 PROP_ZOOM, PROP_LIVE_SIZE = 0xD1BD, 0xD1AC
 ZOOMS = (0, 2048, 1024, 256)    # 拡大したときに見える幅（画素）。0は全体。映像の幅は1024なので、1024で等倍。256が最大
 LIVE_NORMAL, LIVE_LARGE = 2, 3      # 映像の幅は640と1024。大きい方は電池と通信を使うので、拡大中だけ
@@ -139,7 +144,12 @@ class Shared:
         self.held = None        # カメラが送ってきた向きの値そのまま（調査用）
         self.angle = None       # カメラを左へ傾けた角度（右は負）。分からなければ None
         self.view = ""          # 見えている範囲とピント枠（VIEW_AT の10個と、合っていれば1）
-        self.aim = None         # ブラウザから頼まれた、枠を動かす先 (横, 縦, ピントも合わせるか)
+        self.aim = None         # ブラウザから頼まれた、枠を動かす先 (横, 縦, ピントも合わせるか, 合わせた後の拡大か None)
+        self.nudge = 0          # 頼まれた、ピントを動かす量（手前は負）
+        self.locked = False     # ピントを固定しているか（撮るときに合わせ直さない）
+        self.green = False      # 今の枠の場所でピントが合ったか（拡大するとカメラの情報が消えるので覚えておく）
+        self.lock_at = None     # 固定したときの枠の場所。まだ読めていなければ None
+        self.live_size = None   # カメラに伝えた映像の大きさ。まだ伝えていなければ None
         self.zoom_wish, self.zoomed = None, 0   # 頼まれた拡大と、今こちらで拡大している値
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.exposure = None    # 長い露光の (始めた時刻, 秒数)。していなければ None
@@ -462,7 +472,7 @@ def shoot(camera: RemoteCamera):
         if long:        # 露光が終わるまで返事をしないカメラでも、切れたと間違えないように待つ
             camera.cmd.settimeout(normal + 2 * seconds)
             shared.set(exposure=(time.monotonic(), seconds))
-        code, _ = camera.call(CAPTURE, AF_THEN_SHOOT, 0)    # カードに保存
+        code, _ = camera.call(CAPTURE, SHOOT_AS_IS if shared.locked else AF_THEN_SHOOT, 0)    # カードに保存
         if code == OK:
             code = wait_shot(camera, 60 if bulb else SHOT_SECONDS, 0.25 if long else 0.05)
         if code == OUT_OF_FOCUS:
@@ -478,6 +488,8 @@ def shoot(camera: RemoteCamera):
             camera.cmd.settimeout(normal)
         with shared.changed:
             more = go_on and shared.left > 0
+            if not more:
+                lock_focus(False)
             shared.set(shooting=False, exposure=None, left=shared.left if more else 0,
                        shoot_at=time.monotonic() + BURST_GAP if more else None)
 
@@ -674,7 +686,11 @@ def write_zoom(camera: RemoteCamera):
     with shared.changed:
         zoom, shared.zoom_wish = shared.zoom_wish, None
     size = LIVE_LARGE if zoom else LIVE_NORMAL
-    for prop, data in ((PROP_LIVE_SIZE, bytes([size])), (PROP_ZOOM, zoom.to_bytes(2, "little"))):
+    writes = [(PROP_ZOOM, zoom.to_bytes(2, "little"))]
+    if size != shared.live_size:        # 同じ大きさでも伝え直すと、一瞬だけ全体の映像に戻る
+        writes.insert(0, (PROP_LIVE_SIZE, bytes([size])))
+        shared.live_size = size
+    for prop, data in writes:
         for _ in range(20):
             code = camera.set_prop(prop, data)
             if code != BUSY:
@@ -688,10 +704,15 @@ def write_zoom(camera: RemoteCamera):
         wait_ready(camera, 2)
 
 
-def move_frame(camera: RemoteCamera) -> bool:
-    """頼まれた場所へピント枠を動かす。ピントを合わせ始めたら True。"""
-    with shared.changed:
-        (x, y, focus), shared.aim = shared.aim, None
+def lock_focus(on: bool, green: bool = False):
+    shared.locked, shared.green, shared.lock_at = on, on and green, None
+
+
+def move_frame(camera: RemoteCamera, x: int, y: int, focus: bool) -> bool:
+    """ピント枠を動かす。ピントを合わせ始めたら True。"""
+    shared.green, shared.lock_at = False, None      # 見る場所を動かすだけなら、固定は続ける
+    if focus:
+        shared.locked = False
     code, _ = camera.call(MOVE_FRAME, x, y)
     if code in (OK, BUSY):
         code = wait_ready(camera, 2)
@@ -706,8 +727,43 @@ def move_frame(camera: RemoteCamera) -> bool:
     return focus
 
 
+def move_lens(camera: RemoteCamera) -> bool:
+    """頼まれた分だけピントを動かす。動き始めたら True。"""
+    with shared.changed:
+        by, shared.nudge = shared.nudge, 0
+    if not by:
+        return False
+    code, _ = camera.call(MOVE_LENS, NEARER if by < 0 else FARTHER, min(abs(by), LENS_MOST))
+    if code in (OK, *WORKING):
+        return True
+    tell_lens(code)
+    return False
+
+
+def tell_lens(code: int):
+    if code == OK:
+        lock_focus(True)        # 手で合わせたピントを、撮るときに動かさない
+    else:
+        shared.set(notice={LENS_END: "ピントはこれ以上動かせません", STEP_SMALL: "動かす量が小さすぎます。« » を使ってください"}.get(
+            code, f"ピントを動かせませんでした（{code_text(code)}）"))
+
+
+def watch_frame(view: str):
+    """固定した後にカメラ側で枠を動かしたら、合わせ直すつもりとみなして固定を解く。"""
+    words = [int(v) for v in view.split(",") if v]
+    if not shared.locked or len(words) < 10 or not words[6]:       # 拡大中は枠の場所が読めない
+        return
+    now = words[8], words[9]
+    if shared.lock_at is None:
+        shared.lock_at = now
+    elif max(abs(a - b) for a, b in zip(now, shared.lock_at)) > FRAME_SLIP:
+        lock_focus(False)
+
+
 def tell_focus(code: int):
-    if code != OK:
+    if code == OK:
+        lock_focus(True, green=True)
+    else:
         shared.set(notice="ピントが合いませんでした" if code == OUT_OF_FOCUS else
                    f"枠だけ動かしました。自動ではピントを合わせられません（{code_text(code)}）")
 
@@ -716,7 +772,7 @@ def read_view(head: bytes) -> str:
     if len(head) <= FOCUSED_AT:
         return ""
     words = [int.from_bytes(head[at:at + 2], "big") for at in range(VIEW_AT, VIEW_AT + 20, 2)]
-    return ",".join(map(str, [*words, int(head[FOCUSED_AT] == 2)]))
+    return ",".join(map(str, [*words, int(head[FOCUSED_AT] == 2 or shared.green), int(shared.locked)]))
 
 
 def read_angle(head: bytes):
@@ -731,7 +787,9 @@ def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at, frame_at = False, 0.0, 0.0, 0.0
     burst, battery_at = Burst(), 0.0
-    focusing = False        # ピントを合わせている途中（映像は止めずに、終わるのを待つ）
+    moving, then_zoom = None, None      # ピントを動かしている途中なら、終わったときに呼ぶもの（映像は止めずに待つ）
+    shared.live_size, shared.nudge = None, 0
+    lock_focus(False)
     order, setting_at = ["mode", *SETTINGS], 0.0
     for name in order:
         read_setting(camera, name)
@@ -743,18 +801,23 @@ def work(camera: RemoteCamera):
             if live and shared.zoom_wish is not None:
                 write_zoom(camera)
             if shared.take_order():
-                if focusing:
-                    focusing = False
-                    wait_ready(camera, 2)
+                if moving:
+                    moving(wait_ready(camera, 2))
+                    moving = then_zoom = None
                 burst.close()
                 shoot(camera)
-            if focusing:
+            if moving:
                 code, _ = camera.call(DEVICE_READY)
                 if code not in WORKING:
-                    focusing = False
-                    tell_focus(code)
+                    moving(code)
+                    moving = None
             elif live and shared.aim:
-                focusing = move_frame(camera)
+                (*place, then_zoom), shared.aim = shared.aim, None
+                moving = tell_focus if move_frame(camera, *place) else None
+            elif live and shared.nudge:
+                moving = tell_lens if move_lens(camera) else None
+            if then_zoom is not None and not moving:
+                shared.zoom_wish, then_zoom = then_zoom, None
             if shared.wishes:
                 write_settings(camera)
             elif began >= setting_at and began - shared.watched_at < IDLE_SECONDS:
@@ -803,6 +866,7 @@ def work(camera: RemoteCamera):
                         shared.turn = HELD.get(shared.held, shared.turn)
                     shared.angle = read_angle(data[:start])
                     shared.view = read_view(data[:start])
+                    watch_frame(shared.view)
                     if data[start:] != shared.frame:
                         shared.set(frame=data[start:], frame_id=shared.frame_id + 1)
                 elif code != BUSY:      # 再生画面を開いたときなど、映像が止まった
@@ -944,6 +1008,13 @@ PAGE = """<!DOCTYPE html>
     font-variant-numeric:tabular-nums; }
   #settings button:disabled { opacity:.4; }
   .showing #settings, .watch #settings { display:none; }
+  #focusBar { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:none; align-items:center; white-space:nowrap;
+    bottom:calc(80px + env(safe-area-inset-bottom)); border-radius:24px; background:rgba(0,0,0,.6); padding:0 12px; }
+  .zoomed #focusBar, .locked #focusBar { display:flex; }
+  .showing #focusBar, .watch #focusBar, body:not(.zoomed) .lens, body:not(.locked) #unlockBtn { display:none !important; }
+  #focusBar span { font-size:14px; font-weight:700; opacity:.75; }
+  #focusBar button { min-width:44px; height:48px; border:0; background:none; font-size:24px; font-weight:600; }
+  #focusBar #unlockBtn { font-size:15px; color:#3ddc5a; padding:0 10px; }
   /* 選んでいる間も映像の明るさが見えるよう、下に細く出す */
   #choose { width:100%; max-width:100%; margin:auto 0 0; padding:12px 0 calc(16px + env(safe-area-inset-bottom)); border:0;
     border-radius:20px 20px 0 0; background:rgba(28,28,30,.94); color:#fff; }
@@ -1005,12 +1076,14 @@ PAGE = """<!DOCTYPE html>
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
       bottom:calc(36px + env(safe-area-inset-bottom)); }
     #pager, #settings { bottom:calc(128px + env(safe-area-inset-bottom)); }
+    #focusBar { bottom:calc(180px + env(safe-area-inset-bottom)); }
     body:not(.watch) #count.near { padding-bottom:calc(188px + env(safe-area-inset-bottom)); }
     #compare { flex-direction:column; }
 </style><style id="flatCss" media="(orientation:landscape) and (max-height:500px)">   /* スマホの横向き */
     #tools { flex-direction:row; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
       bottom:calc(30px + env(safe-area-inset-bottom)); }
-    #pager, #settings { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
+    #pager, #settings, #focusBar { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
+    #focusBar { bottom:calc(94px + env(safe-area-inset-bottom)); }
 </style><style>
   .spin #delays, .spin #test { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
     left:calc(50dvw - min(320px,50dvh - 16px)); transform:rotate(90deg); }
@@ -1042,6 +1115,7 @@ PAGE = """<!DOCTYPE html>
 <button id="compareEnd">戻る</button>
 </div>
 <div id="settings" hidden><span id="mode"></span><button data-name="shutter"></button><button data-name="aperture"></button><button data-name="iso"></button></div>
+<div id="focusBar"><span class="lens">手前</span><button class="lens" data-by="-300" aria-label="ピントを手前へ大きく動かす">«</button><button class="lens" data-by="-40" aria-label="ピントを手前へ少し動かす">‹</button><button id="unlockBtn">固定を解除</button><button class="lens" data-by="40" aria-label="ピントを奥へ少し動かす">›</button><button class="lens" data-by="300" aria-label="ピントを奥へ大きく動かす">»</button><span class="lens">奥</span></div>
 <dialog id="choose" aria-labelledby="chooseTitle"><h2 id="chooseTitle"></h2><div></div></dialog>
 <div id="count" role="timer" hidden></div>
 <button id="timer" disabled><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="11.5" r="6.5"/><path d="M10 11.5V8M8 2h4"/></svg><span id="timerText">切</span></button>
@@ -1707,12 +1781,13 @@ function goalTurn() {
 let view = null, frameSize = [0, 0];        // view: 見えている範囲と枠（センサーの画素で数える）
 function readView(text) {
   const v = (text || '').split(',').map(Number);
-  if (v.length !== 11 || !v[0] || !v[2]) { view = null; return; }
+  if (v.length !== 12 || !v[0] || !v[2]) { view = null; return; }
   if (v[6]) frameSize = [v[6], v[7]];       // 拡大中は枠の値が0になる。見えている範囲の中心が枠の位置
   view = { W: v[0], H: v[1], w: v[2], h: v[3], x: v[4], y: v[5], fx: v[6] ? v[8] : v[4], fy: v[6] ? v[9] : v[5],
     frame: v[6] > 0 || v[2] < v[0], ok: v[10] === 1 };
   const big = view.w < view.W;
   document.body.classList.toggle('zoomed', big);
+  document.body.classList.toggle('locked', v[11] === 1);
   $('zoomBtn').classList.toggle('on', big);
   $('zoomText').textContent = big ? Math.round(view.W / view.w) + '倍' : '拡大';
 }
@@ -1744,24 +1819,39 @@ async function ask(path, busy) {
     if (!res.ok) say(busy);
   } catch { say('iPhoneに届きませんでした'); }
 }
-let aimStart = null;
+const inside = (value, size, all) => Math.round(Math.max(size / 2, Math.min(all - size / 2, value)));
+const sendAim = (mx, my, more) => ask(`/api/focus?x=${inside(view.x + mx, frameSize[0], view.W)}&y=${inside(view.y + my, frameSize[1], view.H)}${more}`,
+  '撮影の間は、ピントを動かせません');
+function aimAt(at, more) {          // 押した場所へ
+  if (!view || photoOpen) return;
+  const [mx, my] = toSensor(at.x - viewW() / 2, at.y - viewH() / 2);
+  if (Math.abs(mx) <= view.w / 2 && Math.abs(my) <= view.h / 2) sendAim(mx, my, '&af=1' + more);      // 映像の外は押しても動かさない
+}
+let aimStart = null, holdTimer = 0;
+const dropAim = () => { aimStart = null; clearTimeout(holdTimer); };
 live.addEventListener('pointerdown', e => {
-  aimStart = e.isPrimary && e.button < 1 ? { x: atX(e), y: atY(e) } : null;       // 2本指では動かさない
-  if (aimStart) live.setPointerCapture(e.pointerId);
+  dropAim();
+  if (!e.isPrimary || e.button > 0 || location.pathname === '/watch') return;       // 2本指では動かさない
+  const at = aimStart = { x: atX(e), y: atY(e) };
+  live.setPointerCapture(e.pointerId);
+  holdTimer = setTimeout(() => { dropAim(); aimAt(at, '&zoom=1024'); }, 500);     // 長く押したら、合わせてから6倍に
 });
-live.addEventListener('pointercancel', () => { aimStart = null; });
+live.addEventListener('pointermove', e => {
+  if (aimStart && Math.hypot(atX(e) - aimStart.x, atY(e) - aimStart.y) >= 12) clearTimeout(holdTimer);
+});
+live.addEventListener('pointercancel', dropAim);
 live.addEventListener('pointerup', e => {
   const from = aimStart;
-  aimStart = null;
-  if (!from || !view || photoOpen || location.pathname === '/watch') return;
-  const dx = atX(e) - from.x, dy = atY(e) - from.y, tap = Math.hypot(dx, dy) < 12;
-  if (!tap && view.w >= view.W) return;
-  const [mx, my] = tap ? toSensor(from.x - viewW() / 2, from.y - viewH() / 2) : toSensor(-dx, -dy);
-  if (tap && (Math.abs(mx) > view.w / 2 || Math.abs(my) > view.h / 2)) return;      // 映像の外
-  const inside = (value, size, all) => Math.round(Math.max(size / 2, Math.min(all - size / 2, value)));
-  ask(`/api/focus?x=${inside(view.x + mx, frameSize[0], view.W)}&y=${inside(view.y + my, frameSize[1], view.H)}&af=${tap ? 1 : 0}`,
-    '撮影の間は、ピントを動かせません');
+  dropAim();
+  if (!from || !view || photoOpen) return;
+  const dx = atX(e) - from.x, dy = atY(e) - from.y;
+  if (Math.hypot(dx, dy) < 12) aimAt(from, '');
+  else if (view.w < view.W) sendAim(...toSensor(-dx, -dy), '');
 });
+live.addEventListener('contextmenu', e => e.preventDefault());
+for (const button of document.querySelectorAll('#focusBar [data-by]'))
+  button.onclick = () => ask('/api/nudge?by=' + button.dataset.by, '撮影の間は、ピントを動かせません');
+$('unlockBtn').onclick = () => ask('/api/unlock', '解除できませんでした');
 $('zoomBtn').onclick = () => {
   if (!view) return;
   const next = view.w >= view.W ? 2048 : view.w > 1024 ? 1024 : view.w > 256 ? 256 : 0;
@@ -2270,7 +2360,7 @@ class Handler(BaseHTTPRequestHandler):
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
-                             "/api/focus", "/api/zoom") or self.headers.get("X-Remote") != "1"
+                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
@@ -2293,13 +2383,23 @@ class Handler(BaseHTTPRequestHandler):
                 ready = setting["ok"] and value in map(str, setting["list"])
                 if ready:
                     shared.wishes[name] = int(value)
-            elif url.path in ("/api/focus", "/api/zoom"):       # 撮る前後は、撮影を遅らせないように断る
+            elif url.path == "/api/unlock":
+                ready = True
+                lock_focus(False)
+            elif url.path in ("/api/focus", "/api/zoom", "/api/nudge"):       # 撮る前後は、撮影を遅らせないように断る
                 ready = (shared.connected and not shared.shooting
                          and shared.shoot_at is None and not shared.left)
-                values = [query.get(key, [""])[0] for key in (("x", "y") if url.path == "/api/focus" else ("to",))]
+                values = [query.get(key, [""])[0] for key in {"/api/focus": ("x", "y"), "/api/zoom": ("to",),
+                                                              "/api/nudge": ("by",)}[url.path]]
+                near = url.path == "/api/nudge" and values[0].startswith("-")
+                if near:
+                    values[0] = values[0][1:]
                 ready = ready and all(v.isascii() and v.isdigit() and int(v) < 65536 for v in values)
                 if ready and url.path == "/api/focus":
-                    shared.aim = (int(values[0]), int(values[1]), query.get("af") == ["1"])
+                    shared.aim = (int(values[0]), int(values[1]), query.get("af") == ["1"],
+                                  1024 if query.get("zoom") == ["1024"] else None)
+                elif ready and url.path == "/api/nudge":
+                    shared.nudge += -int(values[0]) if near else int(values[0])
                 elif ready:
                     ready = int(values[0]) in ZOOMS
                     if ready:
@@ -2320,7 +2420,7 @@ class Handler(BaseHTTPRequestHandler):
                     shared.shoot_at = time.monotonic() + int(delay)
                     shared.left = shared.total = int(count)
                     shared.look = look
-                    shared.aim = None
+                    shared.aim, shared.nudge = None, 0
                     if shared.zoomed or shared.zoom_wish:       # 構図を確かめて撮れるように、全体に戻す
                         shared.zoom_wish = 0
         if ready and url.path == "/api/shoot" and delay != "0":
