@@ -19,6 +19,9 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）。押すと、向きの調査用の表示が下に出る
  11. シャッタースピード・絞り・ISO感度を変える（/view だけ。カメラのダイヤルも使える）
  12. テスト記録（電池・接続の途切れ・映像の速さを自動で残し、終わりに結果を文字で出す。/view だけ）
+ 13. ピント枠を映像に出す。映像を押すと、そこへ枠を動かしてピントを合わせる（合うと緑になる）。
+     「拡大」で枠のまわりを大きくする（6倍で、カメラの1画素がそのまま見える）。拡大中は、なぞると
+     見る場所が動く。撮るときは自動で全体に戻る（操作は /view だけ。拡大した映像は全部の画面に出る）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -86,6 +89,12 @@ LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち
 HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
 # 同じく、傾きの角度の場所。65536で1度。横で0度、左へ傾けると増え、縦でボタンが上なら90度、下なら270度
 ANGLE_AT = 52
+# 同じく、ピントの情報の場所。12番目から2バイトずつ、全体の幅・高さ、見えている範囲の幅・高さ・中心、枠の幅・高さ・位置
+VIEW_AT, FOCUSED_AT = 12, 48        # 48番目は、ピントが合うと2
+AF_DRIVE, MOVE_FRAME = 0x90C1, 0x9205
+PROP_ZOOM, PROP_LIVE_SIZE = 0xD1BD, 0xD1AC
+ZOOMS = (0, 2048, 1024)     # 拡大したときに見える幅（画素）。0は全体。映像の幅は1024なので、1024で等倍になる
+LIVE_NORMAL, LIVE_LARGE = 2, 3      # 映像の幅は640と1024。大きい方は電池と通信を使うので、拡大中だけ
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
 # 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
 GET_DESC, SET_PROP, PROP_MODE = 0x1014, 0x1016, 0x500E
@@ -129,6 +138,9 @@ class Shared:
         self.turn = 0           # カメラを縦に構えたときに、映像を回す角度
         self.held = None        # カメラが送ってきた向きの値そのまま（調査用）
         self.angle = None       # カメラを左へ傾けた角度（右は負）。分からなければ None
+        self.view = ""          # 見えている範囲とピント枠（VIEW_AT の10個と、合っていれば1）
+        self.aim = None         # ブラウザから頼まれた、枠を動かす先 (横, 縦, ピントも合わせるか)
+        self.zoom_wish, self.zoomed = None, 0   # 頼まれた拡大と、今こちらで拡大している値
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.exposure = None    # 長い露光の (始めた時刻, 秒数)。していなければ None
         self.left, self.total = 0, 0    # 残りの回数と、注文された回数
@@ -657,6 +669,56 @@ def write_settings(camera: RemoteCamera):
         read_setting(camera, name)
 
 
+def write_zoom(camera: RemoteCamera):
+    """頼まれた拡大をカメラに伝える。"""
+    with shared.changed:
+        zoom, shared.zoom_wish = shared.zoom_wish, None
+    size = LIVE_LARGE if zoom else LIVE_NORMAL
+    for prop, data in ((PROP_LIVE_SIZE, bytes([size])), (PROP_ZOOM, zoom.to_bytes(2, "little"))):
+        for _ in range(20):
+            code = camera.set_prop(prop, data)
+            if code != BUSY:
+                break
+            time.sleep(0.05)
+    if code == OK:
+        shared.set(zoomed=zoom)
+    else:
+        shared.set(notice=f"拡大を変えられませんでした（{code_text(code)}）")
+    if shared.shoot_at is not None:     # すぐ撮るときに、処理中で断られないように
+        wait_ready(camera, 2)
+
+
+def move_frame(camera: RemoteCamera) -> bool:
+    """頼まれた場所へピント枠を動かす。ピントを合わせ始めたら True。"""
+    with shared.changed:
+        (x, y, focus), shared.aim = shared.aim, None
+    code, _ = camera.call(MOVE_FRAME, x, y)
+    if code in (OK, BUSY):
+        code = wait_ready(camera, 2)
+    if code != OK:
+        shared.set(notice=f"ピント枠を動かせませんでした（{code_text(code)}）")
+        return False
+    if focus:
+        code, _ = camera.call(AF_DRIVE)
+        if code not in (OK, *WORKING):
+            tell_focus(code)
+            return False
+    return focus
+
+
+def tell_focus(code: int):
+    if code != OK:
+        shared.set(notice="ピントが合いませんでした" if code == OUT_OF_FOCUS else
+                   f"枠だけ動かしました。自動ではピントを合わせられません（{code_text(code)}）")
+
+
+def read_view(head: bytes) -> str:
+    if len(head) <= FOCUSED_AT:
+        return ""
+    words = [int.from_bytes(head[at:at + 2], "big") for at in range(VIEW_AT, VIEW_AT + 20, 2)]
+    return ",".join(map(str, [*words, int(head[FOCUSED_AT] == 2)]))
+
+
 def read_angle(head: bytes):
     raw = int.from_bytes(head[ANGLE_AT:ANGLE_AT + 4], "big", signed=True) if len(head) >= ANGLE_AT + 4 else -1
     angle = raw / 65536
@@ -669,6 +731,7 @@ def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at, frame_at = False, 0.0, 0.0, 0.0
     burst, battery_at = Burst(), 0.0
+    focusing = False        # ピントを合わせている途中（映像は止めずに、終わるのを待つ）
     order, setting_at = ["mode", *SETTINGS], 0.0
     for name in order:
         read_setting(camera, name)
@@ -677,9 +740,21 @@ def work(camera: RemoteCamera):
             began = time.monotonic()
             if camera.closed:
                 raise ConnectionError("カメラが接続を切った")
+            if live and shared.zoom_wish is not None:
+                write_zoom(camera)
             if shared.take_order():
+                if focusing:
+                    focusing = False
+                    wait_ready(camera, 2)
                 burst.close()
                 shoot(camera)
+            if focusing:
+                code, _ = camera.call(DEVICE_READY)
+                if code not in WORKING:
+                    focusing = False
+                    tell_focus(code)
+            elif live and shared.aim:
+                focusing = move_frame(camera)
             if shared.wishes:
                 write_settings(camera)
             elif began >= setting_at and began - shared.watched_at < IDLE_SECONDS:
@@ -710,6 +785,8 @@ def work(camera: RemoteCamera):
                 if code in (OK, BUSY):
                     code = wait_ready(camera, 5)
                 live = code == OK
+                if live and shared.zoomed:      # 見ていない間に止めた後は、全体から始める
+                    shared.zoom_wish = 0
                 retry_at = began + 2
                 shared.set(message="" if live else
                            f"映像を始められません（{code_text(code)}）")
@@ -725,6 +802,7 @@ def work(camera: RemoteCamera):
                         shared.held = data[HELD_AT]
                         shared.turn = HELD.get(shared.held, shared.turn)
                     shared.angle = read_angle(data[:start])
+                    shared.view = read_view(data[:start])
                     if data[start:] != shared.frame:
                         shared.set(frame=data[start:], frame_id=shared.frame_id + 1)
                 elif code != BUSY:      # 再生画面を開いたときなど、映像が止まった
@@ -733,6 +811,9 @@ def work(camera: RemoteCamera):
                           (FRAME_SECONDS if live else 0) - (time.monotonic() - began)))
     finally:
         try:
+            if live and shared.zoomed:
+                shared.zoom_wish = 0
+                write_zoom(camera)
             if live:
                 camera.call(END_LIVE)
             camera.call(CLOSE_SESSION)
@@ -792,6 +873,7 @@ PAGE = """<!DOCTYPE html>
   #ghost { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; z-index:1;
     opacity:.45; pointer-events:none; image-orientation:none; }   /* 映像は縦位置でも回らないので、写真も回さない */
   #live, #ghost { transform:var(--turn,none); }
+  #live { touch-action:none; -webkit-touch-callout:none; }
   /* 縦のまま。画面全体を横長の箱にして、時計回りに回す。小さい画面（dialog）は箱の外に出るので、別に回す */
   .spin #ui { position:fixed; left:0; top:0; width:100dvh; height:100dvw; transform-origin:0 0; transform:translateX(100dvw) rotate(90deg); }
   .spin.flip #ui { transform:translateY(100dvh) rotate(-90deg); }
@@ -828,6 +910,7 @@ PAGE = """<!DOCTYPE html>
   .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、★の位置を動かさない */
   .showing #mirrorBtn, .showing #turnBtn, .showing #flipBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
+  .showing #zoomBtn, .watch #zoomBtn, .zoomed #ghost,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
     height:32px; padding:0 10px; border-radius:16px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600;
@@ -949,6 +1032,7 @@ PAGE = """<!DOCTYPE html>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
 <button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
 <button id="flipBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18V4M3 8l4-4 4 4M15 4v14M11 14l4 4 4-4"/></svg>上下</button>
+<button id="zoomBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="9.5" cy="9.5" r="6.5"/><path d="M14.5 14.5L20 20M9.5 6.8v5.4M6.8 9.5h5.4"/></svg><span id="zoomText">拡大</span></button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
@@ -1594,6 +1678,7 @@ $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle
 // 横のまま: 回さない。縦のまま: 端末を横に持って見る用に、画面全体を回したままにし、その中で映像を回す
 const HOLDS = { auto: '自動回転', wide: '横のまま', tall: '縦のまま' };
 const tallMedia = $('tallCss').media, flatMedia = $('flatCss').media;
+let turnSize = 1;       // 回した映像を画面に収めるための縮み
 let cameraTurn = 0, cameraAngle = null, turned = 0, hold = 'auto';     // turned: 今、映像を時計回りに回している角度
 try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); flip = localStorage.getItem('remoteFlip') === '1'; } catch {}
 document.body.classList.toggle('flip', flip);
@@ -1605,7 +1690,7 @@ function drawTurn() {
   // 回した四角が画面に収まる大きさにする
   const fit = Math.min(viewW() / live.width, viewH() / live.height), w = live.width * fit, h = live.height * fit;
   const c = Math.abs(Math.cos(turned * Math.PI / 180)), n = Math.abs(Math.sin(turned * Math.PI / 180));
-  const size = Math.min(viewW() / (w * c + h * n), viewH() / (w * n + h * c));
+  const size = turnSize = Math.min(viewW() / (w * c + h * n), viewH() / (w * n + h * c));
   document.body.style.setProperty('--turn', turned ? `rotate(${turned.toFixed(2)}deg) scale(${size.toFixed(4)})` : 'scale(1)');
 }
 // 枠が動かないままだと、カメラを左へ傾けたとき景色が右へ回って見える。途中の角度でも、枠をカメラと同じ方へ回す
@@ -1618,6 +1703,64 @@ function goalTurn() {
   const k = unit((Math.abs(cameraAngle) - 15) / 60);
   return -Math.sign(cameraAngle) * 90 * k * k * (3 - 2 * k);
 }
+// ===== ピント枠と、カメラ側の拡大 =====
+let view = null, frameSize = [0, 0];        // view: 見えている範囲と枠（センサーの画素で数える）
+function readView(text) {
+  const v = (text || '').split(',').map(Number);
+  if (v.length !== 11 || !v[0] || !v[2]) { view = null; return; }
+  if (v[6]) frameSize = [v[6], v[7]];       // 拡大中は枠の値が0になる。見えている範囲の中心が枠の位置
+  view = { W: v[0], H: v[1], w: v[2], h: v[3], x: v[4], y: v[5], fx: v[6] ? v[8] : v[4], fy: v[6] ? v[9] : v[5],
+    frame: v[6] > 0 || v[2] < v[0], ok: v[10] === 1 };
+  const big = view.w < view.W;
+  document.body.classList.toggle('zoomed', big);
+  $('zoomBtn').classList.toggle('on', big);
+  $('zoomText').textContent = big ? Math.round(view.W / view.w) + '倍' : '拡大';
+}
+function drawFrame() {
+  if (!view || !view.frame || !frameSize[0] || location.pathname === '/watch') return;
+  const x = live.getContext('2d'), k = live.width / view.w, w = frameSize[0] * k, h = frameSize[1] * k;
+  const box = [(view.fx - view.x) * k + (live.width - w) / 2, (view.fy - view.y) * k + (live.height - h) / 2, w, h];
+  for (const [color, line] of [['rgba(0,0,0,.5)', 4], [view.ok ? '#3ddc5a' : '#fff', 2]]) {
+    x.strokeStyle = color;
+    x.lineWidth = line * live.width / 640;
+    x.strokeRect(...box);
+  }
+}
+// 画面で動いた分を、反転・回転・拡大をほどいて、センサーの画素に直す
+function toSensor(dx, dy) {
+  if (document.body.classList.contains('mirror')) dx = -dx;
+  const a = -turned * Math.PI / 180, k = view.w / (live.width * Math.min(viewW() / live.width, viewH() / live.height) * turnSize);
+  return [(dx * Math.cos(a) - dy * Math.sin(a)) * k, (dx * Math.sin(a) + dy * Math.cos(a)) * k];
+}
+async function ask(path, busy) {
+  try {
+    const res = await fetch(path, { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) say(busy);
+  } catch { say('iPhoneに届きませんでした'); }
+}
+let aimStart = null;
+live.addEventListener('pointerdown', e => {
+  aimStart = e.isPrimary && e.button < 1 ? { x: atX(e), y: atY(e) } : null;       // 2本指では動かさない
+  if (aimStart) live.setPointerCapture(e.pointerId);
+});
+live.addEventListener('pointercancel', () => { aimStart = null; });
+live.addEventListener('pointerup', e => {
+  const from = aimStart;
+  aimStart = null;
+  if (!from || !view || photoOpen || location.pathname === '/watch') return;
+  const dx = atX(e) - from.x, dy = atY(e) - from.y, tap = Math.hypot(dx, dy) < 12;
+  if (!tap && view.w >= view.W) return;
+  const [mx, my] = tap ? toSensor(from.x - viewW() / 2, from.y - viewH() / 2) : toSensor(-dx, -dy);
+  if (tap && (Math.abs(mx) > view.w / 2 || Math.abs(my) > view.h / 2)) return;      // 映像の外
+  const inside = (value, size, all) => Math.round(Math.max(size / 2, Math.min(all - size / 2, value)));
+  ask(`/api/focus?x=${inside(view.x + mx, frameSize[0], view.W)}&y=${inside(view.y + my, frameSize[1], view.H)}&af=${tap ? 1 : 0}`,
+    '撮影の間は、ピントを動かせません');
+});
+$('zoomBtn').onclick = () => {
+  if (!view) return;
+  const next = view.w >= view.W ? 2048 : view.w > 1024 ? 1024 : 0;
+  ask('/api/zoom?to=' + next, '撮影の間は、拡大できません');
+};
 // ===== 向きの調査用の表示（電池残量を押すと出る） =====
 let cameraHeld = '';
 $('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; drawProbe(); };
@@ -1731,6 +1874,8 @@ async function watchLive() {
         drawTurn();
         drawProbe();
         live.getContext('2d').drawImage(image, 0, 0);
+        readView(res.headers.get('X-View'));
+        drawFrame();
         live.hidden = false;
       } catch {}                            // 壊れた1コマは飛ばし、前の絵を残す
       URL.revokeObjectURL(url);
@@ -2081,6 +2226,7 @@ class Handler(BaseHTTPRequestHandler):
                 frame, number, turn, angle = shared.frame, shared.frame_id, shared.turn, shared.angle
             if fresh:
                 self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn)), ("X-Held", str(shared.held)),
+                                                         ("X-View", shared.view),
                                                          ("X-Angle", "" if angle is None else f"{angle:.1f}")])
             else:
                 self.send_response(204)
@@ -2117,7 +2263,8 @@ class Handler(BaseHTTPRequestHandler):
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
-        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test") or self.headers.get("X-Remote") != "1"
+        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
+                             "/api/focus", "/api/zoom") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
@@ -2140,6 +2287,17 @@ class Handler(BaseHTTPRequestHandler):
                 ready = setting["ok"] and value in map(str, setting["list"])
                 if ready:
                     shared.wishes[name] = int(value)
+            elif url.path in ("/api/focus", "/api/zoom"):       # 撮る前後は、撮影を遅らせないように断る
+                ready = (shared.connected and not shared.shooting
+                         and shared.shoot_at is None and not shared.left)
+                values = [query.get(key, [""])[0] for key in (("x", "y") if url.path == "/api/focus" else ("to",))]
+                ready = ready and all(v.isascii() and v.isdigit() and int(v) < 65536 for v in values)
+                if ready and url.path == "/api/focus":
+                    shared.aim = (int(values[0]), int(values[1]), query.get("af") == ["1"])
+                elif ready:
+                    ready = int(values[0]) in ZOOMS
+                    if ready:
+                        shared.zoom_wish = int(values[0])
             elif url.path == "/api/cancel":
                 ready = shared.shoot_at is not None or shared.left > 0
                 shared.shoot_at, shared.left = None, 0
@@ -2156,6 +2314,9 @@ class Handler(BaseHTTPRequestHandler):
                     shared.shoot_at = time.monotonic() + int(delay)
                     shared.left = shared.total = int(count)
                     shared.look = look
+                    shared.aim = None
+                    if shared.zoomed or shared.zoom_wish:       # 構図を確かめて撮れるように、全体に戻す
+                        shared.zoom_wish = 0
         if ready and url.path == "/api/shoot" and delay != "0":
             test_log.count("timers")
         self._send(b"", "text/plain", 200 if ready else 409)
