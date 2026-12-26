@@ -10,7 +10,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   5. セルフタイマー（2秒〜5分。もう一度丸いボタンを押すとやめる）。
      3回・5回続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）。
      残り10秒からの動きは、絞りが閉じる・光のふちが減る、の2つから選ぶ（全部の画面に出る）
-  6. 撮られる人のための、映像の左右反転
+  6. 撮られる人のための、映像の左右反転。縦に構えたときの、映像の回転（全部の画面に出る）
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
@@ -76,6 +76,7 @@ KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
+TURNS = (0, 90, 270)        # 映像を時計回りに回す角度
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
 # 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
 GET_DESC, SET_PROP, PROP_MODE = 0x1014, 0x1016, 0x500E
@@ -115,6 +116,7 @@ class Shared:
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.look = LOOKS[0]    # カウントダウンの動き。押した端末で選んだものを、全部の画面に出す
+        self.turn = 0           # カメラを縦に構えたときに、映像を回す角度
         self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.exposure = None    # 長い露光の (始めた時刻, 秒数)。していなければ None
         self.left, self.total = 0, 0    # 残りの回数と、注文された回数
@@ -765,6 +767,10 @@ PAGE = """<!DOCTYPE html>
   #ghost { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; z-index:1;
     opacity:.45; pointer-events:none; image-orientation:none; }   /* 映像は縦位置でも回らないので、写真も回さない */
   .mirror #live, .mirror #ghost { transform:scaleX(-1); }
+  /* 縦に構えたとき。縦横を入れ替えた箱を、画面の真ん中で回す */
+  .turned #live, .turned #ghost { width:100dvh; height:100dvw; inset:calc(50% - 50dvw) auto auto calc(50% - 50dvh);
+    transform:rotate(var(--turn)); }
+  .turned.mirror #live, .turned.mirror #ghost { transform:scaleX(-1) rotate(var(--turn)); }
   #photo { z-index:2; touch-action:none; -webkit-touch-callout:none; -webkit-user-drag:none; }
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   [hidden] { display:none !important; }
@@ -794,7 +800,7 @@ PAGE = """<!DOCTYPE html>
   #tools button.on { background:#ffe11a; color:#201c00; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
   .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、★の位置を動かさない */
-  .showing #mirrorBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
+  .showing #mirrorBtn, .showing #turnBtn, .watch #turnBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
@@ -909,6 +915,7 @@ PAGE = """<!DOCTYPE html>
 <button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
 <button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
+<button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="11" height="11" rx="2"/><path d="M10 3.5h4a5 5 0 0 1 5 5V12"/><path d="M16 9.5l3 3 2.5-3"/></svg>回転</button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
@@ -1537,6 +1544,28 @@ addEventListener('dblclick', e => e.preventDefault());
 function press(id, on) { $(id).classList.toggle('on', on); $(id).setAttribute('aria-pressed', on); }
 $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle('mirror'));
 
+// ===== カメラを縦に構えたときの回転 =====
+// カメラから届く映像は、縦に構えても横長のまま。押すたびに 横 → 縦（ボタンが上） → 縦（ボタンが下） と替える
+const TURNS = [0, 270, 90];
+let turnUntil = 0;                  // 押した直後は、古い返事で戻さない
+function drawTurn(turn) {
+  document.body.style.setProperty('--turn', turn + 'deg');
+  document.body.classList.toggle('turned', turn > 0);
+  $('turnBtn').classList.toggle('on', turn > 0);
+  $('turnBtn').setAttribute('aria-label', '映像の回転 ' + ['なし', '縦（ボタンが上）', '縦（ボタンが下）'][TURNS.indexOf(turn)]);
+}
+$('turnBtn').onclick = async () => {
+  if (!state) return;
+  const turn = TURNS[(TURNS.indexOf(state.turn) + 1) % TURNS.length];
+  state.turn = turn;
+  turnUntil = performance.now() + 1000;
+  drawTurn(turn);
+  try {
+    const res = await fetch('/api/turn?to=' + turn, { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw 0;
+  } catch { turnUntil = 0; say('映像を回せませんでした'); }
+};
+
 // ===== 前の写真を映像に重ねる =====
 // 重ねた写真は、次を撮っても替えない（同じ1枚に合わせ続けるため）
 $('ghostBtn').onclick = () => {
@@ -1569,6 +1598,7 @@ async function watchState() {
       const next = await (await fetch('/api/state',
         { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
       const first = photoId === null;
+      if (performance.now() < turnUntil && state) next.turn = state.turn; else drawTurn(next.turn);
       state = next;
       countEnd = next.countdown === null ? 0 : performance.now() + next.countdown * 1000;
       idle = ordered() || next.shooting ? 0 : idle + 1;
@@ -1936,7 +1966,7 @@ class Handler(BaseHTTPRequestHandler):
                          "battery": shared.battery,
                          "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
-                         "look": shared.look,
+                         "look": shared.look, "turn": shared.turn,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
@@ -1987,7 +2017,7 @@ class Handler(BaseHTTPRequestHandler):
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
-        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test") or self.headers.get("X-Remote") != "1"
+        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test", "/api/turn") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
@@ -2010,6 +2040,11 @@ class Handler(BaseHTTPRequestHandler):
                 ready = setting["ok"] and value in map(str, setting["list"])
                 if ready:
                     shared.wishes[name] = int(value)
+            elif url.path == "/api/turn":
+                wanted = query.get("to", [""])[0]
+                ready = wanted in map(str, TURNS)
+                if ready:
+                    shared.turn = int(wanted)
             elif url.path == "/api/cancel":
                 ready = shared.shoot_at is not None or shared.left > 0
                 shared.shoot_at, shared.left = None, 0
