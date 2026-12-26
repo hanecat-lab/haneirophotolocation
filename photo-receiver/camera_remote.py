@@ -20,7 +20,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  11. シャッタースピード・絞り・ISO感度を変える（/view だけ。カメラのダイヤルも使える）
  12. テスト記録（電池・接続の途切れ・映像の速さを自動で残し、終わりに結果を文字で出す。/view だけ）
  13. ピント枠を映像に出す。映像を押すと、そこへ枠を動かしてピントを合わせる（合うと緑になる）。
-     「拡大」で枠のまわりを大きくする（6倍で、カメラの1画素がそのまま見える）。拡大中は、なぞると
+     「拡大」で枠のまわりを大きくする（3倍・6倍・24倍。6倍で、カメラの1画素がそのまま見える）。拡大中は、なぞると
      見る場所が動く。撮るときは自動で全体に戻る（操作は /view だけ。拡大した映像は全部の画面に出る）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
@@ -93,7 +93,7 @@ ANGLE_AT = 52
 VIEW_AT, FOCUSED_AT = 12, 48        # 48番目は、ピントが合うと2
 AF_DRIVE, MOVE_FRAME = 0x90C1, 0x9205
 PROP_ZOOM, PROP_LIVE_SIZE = 0xD1BD, 0xD1AC
-ZOOMS = (0, 2048, 1024)     # 拡大したときに見える幅（画素）。0は全体。映像の幅は1024なので、1024で等倍になる
+ZOOMS = (0, 2048, 1024, 256)    # 拡大したときに見える幅（画素）。0は全体。映像の幅は1024なので、1024で等倍。256が最大
 LIVE_NORMAL, LIVE_LARGE = 2, 3      # 映像の幅は640と1024。大きい方は電池と通信を使うので、拡大中だけ
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
 # 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
@@ -1718,7 +1718,13 @@ function readView(text) {
 }
 function drawFrame() {
   if (!view || !view.frame || !frameSize[0] || location.pathname === '/watch') return;
-  const x = live.getContext('2d'), k = live.width / view.w, w = frameSize[0] * k, h = frameSize[1] * k;
+  const x = live.getContext('2d'), k = live.width / view.w;
+  let w = frameSize[0] * k, h = frameSize[1] * k;
+  if (w > live.width || h > live.height) {      // 枠が画面より大きい倍率では、合ったときだけ、ふちに出す
+    if (!view.ok) return;
+    w = live.width * .97;
+    h = live.height * .96;
+  }
   const box = [(view.fx - view.x) * k + (live.width - w) / 2, (view.fy - view.y) * k + (live.height - h) / 2, w, h];
   for (const [color, line] of [['rgba(0,0,0,.5)', 4], [view.ok ? '#3ddc5a' : '#fff', 2]]) {
     x.strokeStyle = color;
@@ -1758,7 +1764,7 @@ live.addEventListener('pointerup', e => {
 });
 $('zoomBtn').onclick = () => {
   if (!view) return;
-  const next = view.w >= view.W ? 2048 : view.w > 1024 ? 1024 : 0;
+  const next = view.w >= view.W ? 2048 : view.w > 1024 ? 1024 : view.w > 256 ? 256 : 0;
   ask('/api/zoom?to=' + next, '撮影の間は、拡大できません');
 };
 // ===== 向きの調査用の表示（電池残量を押すと出る） =====
