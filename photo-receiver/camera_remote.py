@@ -1355,7 +1355,9 @@ function drawSettings() {
   }
   if (!choosing) return;
   if (!all[choosing] || !all[choosing].ok) { $('choose').close(); return; }     // 切れた、モードが変わった
-  const box = $('choose').querySelector('div'), list = all[choosing].list, now = settingNow(choosing);
+  // シャッタースピードは、カメラのダイヤルと同じく左ほど長くする（カメラから届くのは短い順）
+  const values = all[choosing].list, list = choosing === 'shutter' ? [...values].reverse() : values;
+  const box = $('choose').querySelector('div'), now = settingNow(choosing);
   const first = box.dataset.list !== choosing + list;
   if (first) {
     box.dataset.list = choosing + list;
