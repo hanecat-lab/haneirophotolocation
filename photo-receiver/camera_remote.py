@@ -92,6 +92,7 @@ class Shared:
         self.watched_at = 0.0
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
+        self.receiving = False  # 撮った写真を、まだ受け取っている途中
         self.left, self.total = 0, 0    # 残りの枚数と、注文された枚数
 
     def set(self, **values):
@@ -105,9 +106,11 @@ class Shared:
                 setattr(self, name, value)
             self.changed.notify_all()
 
-    def add_photo(self, data: bytes):
+    def add_photo(self, data: bytes, number: int = 0):
+        """number は撮った順の番号。後から受け取った写真も、撮った順に並べる。"""
         with self.changed:
-            kept = [(int(time.time() * 1000), data)] + self.photos
+            kept = sorted([(number or int(time.time() * 1000), data)] + self.photos,
+                          key=lambda item: -item[0])
             while len(kept) > 1 and (len(kept) > KEEP_PHOTOS
                                      or sum(len(d) for _, d in kept) > KEEP_BYTES):
                 # ★のない一番古い写真から消す。全部★なら一番古い写真
@@ -134,13 +137,15 @@ class RemoteCamera(Camera):
 
     def __init__(self, sock, guid):
         self.added = queue.Queue()
+        self.number = 0
         self.seen = set()       # 同じお知らせが2つの経路で届くことがある
         super().__init__(sock, guid)
 
     def object_added(self, handle: int):
         if handle not in self.seen:
             self.seen.add(handle)
-            self.added.put((handle, time.monotonic()))
+            self.number = max(self.number + 1, int(time.time() * 1000))
+            self.added.put((handle, self.number, time.monotonic()))
 
     def _read_events(self):
         try:
@@ -268,12 +273,12 @@ def explain_refusal(camera: RemoteCamera, handle: int):
     print("調査: ここまで", flush=True)
 
 
-def fetch_photo(camera: RemoteCamera, handle: int):
+def fetch_photo(camera: RemoteCamera, handle: int, number: int):
     shared.set(message="写真を受け取り中")
     began = time.monotonic()
     try:
         data = read_photo(camera, handle)
-        shared.add_photo(data)
+        shared.add_photo(data, number)
         print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、"
               f"{time.monotonic() - began:.1f}秒）", flush=True)
     except Refused as err:
@@ -290,10 +295,10 @@ class Burst:
         self.waiting, self.todo = [], []    # 選ぶ前の写真と、受け取ると決めた写真
         self.last_at = None
 
-    def is_first(self, handle: int, at: float) -> bool:
+    def is_first(self, photo: tuple, at: float) -> bool:
         """連写の1枚目（1枚だけの撮影も）なら、待たずに見せるために True。"""
         if self.last_at is not None and at - self.last_at < QUIET_SECONDS:
-            self.waiting.append(handle)
+            self.waiting.append(photo)
             self.last_at = at
             return False
         self.close()
@@ -311,12 +316,15 @@ class Burst:
                 print(f"連写{count}枚のうち、3枚だけ受け取ります（全部カードにあります）", flush=True)
         self.waiting, self.last_at = [], None
 
-    def take(self) -> list:
-        """連写が終わっていれば、受け取る写真を返す。"""
+    def take(self):
+        """次に受け取る写真を1枚だけ返す。なければ None。"""
         if self.last_at is not None and time.monotonic() - self.last_at >= QUIET_SECONDS:
             self.close()
-        found, self.todo = self.todo, []
-        return found
+        # 続けて撮っている間は後回しにする（受け取りを待つと、次の撮影が遅れる）
+        return self.todo.pop(0) if self.todo and not shared.left else None
+
+    def busy(self) -> bool:
+        return self.last_at is not None or bool(self.todo)
 
 
 def work(camera: RemoteCamera):
@@ -335,11 +343,15 @@ def work(camera: RemoteCamera):
                 asked_at = began
                 camera.poll_events()
             while not camera.added.empty():
-                handle, at = camera.added.get()
-                if burst.is_first(handle, at):
-                    fetch_photo(camera, handle)
-            for handle in burst.take():
-                fetch_photo(camera, handle)
+                handle, number, at = camera.added.get()
+                if burst.is_first((handle, number), at):
+                    shared.set(receiving=True)
+                    fetch_photo(camera, handle, number)
+            photo = burst.take()            # 1枚ごとに、撮る注文が来ていないか見に戻る
+            if photo:
+                fetch_photo(camera, *photo)
+            if shared.receiving and not burst.busy():
+                shared.set(receiving=False)
 
             wanted = began - shared.watched_at < IDLE_SECONDS
             if wanted and not live and began >= retry_at:
@@ -401,7 +413,7 @@ def camera_loop(ip, guid: bytes):
         finally:
             if shared.shoot_at is not None or shared.left:
                 shared.set(notice="カメラとの接続が切れたため、撮影をやめました")
-            shared.set(connected=False, shoot_at=None, left=0)
+            shared.set(connected=False, shoot_at=None, left=0, receiving=False)
             if camera:
                 camera.close()
                 searching = time.monotonic()
@@ -411,11 +423,11 @@ def camera_loop(ip, guid: bytes):
 # ===== ブラウザ係 =====
 PAGE = """<!DOCTYPE html>
 <html lang="ja"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>カメラリモコン</title>
 <style>
-  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; touch-action:manipulation; }
   html,body { margin:0; height:100%; background:#000; color:#fff; overflow:hidden;
     font:16px/1.5 system-ui,-apple-system,"Hiragino Sans",sans-serif;
     -webkit-user-select:none; user-select:none; touch-action:manipulation; }
@@ -652,7 +664,15 @@ async function revealPhoto(id, src) {
   await moveIris(0, 1, 500, turn);
   if (turn !== turnId) return;
   shutter.toggleAttribute('hidden', true);
-  if (!touched) hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
+  if (!touched) hideLater();
+}
+// 撮影や受け取りが続いている間はしまわない（次の写真で、絞りの動きを繰り返さないため）
+function hideLater(ms = PHOTO_SECONDS * 1000) {
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => {
+    if (state && (state.shooting || state.receiving || between())) hideLater(1000);
+    else hidePhoto();
+  }, ms);
 }
 // 続けて届いたとき：絞りの動きを繰り返さず、写真だけを替える（電池のため）
 function swapPhoto(id, src) {
@@ -662,8 +682,7 @@ function swapPhoto(id, src) {
   shownId = id;
   drawPager();
   if (!shutter.hasAttribute('hidden')) return;      // 1枚目の絞りが動いている間は、しまう時刻もそちらで決まる
-  clearTimeout(hideTimer);
-  hideTimer = setTimeout(hidePhoto, PHOTO_SECONDS * 1000);
+  hideLater();
 }
 async function openPhoto() {        // 小さな写真を押したとき
   const turn = reset();
@@ -983,6 +1002,9 @@ for (const name of ['pointercancel', 'lostpointercapture'])    // 触ってい�
   photo.addEventListener(name, e => { if (fingers.delete(e.pointerId)) pinch = start = null; });
 photo.addEventListener('dragstart', e => e.preventDefault());
 addEventListener('resize', applyZoom);
+// 画面全体の拡大は止める（‹ › を続けて押すと、ボタンごと大きくなるため）
+addEventListener('gesturestart', e => e.preventDefault());
+addEventListener('dblclick', e => e.preventDefault());
 
 // ===== 撮られる人のための表示（反転） =====
 function press(id, on) { $(id).classList.toggle('on', on); $(id).setAttribute('aria-pressed', on); }
@@ -1216,7 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
                 state = {"connected": shared.connected, "message": shared.message,
                          "shooting": shared.shooting,
                          "photos": [number for number, _ in shared.photos],
-                         "left": shared.left, "total": shared.total,
+                         "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "liked": sorted(shared.liked),
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
