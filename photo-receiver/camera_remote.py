@@ -27,7 +27,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      合わせたピントは固定され、撮るときに合わせ直さない（撮り終わるか、解除すると元に戻る）
  14. 1分間だれも触らなければ、映像を止めてカメラの電池を節約する。どの画面でも、押すと再開する
      （シャッターは止まったままでも押せる。タイマーの間と撮影中は止めない）
-     「自動停止」を押すと、1分・30秒・切に替わる（全部の画面に効く。起動し直すと1分に戻る）
+     「自動停止」を押すと、1分・30秒・なしに替わる（全部の画面に効く。起動し直すと1分に戻る）
  15. 写真を見ているとき「ピント」を押すと、撮ったときにピント枠があった場所を拡大する
      （映像が止まっている間にカメラ側で撮った写真は、枠の場所が分からないので押せない）
  16. 「写真だけ」を押すと、映像を止めたまま、撮った写真を次の1枚まで大きく出し続ける（電池の節約。全部の画面に効く）
@@ -1095,7 +1095,8 @@ PAGE = """<!DOCTYPE html>
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
   #photosBtn { position:fixed; z-index:3; left:calc(270px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
-  #restBtn.on, #photosBtn.on { background:#ffe11a; color:#201c00; }
+  #restBtn.none { color:rgba(255,255,255,.6); }
+  #photosBtn.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
   .showing #testBtn, .comparing #testBtn, .watch #testBtn, .showing #restBtn, .comparing #restBtn, .watch #restBtn,
   .only #restBtn, .only #zoomBtn, .showing:not(.only) #photosBtn, .comparing #photosBtn, .watch #photosBtn { display:none; }
@@ -1304,8 +1305,8 @@ function draw() {
   press('photosBtn', onlyShown);
   $('testBtn').hidden = $('restBtn').hidden = $('photosBtn').hidden = lost;
   if (!lost) {
-    $('restBtn').textContent = '自動停止 ' + delayText(state.restAfter);
-    $('restBtn').classList.toggle('on', !state.restAfter);
+    $('restBtn').textContent = '自動停止 ' + (state.restAfter ? delayText(state.restAfter) : 'なし');
+    $('restBtn').classList.toggle('none', !state.restAfter);
   }
   if (!lost) {
     $('testBtn').textContent = state.test === null ? 'テスト開始' : state.test < 0 ? 'テスト結果' : 'テスト中 ' + state.test + '分';
