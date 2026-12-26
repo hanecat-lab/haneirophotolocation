@@ -30,6 +30,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      「自動停止」を押すと、1分・30秒・切に替わる（全部の画面に効く。起動し直すと1分に戻る）
  15. 写真を見ているとき「ピント」を押すと、撮ったときにピント枠があった場所を拡大する
      （映像が止まっている間にカメラ側で撮った写真は、枠の場所が分からないので押せない）
+ 16. 「写真だけ」を押すと、映像を止めたまま、撮った写真を次の1枚まで大きく出し続ける（電池の節約。全部の画面に効く）
+     この画面のシャッターやタイマーを使う間だけ、映像が動く。起動し直すと切に戻る
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -147,6 +149,7 @@ class Shared:
         self.touched_at = 0.0   # どこかの画面で触ったか、撮った最後の時刻
         self.rest_after = REST_SECONDS[0]   # 触らなければ映像を止めるまでの秒数。0は止めない
         self.resting = False    # 触っていないので、映像を止めているか
+        self.photos_only = False    # 映像を出さず、撮った写真だけを見せるか（この画面から撮る間だけは映像を出す）
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.look = LOOKS[0]    # カウントダウンの動き。押した端末で選んだものを、全部の画面に出す
@@ -937,7 +940,12 @@ def work(camera: RemoteCamera):
                 shared.touch()
             watched = began - shared.watched_at < IDLE_SECONDS
             wanted = watched and (not shared.rest_after or began - shared.touched_at < shared.rest_after)
+            if shared.photos_only:
+                wanted = shared.shoot_at is not None or shared.left > 0 or shared.shooting
             if wanted and not live and began >= retry_at:
+                if shared.photos_only:      # 見ていない間にダイヤルで変えた露光の長さを、撮る前に知っておく
+                    for name in order:
+                        read_setting(camera, name)
                 code, _ = camera.call(START_LIVE)
                 if code in (OK, BUSY):
                     code = wait_ready(camera, 5)
@@ -951,7 +959,7 @@ def work(camera: RemoteCamera):
             elif live and not wanted:
                 camera.call(END_LIVE)
                 live, shared.spot = False, None     # 止めている間に枠を動かしても分からない
-            shared.resting = watched and not wanted
+            shared.resting = not wanted and (watched or shared.photos_only)
             if live and (began - shared.fast_at < 1 or began - frame_at >= SLOW_SECONDS):
                 frame_at = began
                 code, data = camera.call(LIVE_IMAGE)
@@ -1085,9 +1093,12 @@ PAGE = """<!DOCTYPE html>
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; }
   #restBtn { position:fixed; z-index:3; left:calc(144px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
-  #restBtn.on { background:#ffe11a; color:#201c00; }
+  #photosBtn { position:fixed; z-index:3; left:calc(270px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
+    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
+  #restBtn.on, #photosBtn.on { background:#ffe11a; color:#201c00; }
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
-  .showing #testBtn, .comparing #testBtn, .watch #testBtn, .showing #restBtn, .comparing #restBtn, .watch #restBtn { display:none; }
+  .showing #testBtn, .comparing #testBtn, .watch #testBtn, .showing #restBtn, .comparing #restBtn, .watch #restBtn,
+  .only #restBtn, .only #zoomBtn, .showing:not(.only) #photosBtn, .comparing #photosBtn, .watch #photosBtn { display:none; }
   #test { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
   #test::backdrop { background:rgba(0,0,0,.5); }
@@ -1112,7 +1123,7 @@ PAGE = """<!DOCTYPE html>
   #focusBar { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:none; align-items:center; white-space:nowrap;
     bottom:calc(80px + env(safe-area-inset-bottom)); border-radius:24px; background:rgba(0,0,0,.6); padding:0 12px; }
   .zoomed #focusBar, .locked #focusBar { display:flex; }
-  .showing #focusBar, .watch #focusBar, body:not(.zoomed) .lens, body:not(.locked) #unlockBtn { display:none !important; }
+  .showing #focusBar, .watch #focusBar, .only #focusBar, body:not(.zoomed) .lens, body:not(.locked) #unlockBtn { display:none !important; }
   #focusBar span { font-size:14px; font-weight:700; opacity:.75; }
   #focusBar button { min-width:44px; height:48px; border:0; background:none; font-size:24px; font-weight:600; }
   #focusBar #unlockBtn { font-size:15px; color:#3ddc5a; padding:0 10px; }
@@ -1136,6 +1147,7 @@ PAGE = """<!DOCTYPE html>
   #count.red { color:#ff6a5e; }
   #rest { position:fixed; inset:0; width:100%; height:100%; z-index:2; border:0; padding:0 100px; line-height:1.6; background:rgba(0,0,0,.7); font-size:18px; font-weight:700; }
   .showing #rest { display:none; }
+  .only #rest { background:#000; white-space:pre-line; }      /* 止まった古い映像を見せない */
   #edge { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   #delays { width:min(340px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
@@ -1231,6 +1243,7 @@ PAGE = """<!DOCTYPE html>
 <button id="delaysEnd">閉じる</button></dialog>
 <button id="testBtn" hidden></button>
 <button id="restBtn" hidden></button>
+<button id="photosBtn" aria-pressed="false" hidden>写真だけ</button>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
 <div id="testForm"><p id="testNote"></p><label for="testIphone">今のiPhoneの電池残量</label><select id="testIphone"></select>
 <div id="testAsks"></div><button id="testGo"></button></div>
@@ -1284,8 +1297,12 @@ function draw() {
     $('batteryBar').setAttribute('width', 11.5 * battery / 100);
   }
   $('rest').hidden = lost || !state.resting;
-  if ($('rest').hidden) $('rest').textContent = '電池の節約中　押すと映像を再開';
-  $('testBtn').hidden = $('restBtn').hidden = lost;
+  if (photosOnly()) $('rest').textContent = '写真だけの表示中\\n撮ると大きく出ます' + (location.pathname === '/watch' ? '' : '\\n\\n押すと映像に戻す');
+  else if ($('rest').hidden || onlyShown) $('rest').textContent = '電池の節約中　押すと映像を再開';
+  onlyShown = photosOnly();
+  document.body.classList.toggle('only', onlyShown);
+  press('photosBtn', onlyShown);
+  $('testBtn').hidden = $('restBtn').hidden = $('photosBtn').hidden = lost;
   if (!lost) {
     $('restBtn').textContent = '自動停止 ' + delayText(state.restAfter);
     $('restBtn').classList.toggle('on', !state.restAfter);
@@ -1306,6 +1323,8 @@ function draw() {
   drawPager();
   drawSettings();
 }
+let onlyShown = false;
+const photosOnly = () => !!state && state.photosOnly;                         // 映像を出さず、写真だけを見せている
 const ordered = () => countEnd > 0 || (!!state && state.left > 0);          // 撮る予定が残っている
 const between = () => !!state && state.left > 0 && state.left < state.total;  // 続けて撮る、1回目と最後の間
 const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
@@ -1370,7 +1389,9 @@ function flyPhoto(opening) {
   motion = photo.animate(opening ? [small, full] : [full, small],
     { duration: 350, easing: 'cubic-bezier(.3,0,.2,1)', fill: 'forwards' });
 }
+let held = false;                   // 「写真だけ」で、見せる時間が過ぎた写真を出したままにしている
 function reset() {                  // 途中の動きを片づけ、新しい番号を返す
+  held = false;
   clearTimeout(hideTimer);
   if (motion) { motion.cancel(); motion = null; }
   shutter.toggleAttribute('hidden', true);
@@ -1521,6 +1542,7 @@ function hideLater(ms = PHOTO_SECONDS * 1000) {
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
     if (state && (state.shooting || state.receiving || between())) hideLater(1000);
+    else if (photosOnly()) held = true;
     else hidePhoto();
   }, ms);
 }
@@ -1534,7 +1556,7 @@ function swapPhoto(id, src) {
   if (!shutter.hasAttribute('hidden')) return;      // 1枚目の絞りが動いている間は、しまう時刻もそちらで決まる
   hideLater();
 }
-async function openPhoto() {        // 小さな写真を押したとき
+async function openPhoto(browse = true) {       // 小さな写真を押したとき
   const turn = reset();
   moveId++;
   resetZoom();
@@ -1545,7 +1567,8 @@ async function openPhoto() {        // 小さな写真を押したとき
     if (turn !== turnId) return;
   }
   photo.hidden = false;
-  photoOpen = touched = true;
+  photoOpen = true;
+  touched = browse;
   drawPager();
   flyPhoto(true);
   await wait(350);
@@ -1945,7 +1968,7 @@ function toSensor(dx, dy) {
 // 触っている間は映像を止めないように、触ったことを知らせる
 let wokeAt = -Infinity;
 function wake() {
-  const resting = state && state.resting;
+  const resting = state && state.resting && !photosOnly();
   if (!resting && performance.now() - wokeAt < 10000) return;
   wokeAt = performance.now();
   if (resting) $('rest').textContent = '映像を再開しています';
@@ -1993,6 +2016,24 @@ live.addEventListener('contextmenu', e => e.preventDefault());
 for (const button of document.querySelectorAll('#focusBar [data-by]'))
   button.onclick = () => ask('/api/nudge?by=' + button.dataset.by, '撮影の間は、ピントを動かせません');
 $('restBtn').onclick = () => state && ask('/api/rest?after=' + ({ 60: 30, 30: 0 }[state.restAfter] ?? 60), '変えられませんでした');
+// 「写真だけ」の入・切。どの画面で変えても、全部の画面が追いかける
+let onlyWas = false;
+async function followOnly() {
+  if (photosOnly() !== onlyWas) {
+    onlyWas = photosOnly();
+    if (!onlyWas) { if (photoOpen && !touched) hidePhoto(); }
+    else if (thumbId && !photoOpen && !ordered()) {
+      await openPhoto(false);
+      if (photoOpen && !touched) held = true;
+    }
+  } else if (held && !touched && ordered()) hidePhoto();       // タイマーの間は、立ち位置を直せるように映像を見せる
+}
+function setOnly(on) {
+  if (!on) hidePhoto();
+  ask('/api/only?on=' + (on ? 1 : 0), '変えられませんでした');
+}
+$('photosBtn').onclick = () => state && setOnly(!photosOnly());
+$('rest').onclick = () => { if (photosOnly() && location.pathname !== '/watch') setOnly(false); };
 $('unlockBtn').onclick = () => ask('/api/unlock', '解除できませんでした');
 $('zoomBtn').onclick = () => {
   if (!view) return;
@@ -2053,8 +2094,8 @@ function loadPhoto(id, first) {
     if (id !== photoId) return;
     $('thumb').src = image.src;
     thumbId = id;
-    if (first) { photo.src = image.src; shownId = id; $('last').hidden = false; drawPager(); }   // 開いた直後は、前の写真を勝手に広げない
-    else if (photoOpen && !touched) swapPhoto(id, image.src);
+    if (first && !photosOnly()) { photo.src = image.src; shownId = id; $('last').hidden = false; drawPager(); }   // 開いた直後は、前の写真を勝手に広げない
+    else if (photoOpen && !touched && !held) swapPhoto(id, image.src);
     else revealPhoto(id, image.src);
   };
   image.onerror = () => { if (id === photoId) photoId = -1; };   // 次の確認でもう一度読む
@@ -2079,6 +2120,7 @@ async function watchState() {
       if (noticeId !== null && next.noticeId !== noticeId) say(next.notice);
       noticeId = next.noticeId;
       noticeLikes();
+      followOnly();
     } catch { state = null; }
     draw();
     await wait(400);
@@ -2447,7 +2489,7 @@ class Handler(BaseHTTPRequestHandler):
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "look": shared.look, "version": VERSION,
                          "liked": sorted(shared.liked),
-                         "resting": shared.resting, "restAfter": shared.rest_after,
+                         "resting": shared.resting, "photosOnly": shared.photos_only, "restAfter": shared.rest_after,
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
@@ -2503,7 +2545,7 @@ class Handler(BaseHTTPRequestHandler):
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
-                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest") or self.headers.get("X-Remote") != "1"
+                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest", "/api/only") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
@@ -2516,7 +2558,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(b"", "text/plain", 409)
                 return
             shared.rest_after = int(after)
-        if url.path in ("/api/wake", "/api/rest"):
+        if url.path == "/api/only":
+            shared.photos_only = query.get("on") == ["1"]
+            if shared.photos_only:      # 解除するボタンも隠れるので、固定したままにしない
+                lock_focus(False)
+        if url.path in ("/api/wake", "/api/rest", "/api/only"):
             self._send(b"", "text/plain")
             return
         if url.path == "/api/test":
