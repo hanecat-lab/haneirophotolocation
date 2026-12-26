@@ -28,6 +28,7 @@ import socket
 import struct
 import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -72,13 +73,21 @@ def say(text: str = ""):
 
 
 def ask(text: str):
-    """入力を待つ。入力できない環境では None を返す（勝手に進めないため）。"""
-    try:
-        answer = input(text)
-    except EOFError:
-        return None
-    log_lines.append(f"{time.strftime('%H:%M:%S')} {text}{answer}")
-    return answer.strip().lower()
+    """y か n が入力されるまで聞く。入力できない環境では None を返す。
+
+    待っている間に押されたEnterが残っていると空の答えが届くので、読み飛ばす。
+    """
+    while True:
+        try:
+            answer = input(text)
+        except EOFError:
+            say()
+            say("この環境では文字の入力を受け取れませんでした")
+            return None
+        log_lines.append(f"{time.strftime('%H:%M:%S')} {text}{answer!r}")
+        answer = unicodedata.normalize("NFKC", answer).strip().lower()  # 全角のｙも可
+        if answer in ("y", "n"):
+            return answer
 
 
 def code_text(code: int) -> str:
@@ -324,7 +333,7 @@ def read_device_info(camera: Camera) -> set:
     return set(operations)
 
 
-def pair(camera: Camera) -> str:
+def pair(camera: Camera, yes: bool) -> str:
     """"paired"、"skipped"（番号が出ない＝不要かもしれない）、"stopped" を返す。"""
     code, data = camera.call(PAIR_CODE)
     if code != OK or len(data) < 5:
@@ -338,7 +347,9 @@ def pair(camera: Camera) -> str:
     say()
     say(f"  ペア設定の番号: {''.join(map(str, digits))}")
     say()
-    answer = ask("カメラの画面と同じ番号なら y、違えば n を入力: ")
+    answer = "y" if yes else ask("カメラの画面と同じ番号なら y、違えば n を入力: ")
+    if answer is None:
+        say("--yes を付けて実行すると、入力なしで進みます")
     if answer != "y":
         say("ペア設定をやめました")
         return "stopped"
@@ -494,7 +505,7 @@ def run(args, result: dict):
         if not session:
             return
         if not state["paired"]:
-            outcome = pair(camera)
+            outcome = pair(camera, args.yes)
             if outcome == "stopped":
                 result["ペア設定"] = False
                 return
@@ -539,6 +550,8 @@ def main():
     parser = argparse.ArgumentParser(description="カメラをWi-Fiで操作できるか確かめる")
     parser.add_argument("--ip", help="カメラの住所（分かっているとき）")
     parser.add_argument("--pair", action="store_true", help="ペア設定をやり直す")
+    parser.add_argument("--yes", action="store_true",
+                        help="番号の確認を入力なしで進める（文字を入力できないとき）")
     args = parser.parse_args()
     result = {"接続": False, "ペア設定": None, "ライブビュー": None, "シャッター": None}
     try:
