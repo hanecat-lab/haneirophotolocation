@@ -11,7 +11,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      3回・5回続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）。
      残り10秒からの動きは、絞りが閉じる・光のふちが減る、の2つから選ぶ（全部の画面に出る）
   6. 撮られる人のための、映像の左右反転。カメラを縦に構えると、映像も縦になる
-     （「横のまま」を押した端末では回さない。端末も横にして、大きく見たいとき用）
+     （端末ごとに「横のまま」「縦のまま」も選べる。「縦のまま」は、縦画面いっぱいに横の映像を出し、
+     ボタンや文字も回す。端末の上側を左にして、横に持って見る）
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
@@ -775,6 +776,8 @@ PAGE = """<!DOCTYPE html>
   /* 縦に構えたとき。縦横を入れ替えた箱を、画面の真ん中で回す */
   .turned #live, .turned #ghost { width:100dvh; height:100dvw; inset:calc(50% - 50dvw) auto auto calc(50% - 50dvh);
     transform:rotate(var(--turn)); }
+  /* 縦のまま。画面全体を横長の箱にして、時計回りに回す。小さい画面（dialog）は箱の外に出るので、別に回す */
+  .spin #ui { position:fixed; left:0; top:0; width:100dvh; height:100dvw; transform-origin:0 0; transform:translateX(100dvw) rotate(90deg); }
   .turned.mirror #live, .turned.mirror #ghost { transform:scaleX(-1) rotate(var(--turn)); }
   #photo { z-index:2; touch-action:none; -webkit-touch-callout:none; -webkit-user-drag:none; }
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
@@ -893,7 +896,7 @@ PAGE = """<!DOCTYPE html>
     border:2px solid #fff; background:#222; left:calc(24px + env(safe-area-inset-left));
     bottom:calc(24px + env(safe-area-inset-bottom)); }
   #last img { width:100%; height:100%; object-fit:cover; display:block; }
-  @media (orientation:portrait) {
+</style><style id="tallCss" media="(orientation:portrait)">
     #shoot { right:auto; left:50%; margin-left:-42px; top:auto; margin-top:0;
       bottom:calc(24px + env(safe-area-inset-bottom)); }
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
@@ -901,13 +904,15 @@ PAGE = """<!DOCTYPE html>
     #pager, #settings { bottom:calc(128px + env(safe-area-inset-bottom)); }
     body:not(.watch) #count.near { padding-bottom:calc(188px + env(safe-area-inset-bottom)); }
     #compare { flex-direction:column; }
-  }
-  @media (orientation:landscape) and (max-height:500px) {   /* スマホの横向き */
+</style><style id="flatCss" media="(orientation:landscape) and (max-height:500px)">   /* スマホの横向き */
     #tools { flex-direction:row; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
       bottom:calc(30px + env(safe-area-inset-bottom)); }
     #pager, #settings { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
-  }
-</style></head><body>
+</style><style>
+  .spin #delays, .spin #test { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
+    left:calc(50dvw - min(320px,50dvh - 16px)); transform:rotate(90deg); }
+  .spin #choose { width:100dvh; max-width:none; margin:0; inset:0 auto auto 0; transform-origin:0 0; transform:rotate(90deg) translateY(-100%); }
+</style></head><body><div id="ui">
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
 <img id="ghost" alt="" hidden>
 <img id="photo" alt="撮った写真" hidden>
@@ -920,7 +925,7 @@ PAGE = """<!DOCTYPE html>
 <button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
 <button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
-<button id="turnBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg>横のまま</button>
+<button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
@@ -945,9 +950,17 @@ PAGE = """<!DOCTYPE html>
 <div id="testDone"><textarea id="testText" readonly aria-label="テスト結果"></textarea><button id="testCopy">結果をコピー</button><button id="testNew">結果を消して、新しく始める</button></div>
 <button id="testEnd">閉じる</button></dialog>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
-<script>
+</div><script>
 const $ = id => document.getElementById(id);
 const live = $('live'), photo = $('photo'), statusBox = $('status'), shootBtn = $('shoot');
+// 「縦のまま」で画面全体（#ui）を時計回りに回している間は、大きさと指の場所を、回した中での値に読み替える
+let spin = false;
+const viewW = () => spin ? innerHeight : innerWidth, viewH = () => spin ? innerWidth : innerHeight;
+const atX = e => spin ? e.clientY : e.clientX, atY = e => spin ? innerWidth - e.clientX : e.clientY;
+function boxOf(element) {
+  const r = element.getBoundingClientRect();
+  return spin ? { x: r.y, y: innerWidth - r.right, width: r.height, height: r.width } : r;
+}
 const wait = ms => new Promise(r => setTimeout(r, ms));
 document.body.classList.toggle('watch', location.pathname === '/watch');    // 見る専用の画面
 const PHOTO_SECONDS = 4;            // 撮った写真を自動で見せる長さ
@@ -1017,7 +1030,7 @@ const ease = k => k < .5 ? 2 * k * k : 1 - 2 * (1 - k) * (1 - k);
 const shutter = $('shutter');
 let irisTurn = 0;                   // 閉じるにつれて回る角度。カウントダウンで閉じたときだけ使う
 function drawIris(open) {           // open: 0で閉じきり、1で全開
-  const w = innerWidth, h = innerHeight, R = Math.hypot(w, h) * .56, d = R * open;
+  const w = viewW(), h = viewH(), R = Math.hypot(w, h) * .56, d = R * open;
   if (!shutter.firstChild) shutter.innerHTML = '<g><path fill="#071a30" fill-rule="evenodd"/>'
     + [...Array(8)].map((_, i) => `<path transform="rotate(${i * 45})" stroke="#fff" stroke-width="2"/>`).join('') + '</g>';
   shutter.firstChild.setAttribute('transform', `translate(${w / 2} ${h / 2}) rotate(${irisTurn * (1 - open)})`);
@@ -1050,7 +1063,7 @@ let turnId = 0, photoOpen = false, motion = null;   // turnId: 新しい動き�
 
 // 左下の小さな写真と、全画面との間を行き来する動き
 function flyPhoto(opening) {
-  const box = $('last').getBoundingClientRect(), w = innerWidth, h = innerHeight;
+  const box = boxOf($('last')), w = viewW(), h = viewH();
   const size = Math.min(w / photo.naturalWidth, h / photo.naturalHeight);
   const scale = box.width / (Math.min(photo.naturalWidth, photo.naturalHeight) * size);
   const small = { transform: `translate(${box.x + box.width / 2 - w / 2}px,${box.y + box.height / 2 - h / 2}px) scale(${scale})`,
@@ -1079,7 +1092,7 @@ const unit = k => Math.max(0, Math.min(1, k));
 
 function drawEdge(left) {           // left: 残り秒数。0以下は、撮った瞬間の光
   const box = $('edge'), size = Math.min(2, devicePixelRatio || 1);
-  const w = Math.round(innerWidth * size), h = Math.round(innerHeight * size), m = Math.min(w, h), x = box.getContext('2d');
+  const w = Math.round(viewW() * size), h = Math.round(viewH() * size), m = Math.min(w, h), x = box.getContext('2d');
   if (box.width !== w || box.height !== h) { box.width = w; box.height = h; }
   box.hidden = false;
   x.clearRect(0, 0, w, h);
@@ -1408,7 +1421,7 @@ function moveBoth() {
     img.style.transform = both.z === 1 ? '' : `translate(${both.x}px,${both.y}px) scale(${both.z})`;
 }
 function zoomBoth(pane, x, y, to) {
-  const box = pane.box.getBoundingClientRect();
+  const box = boxOf(pane.box);
   const px = x - box.x - box.width / 2, py = y - box.y - box.height / 2;
   both.x = px - (px - both.x) * to / both.z;
   both.y = py - (py - both.y) * to / both.z;
@@ -1428,16 +1441,16 @@ for (const pane of panes) {
   pane.img.addEventListener('pointerdown', e => {
     if (e.button > 0) return;
     pane.img.setPointerCapture(e.pointerId);
-    touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    touchStart = touches.size === 1 ? { x: e.clientX, y: e.clientY, t: e.timeStamp } : null;
+    touches.set(e.pointerId, { x: atX(e), y: atY(e) });
+    touchStart = touches.size === 1 ? { x: atX(e), y: atY(e), t: e.timeStamp } : null;
     touchPinch = touches.size === 2 ? touchPair() : null;
     if (touches.size > 1) touchTap = null;
   });
   pane.img.addEventListener('pointermove', e => {
     const f = touches.get(e.pointerId);
     if (!f) return;
-    const dx = e.clientX - f.x, dy = e.clientY - f.y;
-    f.x = e.clientX; f.y = e.clientY;
+    const dx = atX(e) - f.x, dy = atY(e) - f.y;
+    f.x = atX(e); f.y = atY(e);
     if (touchPinch) {
       const now = touchPair();
       both.x += now.x - touchPinch.x; both.y += now.y - touchPinch.y;
@@ -1449,16 +1462,16 @@ for (const pane of panes) {
     if (!touches.delete(e.pointerId)) return;
     touchPinch = touches.size === 2 ? touchPair() : null;
     if (touches.size || !touchStart) return;
-    const dx = e.clientX - touchStart.x, dy = e.clientY - touchStart.y;
+    const dx = atX(e) - touchStart.x, dy = atY(e) - touchStart.y;
     if (Math.hypot(dx, dy) >= 12) {
       touchTap = null;
       if (both.z === 1 && Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5)
         setPane(pane, nextFor(pane, dx > 0 ? 1 : -1));
     } else if (touchTap && touchTap.pane === pane && e.timeStamp - touchTap.t < 350
-        && Math.hypot(e.clientX - touchTap.x, e.clientY - touchTap.y) < 40) {
+        && Math.hypot(atX(e) - touchTap.x, atY(e) - touchTap.y) < 40) {
       touchTap = null;
-      zoomBoth(pane, e.clientX, e.clientY, both.z > 1 ? 1 : 3);
-    } else touchTap = { pane, x: e.clientX, y: e.clientY, t: e.timeStamp };
+      zoomBoth(pane, atX(e), atY(e), both.z > 1 ? 1 : 3);
+    } else touchTap = { pane, x: atX(e), y: atY(e), t: e.timeStamp };
   });
   for (const name of ['pointercancel', 'lostpointercapture'])
     pane.img.addEventListener(name, e => { if (touches.delete(e.pointerId)) touchPinch = touchStart = null; });
@@ -1467,11 +1480,11 @@ addEventListener('resize', moveBoth);
 
 // ===== 拡大（2回たたく・2本指。動きは photo_receiver.py の表示画面と同じ） =====
 let zoom = 1, tx = 0, ty = 0;
-const fitScale = () => Math.min(innerWidth / photo.naturalWidth, innerHeight / photo.naturalHeight) || 1;
+const fitScale = () => Math.min(viewW() / photo.naturalWidth, viewH() / photo.naturalHeight) || 1;
 function applyZoom() {
   const s = fitScale() * zoom;
-  const mx = Math.max(0, (photo.naturalWidth * s - innerWidth) / 2);
-  const my = Math.max(0, (photo.naturalHeight * s - innerHeight) / 2);
+  const mx = Math.max(0, (photo.naturalWidth * s - viewW()) / 2);
+  const my = Math.max(0, (photo.naturalHeight * s - viewH()) / 2);
   tx = Math.max(-mx, Math.min(mx, tx));
   ty = Math.max(-my, Math.min(my, ty));
   photo.style.transform = zoom === 1 ? '' : `translate(${tx}px,${ty}px) scale(${zoom})`;
@@ -1480,7 +1493,7 @@ function resetZoom() { zoom = 1; tx = ty = 0; applyZoom(); }
 // 写真の1画素が画面の1画素になる倍率（小さい写真でも3倍にはする）
 const fullZoom = () => Math.max(3, Math.min(10, 1 / (fitScale() * (devicePixelRatio || 1))));
 function zoomAt(x, y, to) {         // 指した場所が動かないように拡大する
-  const px = x - innerWidth / 2, py = y - innerHeight / 2;
+  const px = x - viewW() / 2, py = y - viewH() / 2;
   tx = px - (px - tx) * to / zoom;
   ty = py - (py - ty) * to / zoom;
   zoom = to;
@@ -1497,15 +1510,15 @@ photo.addEventListener('pointerdown', e => {
   touchPhoto();
   clearTimeout(tapTimer);
   photo.setPointerCapture(e.pointerId);
-  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-  if (fingers.size === 1) start = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+  fingers.set(e.pointerId, { x: atX(e), y: atY(e) });
+  if (fingers.size === 1) start = { x: atX(e), y: atY(e), t: e.timeStamp };
   else { start = lastTap = null; if (fingers.size === 2) pinch = pinchState(); }
 });
 photo.addEventListener('pointermove', e => {
   const f = fingers.get(e.pointerId);
   if (!f) return;
-  const dx = e.clientX - f.x, dy = e.clientY - f.y;
-  f.x = e.clientX; f.y = e.clientY;
+  const dx = atX(e) - f.x, dy = atY(e) - f.y;
+  f.x = atX(e); f.y = atY(e);
   if (fingers.size === 2 && pinch) {
     const now = pinchState();
     tx += now.x - pinch.x; ty += now.y - pinch.y;
@@ -1519,15 +1532,15 @@ photo.addEventListener('pointerup', e => {
   if (fingers.size) return;
   if (zoom < 1.05) resetZoom();
   if (!start || !photoOpen) return;
-  const dx = e.clientX - start.x, dy = e.clientY - start.y;
+  const dx = atX(e) - start.x, dy = atY(e) - start.y;
   if (Math.hypot(dx, dy) < 12) {
     if (e.timeStamp - start.t > 400) { lastTap = null; return; }
     if (lastTap && e.timeStamp - lastTap.t < 350
-        && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 40) {
+        && Math.hypot(atX(e) - lastTap.x, atY(e) - lastTap.y) < 40) {
       lastTap = null;
-      if (zoom > 1) resetZoom(); else zoomAt(e.clientX, e.clientY, fullZoom());
+      if (zoom > 1) resetZoom(); else zoomAt(atX(e), atY(e), fullZoom());
     } else {
-      lastTap = { x: e.clientX, y: e.clientY, t: e.timeStamp };
+      lastTap = { x: atX(e), y: atY(e), t: e.timeStamp };
       // 1回だけなら写真をしまう。2回目が来ないと分かるまで待つ
       if (zoom === 1) { const turn = turnId; tapTimer = setTimeout(() => { if (turn === turnId) hidePhoto(); }, 360); }
     }
@@ -1551,15 +1564,38 @@ $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle
 
 // ===== カメラを縦に構えたときの回転 =====
 // カメラから届く映像は、縦に構えても横長のまま。向きは1コマごとに届くので、それに合わせて回す
-let cameraTurn = 0, turned = 0, keepWide = false;      // keepWide: この端末では回さない
+// 横のまま: 回さない。縦のまま: カメラが横のときは、画面全体を回して縦画面いっぱいに出す（端末が縦に固定されているとき用）
+const HOLDS = { auto: '自動回転', wide: '横のまま', tall: '縦のまま' };
+const tallMedia = $('tallCss').media, flatMedia = $('flatCss').media;
+let cameraTurn = 0, turned = 0, hold = 'auto';
+try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); } catch {}
 function drawTurn() {
-  const turn = keepWide ? 0 : cameraTurn;
-  if (turn === turned) return;
-  turned = turn;
-  document.body.style.setProperty('--turn', turn + 'deg');
-  document.body.classList.toggle('turned', turn > 0);
+  const turn = hold === 'wide' ? 0 : cameraTurn, whole = hold === 'tall' && !cameraTurn && innerHeight > innerWidth;
+  if (turn !== turned) {
+    turned = turn;
+    document.body.style.setProperty('--turn', turn + 'deg');
+    document.body.classList.toggle('turned', turn > 0);
+  }
+  if (whole === spin) return;
+  spin = whole;
+  document.body.classList.toggle('spin', spin);
+  $('tallCss').media = spin ? 'not all' : tallMedia;          // 並べ方も、横向きの画面のものを使う
+  $('flatCss').media = spin ? '(max-width:500px)' : flatMedia;
+  resetZoom();
+  both = { z: 1, x: 0, y: 0 };
+  moveBoth();
 }
-$('turnBtn').onclick = () => { keepWide = !keepWide; press('turnBtn', keepWide); drawTurn(); };
+function drawHold() { $('turnText').textContent = HOLDS[hold]; $('turnBtn').classList.toggle('on', hold !== 'auto'); }
+$('turnBtn').onclick = () => {
+  const names = Object.keys(HOLDS);
+  hold = names[(names.indexOf(hold) + 1) % names.length];
+  try { localStorage.setItem('remoteHold', hold); } catch {}
+  drawHold();
+  drawTurn();
+};
+addEventListener('resize', drawTurn);
+drawHold();
+drawTurn();
 
 // ===== 前の写真を映像に重ねる =====
 // 重ねた写真は、次を撮っても替えない（同じ1枚に合わせ続けるため）
@@ -1794,7 +1830,7 @@ function choices(box, list, now, pick) {        // list: [値, 文字, 小さい
   }
 }
 function drawChoices() {
-  for (const button of $('delays').querySelectorAll('div button')) {
+  for (const button of $('delays').querySelectorAll(':scope > div button')) {
     button.classList.toggle('on', button.isOn());
     button.setAttribute('aria-pressed', button.isOn());
   }
