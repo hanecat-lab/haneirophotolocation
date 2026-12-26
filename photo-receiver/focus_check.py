@@ -2,16 +2,17 @@
 """
 Nikon Z5II のピント枠の位置と、映像の拡大を、Wi-Fi から扱えるか確かめるだけのプログラム。
 
-次の順に試し、最後に○×を出す。写真は撮らず、変えた値は元に戻す:
-  1. ピント枠を3か所に動かしてもらい、映像に付く情報のどこに位置が入っているか探す
-  2. こちらから枠を動かす（真ん中へ戻す）
-  3. カメラ側の拡大（ピントを見るための、細部まで見える拡大）
-  4. 映像の大きさ
-  5. ピントを合わせて、合ったかどうかが情報に出るか
+最後に○×を出す。写真は撮らず、変えた値は元に戻す。
+2026-12-27に、枠の位置を読む・動かす、ピントを合わせる、映像を大きくする、は全部できると分かった。
+残りの、拡大（ピントを見るための、細部まで見える拡大）だけを次の順に試す:
+  1. こちらから拡大する
+  2. 拡大したままピント枠を動かすと、見える場所もついてくるか
+  3. カメラの拡大ボタンを押したときに、届く映像も拡大されるか
+済んだ項目からやり直すときは --all を付ける。
 
 使い方（iPhoneの a-Shell。カメラリモコンは止めておく）:
   python3 ~/Documents/focus_check.py
-カメラは、AFエリアモードを「シングルポイントAF」にしておく（枠を自分で動かせるように）。
+カメラは、AFエリアモードを「シングルポイントAF」にし、字や模様など細かい物に向けて置いておく。
 同じ場所に camera_check.py が必要（ペア設定もそのまま使う）。
 結果は同じ場所の focus_check_log.txt に、拡大したときの映像は focus_check_倍率の番号.jpg に残る。
 """
@@ -29,7 +30,9 @@ from camera_check import (
 LOG_FILE = HERE / "focus_check_log.txt"
 GET_DESC, SET_PROP = 0x1014, 0x1016
 AF_DRIVE, MOVE_FRAME = 0x90C1, 0x9205
-ZOOM, LIVE_SIZE = 0xD1A3, 0xD1AC
+ZOOM, LIVE_SIZE = 0xD1BD, 0xD1AC        # 拡大は、古い機種の番号 D1A3 では使えなかった
+GET_PROP_LIST = 0x90CA      # Nikon独自の項目の一覧
+AREA, FRAME = (16, 18, 20, 22), (28, 30)    # 映像に付く情報での、見えている範囲（幅・高さ・中心）と、枠の位置
 SIZES = {1: 1, 2: 1, 3: 2, 4: 2, 5: 4, 6: 4}         # 値の種類ごとのバイト数
 POSES = ("真ん中", "左上のほう", "右下のほう")
 ANGLE = range(52, 56)       # 傾きの角度。手で持つと揺れて変わるので、比べない
@@ -75,7 +78,7 @@ def read_desc(camera, prop: int):
         choices = [number(at + 3 + size * i) for i in range(count)]
     elif len(data) >= at + 1 + 3 * size and data[at] == 1:      # 最小・最大・刻みの形
         low, high, step = (number(at + 1 + size * i) for i in range(3))
-        choices = list(range(low, high + 1, step or 1))[:16]
+        choices = range(low, high + 1, step or 1)
     say(f"  項目 {prop:04X}: 今 {now}、選べる値 {choices}、書き込み{'できる' if data[4] else 'できない'}")
     return bool(data[4]), size, now, choices
 
@@ -114,6 +117,10 @@ def word(head: bytes, at: int) -> int:
     return int.from_bytes(head[at:at + 2], "big")
 
 
+def words(head: bytes, places) -> tuple:
+    return tuple(word(head, at) for at in places)
+
+
 def steady_words(groups: list) -> list:
     """それぞれの状態の間は変わらず、状態によって違う場所。[(場所, 状態ごとの値)]"""
     size = min((len(h) for heads in groups for h in heads), default=0)
@@ -141,7 +148,7 @@ def keep(name: str, head: bytes):
 
 
 def check_frame(camera, result: dict):
-    say("■ 1. ピント枠の位置")
+    say("■ ピント枠の位置")
     groups = []
     for number, name in enumerate(POSES, 1):
         input(f"\n★ {number}/3 カメラの十字のレバーで、ピント枠を【{name}】へ動かして Enter: ")
@@ -162,7 +169,7 @@ def check_frame(camera, result: dict):
         return
     say(f"  位置は {'、'.join(map(str, spots))}番目から")
 
-    say("■ 2. こちらから枠を動かす")
+    say("■ こちらから枠を動かす")
     at = spots[0]
     want = along[at][0], along[at + 2][0]
     code, _ = camera.call(MOVE_FRAME, *want)
@@ -183,7 +190,7 @@ def check_values(camera, prop: int, name: str) -> bool:
     _, size, start, choices = desc
     groups, done, sizes = [], [], []
     try:
-        for value in choices[:10]:
+        for value in choices[::max(1, -(-len(choices) // 10))]:      # 多ければ、とびとびに10個まで
             code = write(camera, prop, size, value)
             time.sleep(0.6)
             heads = read_heads(camera, 4)
@@ -191,7 +198,7 @@ def check_values(camera, prop: int, name: str) -> bool:
             for _ in range(10):
                 jpeg = read_frame(camera)[1]
             each = (time.monotonic() - began) / 10
-            say(f"  {value}: {code_text(code)}、{picture_size(jpeg)}、{len(jpeg) // 1024}KB、1コマ {each * 1000:.0f}ミリ秒")
+            say(f"  {value}: {code_text(code)}、{picture_size(jpeg)}、{len(jpeg) // 1024}KB、1コマ {each * 1000:.0f}ミリ秒、見えている範囲 {words(heads[-1], AREA)}")
             keep(f"{name} {value}", heads[-1])
             if code == OK:
                 done.append(value)
@@ -213,8 +220,71 @@ def check_values(camera, prop: int, name: str) -> bool:
     return bool(found) or len(set(sizes)) > 1
 
 
+def check_follow(camera, result: dict):
+    say("■ 2. 拡大したまま枠を動かす")
+    desc = read_desc(camera, ZOOM)
+    if desc is None or len(desc[3]) < 2:
+        return
+    _, size, start, choices = desc
+    home = words(read_frame(camera)[0], FRAME)
+    try:
+        for value in [v for v in choices if v != start][:1] + [choices[len(choices) // 2]]:
+            if write(camera, ZOOM, size, value) != OK:
+                continue
+            for spot in ((1500, 1200), (4500, 2800)):
+                code, _ = camera.call(MOVE_FRAME, *spot)
+                if code in (OK, BUSY):
+                    code = wait_ready(camera, 5)
+                time.sleep(0.6)
+                head = read_heads(camera, 3)[-1]
+                now, area = words(head, FRAME), words(head, AREA)
+                say(f"  拡大 {value}、枠を {spot} へ: {code_text(code)}、枠 {now}、見えている範囲 {area}")
+                if area[0] < 6000:
+                    result["拡大が枠についてくる"] = abs(area[2] - now[0]) < area[0] and abs(area[3] - now[1]) < area[1]
+    finally:
+        write(camera, ZOOM, size, start)
+        camera.call(MOVE_FRAME, *home)
+        wait_ready(camera, 5)
+
+
+def check_button(camera, result: dict):
+    say("■ 3. カメラの拡大ボタン")
+    before = read_heads(camera)
+    input("\n★ カメラの【拡大ボタン（＋の虫めがね）】を2回押して、カメラの画面が拡大されたら Enter: ")
+    time.sleep(0.5)
+    after = read_heads(camera)
+    _, jpeg = read_frame(camera)
+    if jpeg:
+        (HERE / "focus_check_button.jpg").write_bytes(jpeg)
+    keep("ボタン前", before[-1])
+    keep("ボタン後", after[-1])
+    say(f"  見えている範囲: {words(before[-1], AREA)} → {words(after[-1], AREA)}")
+    say("  変わった場所（前 / 後）")
+    show_words(steady_words([before, after]))
+    result["カメラのボタンで拡大される"] = words(before[-1], AREA) != words(after[-1], AREA)
+
+
+def check_zoom(camera, result: dict):
+    code, data = camera.call(GET_PROP_LIST)
+    count = min(int.from_bytes(data[:4], "little"), (len(data) - 4) // 2) if code == OK and len(data) > 4 else 0
+    props = struct.unpack_from(f"<{count}H", data, 4) if count else ()
+    camera_check.log_lines.append("使える項目: " + " ".join(f"{p:04X}" for p in props))
+    say(f"使える項目の一覧: {code_text(code)}、{count}個、映像まわり "
+        + (" ".join(f"{p:04X}" for p in props if 0xD1A0 <= p <= 0xD1BF) or "なし"))
+    say("■ 1. こちらから拡大する（そのまま動かさずに待ってください）")
+    old = write(camera, LIVE_SIZE, 1, 3)
+    say(f"  映像を大きくする: {code_text(old)}")
+    try:
+        result["拡大できる"] = check_values(camera, ZOOM, "拡大")
+        if result["拡大できる"]:
+            check_follow(camera, result)
+        check_button(camera, result)
+    finally:
+        write(camera, LIVE_SIZE, 1, 2)
+
+
 def check_focus(camera, result: dict):
-    say("■ 5. ピントが合ったかどうか")
+    say("■ ピントが合ったかどうか")
     before = read_heads(camera)
     code, _ = camera.call(AF_DRIVE)
     if code in (OK, BUSY):
@@ -250,10 +320,11 @@ def run(args, result: dict):
         say(f"ライブビュー開始: {code_text(code)}")
         if code != OK:
             return
+        check_zoom(camera, result)
+        if not args.all:
+            return
         check_frame(camera, result)
-        say("■ 3. カメラ側の拡大（そのまま動かさずに待ってください）")
-        result["拡大できる"] = check_values(camera, ZOOM, "拡大")
-        say("■ 4. 映像の大きさ")
+        say("■ 映像の大きさ")
         result["映像の大きさを変えられる"] = check_values(camera, LIVE_SIZE, "大きさ")
         check_focus(camera, result)
     finally:
@@ -268,9 +339,12 @@ def run(args, result: dict):
 def main():
     parser = argparse.ArgumentParser(description="ピント枠の位置と拡大を扱えるか確かめる")
     parser.add_argument("--ip", help="カメラの住所（分かっているとき）")
+    parser.add_argument("--all", action="store_true", help="できると分かった項目も試す")
     args = parser.parse_args()
-    result = {"接続": False, "枠の位置を読める": None, "枠を動かせる": None, "拡大できる": None,
-              "映像の大きさを変えられる": None, "ピント合わせの命令が通る": None}
+    result = {"接続": False, "拡大できる": None, "拡大が枠についてくる": None, "カメラのボタンで拡大される": None}
+    if args.all:
+        result.update({"枠の位置を読める": None, "枠を動かせる": None,
+                       "映像の大きさを変えられる": None, "ピント合わせの命令が通る": None})
     try:
         run(args, result)
     except InitRefused as err:
