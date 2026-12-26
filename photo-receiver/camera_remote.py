@@ -24,6 +24,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      見る場所が動く。撮るときは自動で全体に戻る（操作は /view だけ。拡大した映像は全部の画面に出る）
      長く押すと、ピントを合わせてから6倍にする。拡大中は「手前」「奥」でピントを少しずつ動かせる。
      合わせたピントは固定され、撮るときに合わせ直さない（撮り終わるか、解除すると元に戻る）
+ 14. 1分間だれも触らなければ、映像を止めてカメラの電池を節約する。どの画面でも、押すと再開する
+     （シャッターは止まったままでも押せる。タイマーの間と撮影中は止めない）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -82,6 +84,7 @@ OUT_OF_FOCUS, LENS_END, STEP_SMALL = 0xA002, 0xA00C, 0xA00E
 FRAME_SECONDS = 1 / 30      # これより速く受け取っても見た目は変わらず、電池だけ減る
 SLOW_SECONDS = 0.2          # なめらかな映像が要らない間（長いタイマーの待ち時間、写真を見ている間）の、映像の間隔
 IDLE_SECONDS = 10           # 誰も見ていなければライブビューを止める
+REST_SECONDS = 60           # 見ていても、これだけ触らなければライブビューを止める
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
@@ -137,6 +140,8 @@ class Shared:
         self.liked = set()      # ★の付いた写真の番号
         self.watched_at = 0.0
         self.fast_at = 0.0      # なめらかな映像を求められた最後の時刻
+        self.touched_at = 0.0   # どこかの画面で触ったか、撮った最後の時刻
+        self.resting = False    # 触っていないので、映像を止めているか
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.look = LOOKS[0]    # カウントダウンの動き。押した端末で選んだものを、全部の画面に出す
@@ -169,6 +174,9 @@ class Shared:
             for name, value in values.items():
                 setattr(self, name, value)
             self.changed.notify_all()
+
+    def touch(self):
+        self.touched_at = time.monotonic()
 
     def add_photo(self, data: bytes, number: int = 0):
         """number は撮った順の番号。後から受け取った写真も、撮った順に並べる。"""
@@ -300,7 +308,7 @@ class TestLog:
                 self.data["stops"].append([now - passed, passed])
                 changed = True
             elif (shared.connected and not shared.shooting and not shared.receiving
-                    and time.monotonic() - shared.fast_at < 2):      # なめらかに出しているはずの間だけ数える
+                    and not shared.resting and time.monotonic() - shared.fast_at < 2):      # なめらかに出しているはずの間だけ数える
                 self.frames += made
                 self.watched += passed
             connected = shared.connected
@@ -789,6 +797,8 @@ def work(camera: RemoteCamera):
     burst, battery_at = Burst(), 0.0
     moving, then_zoom = None, None      # ピントを動かしている途中なら、終わったときに呼ぶもの（映像は止めずに待つ）
     shared.live_size, shared.nudge = None, 0
+    shared.resting = False
+    shared.touch()
     lock_focus(False)
     order, setting_at = ["mode", *SETTINGS], 0.0
     for name in order:
@@ -800,7 +810,7 @@ def work(camera: RemoteCamera):
                 raise ConnectionError("カメラが接続を切った")
             if live and shared.zoom_wish is not None:
                 write_zoom(camera)
-            if shared.take_order():
+            if not shared.resting and shared.take_order():      # 休んでいたら、映像を始めてから撮る
                 if moving:
                     moving(wait_ready(camera, 2))
                     moving = then_zoom = None
@@ -832,6 +842,7 @@ def work(camera: RemoteCamera):
                 camera.poll_events()
             while not camera.added.empty():
                 handle, number, at = camera.added.get()
+                shared.touch()
                 test_log.count("photos")
                 if burst.is_first((handle, number), at):
                     shared.set(receiving=True)
@@ -842,12 +853,16 @@ def work(camera: RemoteCamera):
             if shared.receiving and not burst.busy():
                 shared.set(receiving=False)
 
-            wanted = began - shared.watched_at < IDLE_SECONDS
+            if shared.shoot_at is not None or shared.left or shared.shooting or shared.receiving or moving:
+                shared.touch()
+            watched = began - shared.watched_at < IDLE_SECONDS
+            wanted = watched and began - shared.touched_at < REST_SECONDS
             if wanted and not live and began >= retry_at:
                 code, _ = camera.call(START_LIVE)
                 if code in (OK, BUSY):
                     code = wait_ready(camera, 5)
                 live = code == OK
+                shared.live_size = None
                 if live and shared.zoomed:      # 見ていない間に止めた後は、全体から始める
                     shared.zoom_wish = 0
                 retry_at = began + 2
@@ -856,6 +871,7 @@ def work(camera: RemoteCamera):
             elif live and not wanted:
                 camera.call(END_LIVE)
                 live = False
+            shared.resting = watched and not wanted
             if live and (began - shared.fast_at < 1 or began - frame_at >= SLOW_SECONDS):
                 frame_at = began
                 code, data = camera.call(LIVE_IMAGE)
@@ -1033,6 +1049,8 @@ PAGE = """<!DOCTYPE html>
   #count.near { align-items:flex-end; font-size:30vmin; padding-bottom:calc(84px + env(safe-area-inset-bottom)); }
   #count.near.late { font-size:38vmin; }
   #count.red { color:#ff6a5e; }
+  #rest { position:fixed; inset:0; width:100%; height:100%; z-index:2; border:0; padding:0 100px; line-height:1.6; background:rgba(0,0,0,.7); font-size:18px; font-weight:700; }
+  .showing #rest { display:none; }
   #edge { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   #delays { width:min(340px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
@@ -1095,6 +1113,7 @@ PAGE = """<!DOCTYPE html>
 <img id="ghost" alt="" hidden>
 <img id="photo" alt="撮った写真" hidden>
 <svg id="shutter" aria-hidden="true" hidden></svg>
+<button id="rest" hidden></button>
 <canvas id="edge" aria-hidden="true" hidden></canvas>
 <div id="battery" hidden><svg width="20" height="12" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1" y="1" width="15.5" height="10" rx="2.5"/><path d="M18.7 4.5v3" stroke-linecap="round"/><rect id="batteryBar" x="3" y="3" width="11.5" height="6" rx="1" fill="currentColor" stroke="none"/></svg><span id="batteryText"></span></div>
 <div id="status" role="status">つないでいます</div>
@@ -1176,6 +1195,8 @@ function draw() {
     $('battery').classList.toggle('low', battery <= 20);
     $('batteryBar').setAttribute('width', 11.5 * battery / 100);
   }
+  $('rest').hidden = lost || !state.resting;
+  if ($('rest').hidden) $('rest').textContent = '電池の節約中　押すと映像を再開';
   $('testBtn').hidden = lost;
   if (!lost) {
     $('testBtn').textContent = state.test === null ? 'テスト開始' : state.test < 0 ? 'テスト結果' : 'テスト中 ' + state.test + '分';
@@ -1813,6 +1834,18 @@ function toSensor(dx, dy) {
   const a = -turned * Math.PI / 180, k = view.w / (live.width * Math.min(viewW() / live.width, viewH() / live.height) * turnSize);
   return [(dx * Math.cos(a) - dy * Math.sin(a)) * k, (dx * Math.sin(a) + dy * Math.cos(a)) * k];
 }
+// 触っている間は映像を止めないように、触ったことを知らせる
+let wokeAt = -Infinity;
+function wake() {
+  const resting = state && state.resting;
+  if (!resting && performance.now() - wokeAt < 10000) return;
+  wokeAt = performance.now();
+  if (resting) $('rest').textContent = '映像を再開しています';
+  fetch('/api/wake', { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) }).catch(() => {});
+}
+document.addEventListener('pointerdown', wake, true);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) wake(); });
+wake();
 async function ask(path, busy) {
   try {
     const res = await fetch(path, { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
@@ -2305,6 +2338,7 @@ class Handler(BaseHTTPRequestHandler):
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "look": shared.look, "version": VERSION,
                          "liked": sorted(shared.liked),
+                         "resting": shared.resting,
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
@@ -2360,11 +2394,15 @@ class Handler(BaseHTTPRequestHandler):
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
-                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock") or self.headers.get("X-Remote") != "1"
+                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
+            return
+        shared.touch()
+        if url.path == "/api/wake":
+            self._send(b"", "text/plain")
             return
         if url.path == "/api/test":
             iphone = query.get("iphone", [""])[0]
