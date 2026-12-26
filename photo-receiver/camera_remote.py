@@ -15,6 +15,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
  10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）
  11. シャッタースピード・絞り・ISO感度を変える（/view だけ。カメラのダイヤルも使える）
+ 12. テスト記録（電池・接続の途切れ・映像の速さを自動で残し、終わりに結果を文字で出す。/view だけ）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -48,6 +49,7 @@ import socket
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from camera_check import (
@@ -85,6 +87,10 @@ LONG_SECONDS = 2            # これ以上の露光は、残り時間を画面�
 SHOT_SECONDS = 2 * 900 + 120    # 撮り終わるのを待つ長さ。一番長い露光（15分）と、同じだけかかるノイズ低減の分
 WORKING = (BUSY, 0xA200, 0xA201, 0xA202)    # カメラが撮影中・処理中のときの返事
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
+TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト記録。始めるたびに新しくなる
+TEST_ROW_SECONDS = 60       # 電池と映像の速さを残す間隔（細かく書くと、それ自体が電池を使う）
+TEST_PAUSE_SECONDS = 10     # 1秒ごとの見回りがこれ以上空いたら、リモコンが止まっていたとみなす
+TEST_RESUME_SECONDS = 3600  # 途中で落ちても、この間に起動し直せばテストを続ける
 BURST_GAP = 2               # 続けて撮るときの、撮り終えてから次までの秒数
 
 stop = threading.Event()
@@ -148,6 +154,196 @@ class Shared:
 
 
 shared = Shared()
+
+
+class TestLog:
+    """屋外テストの記録。見回り（run）が1秒ごとに今の状態を見て、1分ごとと、何か起きたときだけ書き込む。
+
+    時刻は time.time() で持つ。a-Shellが裏で止まっている間も進み、止まっていた長さが分かるため。
+    """
+
+    ANSWERS = {"see": ("画面", ("よく見えた", "見にくい", "見えない")),
+               "sound": ("合図の音", ("よく聞こえた", "近くだけ", "聞こえない")),
+               "heat": ("iPhoneの熱", ("普通", "温かい", "熱い"))}
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.data = {}          # 空なら、まだ一度もテストしていない
+        self.running = False
+        self.was_connected = False
+        self._restart_row()
+
+    def _restart_row(self):
+        self.last = self.row_at = time.time()
+        self.frame_id, self.frames, self.watched = shared.frame_id, 0, 0.0
+
+    def load(self):
+        """前回の記録を読む。途中で落ちたテストは続きから、古すぎれば最後に書いた時刻で終わりにする。"""
+        try:
+            data = json.loads(TEST_FILE.read_text("utf-8"))
+            self._report(data)      # 壊れていれば、ここで分かる
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+            return
+        with self.lock:
+            self.data = data
+            if data["end"]:
+                return
+            now, seen = time.time(), data["seen"]
+            self._close_drop(seen)
+            if now - seen > TEST_RESUME_SECONDS:
+                data["end"] = seen
+            else:
+                data["stops"].append([seen, now - seen])
+                self.running = True
+                self._restart_row()
+            self._save()
+
+    def _save(self):
+        self.data["seen"] = time.time() if self.running else self.data["end"] or time.time()
+        try:            # 書いている途中で落ちても、前の記録を壊さない
+            draft = TEST_FILE.with_name("remote_test.new.json")
+            draft.write_text(json.dumps(self.data, ensure_ascii=False), "utf-8")
+            os.replace(draft, TEST_FILE)
+        except OSError as err:
+            print(f"テスト記録を保存できません（{err}）", flush=True)
+
+    def _close_drop(self, at: float):
+        drops = self.data["drops"]
+        if drops and drops[-1][1] is None:
+            drops[-1][1] = max(0, at - drops[-1][0])
+
+    def _add_row(self, now: float):
+        self.data["rows"].append([now, shared.battery,
+                                  round(self.frames / self.watched, 1) if self.watched >= 5 else None])
+        self.row_at, self.frames, self.watched = now, 0, 0.0
+
+    def start(self, iphone: int) -> bool:
+        with self.lock:
+            if self.running:
+                return False
+            now = time.time()
+            self.data = {"start": now, "end": None, "seen": now, "iphone": [iphone, None], "rows": [],
+                         "drops": [], "stops": [], "counts": {}, "answers": {}}
+            self.running, self.was_connected = True, shared.connected
+            self._restart_row()
+            self._add_row(now)
+            self._save()
+            return True
+
+    def finish(self, iphone: int, answers: dict) -> bool:
+        with self.lock:
+            if not self.running:
+                return False
+            self.tick()
+            now = time.time()
+            self._close_drop(now)
+            self._add_row(now)
+            self.data.update(end=now, answers=answers)
+            self.data["iphone"][1] = iphone
+            self.running = False
+            self._save()
+            return True
+
+    def count(self, name: str):
+        with self.lock:
+            if self.running:
+                self.data["counts"][name] = self.data["counts"].get(name, 0) + 1
+
+    def tick(self):
+        with self.lock:
+            now = time.time()
+            passed, self.last = now - self.last, now
+            made, self.frame_id = shared.frame_id - self.frame_id, shared.frame_id
+            if not self.running:
+                return
+            changed = False
+            if passed >= TEST_PAUSE_SECONDS:
+                self.data["stops"].append([now - passed, passed])
+                changed = True
+            elif (shared.connected and not shared.shooting and not shared.receiving
+                    and time.monotonic() - shared.watched_at < 2):      # 映像を出しているはずの間だけ数える
+                self.frames += made
+                self.watched += passed
+            connected = shared.connected
+            if self.was_connected and not connected:
+                self.data["drops"].append([now, None, shared.message])
+                changed = True
+            elif connected and not self.was_connected:
+                self._close_drop(now)
+                changed = True
+            self.was_connected = connected
+            if now - self.row_at >= TEST_ROW_SECONDS:
+                self._add_row(now)
+                changed = True
+            if changed:
+                self._save()
+
+    def run(self):
+        while not stop.wait(1):
+            self.tick()
+
+    def close(self):
+        with self.lock:
+            if self.running:
+                self._save()
+
+    def minutes(self):
+        """テスト中なら始めてからの分、終わっていれば -1、一度もしていなければ None。"""
+        with self.lock:
+            return int((time.time() - self.data["start"]) / 60) if self.running else -1 if self.data else None
+
+    def report(self) -> str:
+        with self.lock:
+            return self._report(self.data) if self.data else ""
+
+    @staticmethod
+    def _report(data: dict) -> str:
+        begin, end = data["start"], data["end"] or time.time()
+
+        def clock(at):
+            return time.strftime("%H:%M", time.localtime(at))
+
+        def length(seconds):
+            seconds = round(seconds)
+            return f"{seconds}秒" if seconds < 60 else f"{seconds // 60}分{seconds % 60}秒"
+
+        def battery(name, first, last, seconds):
+            if first is None or last is None:
+                return f"{name}の電池: {'不明' if first is None else f'{first}%'}→{'不明' if last is None else f'{last}%'}"
+            text, used = f"{name}の電池: {first}→{last}%", first - last
+            if used > 0 and seconds >= 60:
+                text += f"（満充電で約{seconds / used * 100 / 3600:.1f}時間{'・減りが少なく目安' if used < 5 else ''}）"
+            elif used < 0:
+                text += "（増えたため計算なし）"
+            return text
+
+        def total(items):
+            return sum(end - item[0] if item[1] is None else item[1] for item in items)
+
+        rows, drops, stops, counts = data["rows"], data["drops"], data["stops"], data["counts"]
+        known = [(row[0], row[1]) for row in rows if row[1] is not None] or [(begin, None)]
+        lines = [f"テスト記録 {time.strftime('%m/%d', time.localtime(begin))} {clock(begin)}〜{clock(end)}（{length(end - begin)}）",
+                 battery("iPhone", *data["iphone"], end - begin),
+                 battery("カメラ", known[0][1], known[-1][1], known[-1][0] - known[0][0])]
+        lines.append(f"カメラとの途切れ: {len(drops)}回" + (f"（合計{length(total(drops))}）" if drops else ""))
+        for at, seconds, why in drops[-5:]:
+            lines.append(f"  {clock(at)} {'戻らず' if seconds is None else length(seconds)} {why}")
+        lines.append(f"リモコンの停止: {len(stops)}回" + (f"（合計{length(total(stops))}）" if stops else ""))
+        for at, seconds in stops[-5:]:
+            lines.append(f"  {clock(at)} {length(seconds)}")
+        step = max(1, math.ceil(len(rows) / 12))        # 長いテストでも1行に収める
+        speeds = [[row[2] for row in rows[i:i + step] if row[2] is not None] for i in range(1, len(rows), step)]
+        if any(speeds):
+            lines.append(f"映像のコマ数/秒（約{step}分ごと）: "
+                         + " ".join(f"{sum(part) / len(part):.0f}" if part else "-" for part in speeds))
+        lines.append(f"撮影: 合図{counts.get('shots', 0)}回、撮れず{counts.get('failed', 0)}回、"
+                     f"タイマー{counts.get('timers', 0)}回、カードに{counts.get('photos', 0)}枚")
+        for key, (name, choices) in TestLog.ANSWERS.items():
+            lines.append(f"{name}: {choices[data['answers'][key]] if key in data['answers'] else '未回答'}")
+        return "\n".join(lines)
+
+
+test_log = TestLog()
 
 
 # ===== カメラ係 =====
@@ -244,6 +440,9 @@ def shoot(camera: RemoteCamera):
             shared.set(notice="ピントが合わず、撮れませんでした")
         elif code != OK:
             shared.set(notice=f"撮れませんでした（{code_text(code)}）")
+        test_log.count("shots")
+        if code != OK:
+            test_log.count("failed")
         go_on = code in (OK, OUT_OF_FOCUS)      # カードがいっぱいなどのときは、続きもやめる
     finally:
         if long:
@@ -470,6 +669,7 @@ def work(camera: RemoteCamera):
                 camera.poll_events()
             while not camera.added.empty():
                 handle, number, at = camera.added.get()
+                test_log.count("photos")
                 if burst.is_first((handle, number), at):
                     shared.set(receiving=True)
                     fetch_photo(camera, handle, number)
@@ -599,6 +799,24 @@ PAGE = """<!DOCTYPE html>
     display:flex; align-items:center; gap:5px; pointer-events:none; font-variant-numeric:tabular-nums; }
   #battery.low { background:#c3201c; }
   .showing #battery, .watch #battery { display:none; }
+  #testBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
+    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; }
+  #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
+  .showing #testBtn, .comparing #testBtn, .watch #testBtn { display:none; }
+  #test { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
+    border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
+  #test::backdrop { background:rgba(0,0,0,.5); }
+  #test h2 { margin:0 0 8px; font-size:16px; }
+  #test p { margin:0 0 8px; font-size:14px; }
+  #test label, #test .ask p { display:block; margin:12px 0 6px; font-size:14px; font-weight:600; }
+  #test select { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#3a3a3c; color:#fff; font:inherit; }
+  #test .ask div { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
+  #test button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #test .ask button { margin:0; font-size:13px; }
+  #test button.on { background:#ffe11a; color:#201c00; }
+  #test button:disabled { opacity:.4; }
+  #testText { display:block; width:100%; height:400px; max-height:55vh; padding:10px; border:0; border-radius:12px; background:#000; color:#fff;
+    font:13px/1.5 system-ui,-apple-system,"Hiragino Sans",sans-serif; resize:none; -webkit-user-select:text; user-select:text; }
   #settings { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:flex; align-items:center; white-space:nowrap;
     bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:24px; background:rgba(0,0,0,.6); padding:0 6px; }
   #settings span { padding:0 4px 0 10px; font-size:14px; font-weight:700; opacity:.75; }
@@ -697,6 +915,12 @@ PAGE = """<!DOCTYPE html>
 <h2>続けて撮る回数</h2><div id="shotPick"></div>
 <h2>撮る合図の音</h2><div id="soundPick"></div>
 <button id="delaysEnd">閉じる</button></dialog>
+<button id="testBtn" hidden></button>
+<dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
+<div id="testForm"><p id="testNote"></p><label for="testIphone">今のiPhoneの電池残量</label><select id="testIphone"></select>
+<div id="testAsks"></div><button id="testGo"></button></div>
+<div id="testDone"><textarea id="testText" readonly aria-label="テスト結果"></textarea><button id="testCopy">結果をコピー</button><button id="testNew">結果を消して、新しく始める</button></div>
+<button id="testEnd">閉じる</button></dialog>
 <button id="shoot" aria-label="シャッターを切る" disabled></button>
 <script>
 const $ = id => document.getElementById(id);
@@ -728,6 +952,11 @@ function draw() {
     $('battery').setAttribute('aria-label', 'カメラの電池 ' + battery + '%');
     $('battery').classList.toggle('low', battery <= 20);
     $('batteryBar').setAttribute('width', 11.5 * battery / 100);
+  }
+  $('testBtn').hidden = lost;
+  if (!lost) {
+    $('testBtn').textContent = state.test === null ? 'テスト開始' : state.test < 0 ? 'テスト結果' : 'テスト中 ' + state.test + '分';
+    $('testBtn').classList.toggle('on', state.test !== null && state.test >= 0);
   }
   shootBtn.disabled = lost || !state.connected || (state.shooting && !state.left) || sending;
   const counting = ordered();
@@ -1428,6 +1657,78 @@ $('timer').onclick = () => { drawChoices(); $('delays').showModal(); };
 $('delaysEnd').onclick = () => $('delays').close();
 $('delays').onclick = e => { if (e.target === $('delays')) $('delays').close(); };   // 外側を押したら閉じる
 $('delays').onclose = () => { if (!armed) stopSound(); };
+
+// ===== テスト記録（電池や途切れは、iPhoneの中のサーバーが自動で残す） =====
+const ASKS = __ASKS__;
+let answers = {}, testing = false;      // testing: 画面を開いたとき、テスト中だったか
+$('testIphone').append(new Option('選ぶ', ''), ...Array.from({ length: 100 }, (_, i) => new Option(100 - i + '%', 100 - i)));
+for (const [key, [name, choices]] of Object.entries(ASKS)) {
+  const box = document.createElement('div'), row = document.createElement('div');
+  box.className = 'ask';
+  box.append(Object.assign(document.createElement('p'), { textContent: name }), row);
+  row.append(...choices.map((text, i) => {
+    const button = Object.assign(document.createElement('button'), { textContent: text });
+    button.onclick = () => { answers[key] = i; drawAnswers(); };
+    return button;
+  }));
+  $('testAsks').append(box);
+}
+function drawAnswers() {
+  Object.keys(ASKS).forEach((key, n) => [...$('testAsks').children[n].querySelectorAll('button')].forEach((button, i) => {
+    button.classList.toggle('on', answers[key] === i);
+    button.setAttribute('aria-pressed', answers[key] === i);
+  }));
+}
+function showTestForm(running) {
+  testing = running;
+  answers = {};
+  drawAnswers();
+  $('testTitle').textContent = running ? 'テストを終える' : 'テストを始める';
+  $('testNote').textContent = running ? '電池残量を選び、下の3つに答えてください。' : 'このあとは普段どおりに撮るだけです。電池や接続の途切れは自動で記録します。';
+  $('testIphone').value = '';
+  $('testAsks').hidden = !running;
+  $('testGo').textContent = running ? 'テスト終了' : 'テスト開始';
+  $('testGo').disabled = true;
+  $('testForm').hidden = false;
+  $('testDone').hidden = true;
+}
+async function showTestResult() {
+  const res = await fetch('/api/test', { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+  if (!res.ok) throw 0;
+  $('testText').value = await res.text();
+  $('testTitle').textContent = 'テスト結果';
+  $('testCopy').textContent = '結果をコピー';
+  $('testForm').hidden = true;
+  $('testDone').hidden = false;
+}
+$('testBtn').onclick = async () => {
+  try {
+    if (state.test !== null && state.test < 0) await showTestResult(); else showTestForm(state.test !== null);
+    $('test').showModal();
+  } catch { say('iPhoneに届きませんでした'); }
+};
+$('testIphone').onchange = () => { $('testGo').disabled = !$('testIphone').value; };
+$('testGo').onclick = async () => {
+  $('testGo').disabled = true;
+  const query = new URLSearchParams({ act: testing ? 'end' : 'start', iphone: $('testIphone').value, ...answers });
+  try {
+    const res = await fetch('/api/test?' + query, { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw 0;
+    if (testing) await showTestResult(); else $('test').close();
+  } catch { $('testNote').textContent = 'うまくいきませんでした。一度閉じて、もう一度開いてください。'; $('testGo').disabled = false; }
+};
+$('testCopy').onclick = async () => {
+  const box = $('testText');
+  box.focus();
+  box.setSelectionRange(0, box.value.length);
+  let ok = document.execCommand('copy');      // httpの住所では、新しい方式のコピーが使えない
+  if (!ok) try { await navigator.clipboard.writeText(box.value); ok = true; } catch {}
+  $('testCopy').textContent = ok ? 'コピーしました' : 'コピーできません。画面を撮ってください';
+};
+$('testNew').onclick = () => showTestForm(false);
+$('testEnd').onclick = () => $('test').close();
+$('test').onclick = e => { if (e.target === $('test')) $('test').close(); };   // 外側を押したら閉じる
+
 shootBtn.onclick = async () => {
   hidePhoto();
   const cancel = ordered();
@@ -1451,7 +1752,7 @@ $('last').onclick = () => photoOpen ? hidePhoto() : openPhoto();
 watchState();
 watchLive();
 </script></body></html>
-"""
+""".replace("__ASKS__", json.dumps(TestLog.ANSWERS, ensure_ascii=False))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1503,6 +1804,7 @@ class Handler(BaseHTTPRequestHandler):
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
+            state["test"] = test_log.minutes()
             self._send(json.dumps(state).encode(), "application/json")
         elif url.path == "/api/frame":
             shared.watched_at = time.monotonic()
@@ -1522,6 +1824,8 @@ class Handler(BaseHTTPRequestHandler):
             # 番号ごとに中身は変わらないので、見返すときに読み直させない
             self._send(data, "image/jpeg" if data else "text/plain", 200 if data else 404,
                        cache="private, max-age=86400" if data else "no-store")
+        elif url.path == "/api/test":
+            self._send(test_log.report().encode(), "text/plain; charset=utf-8")
         elif url.path in ("/stop", "/stop-old"):
             # photo_receiver.py と同じ約束。止められるのは動いている機器自身だけで、
             # /stop-old は、起動したばかりなら止めない
@@ -1545,11 +1849,21 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
-        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set") or self.headers.get("X-Remote") != "1"
+        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS)):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
+            return
+        if url.path == "/api/test":
+            iphone = query.get("iphone", [""])[0]
+            ready = iphone in map(str, range(1, 101))
+            if ready and query.get("act") == ["start"]:
+                ready = test_log.start(int(iphone))
+            elif ready:
+                ready = test_log.finish(int(iphone), {key: int(query[key][0]) for key in TestLog.ANSWERS
+                                                      if query.get(key, [""])[0] in ("0", "1", "2")})
+            self._send(b"", "text/plain", 200 if ready else 409)
             return
         with shared.changed:
             if url.path == "/api/set":
@@ -1573,6 +1887,8 @@ class Handler(BaseHTTPRequestHandler):
                 if ready:
                     shared.shoot_at = time.monotonic() + int(delay)
                     shared.left = shared.total = int(count)
+        if ready and url.path == "/api/shoot" and delay != "0":
+            test_log.count("timers")
         self._send(b"", "text/plain", 200 if ready else 409)
 
 
@@ -1639,6 +1955,8 @@ def main():
     worker = threading.Thread(target=camera_loop, daemon=True,
                               args=(args.ip, bytes.fromhex(state["guid"])))
     worker.start()
+    test_log.load()
+    threading.Thread(target=test_log.run, daemon=True).start()
     if not args.no_open:        # 待ち受けが始まってから、a-Shellの中のブラウザで開く
         opener = threading.Timer(
             3, os.system, [f"internalbrowser http://127.0.0.1:{args.port}/view"])
@@ -1650,6 +1968,7 @@ def main():
         print()
     finally:
         stop.set()
+        test_log.close()
         worker.join(5)      # ライブビューを止めてから離れる
     print("止めました")
 
