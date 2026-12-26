@@ -26,7 +26,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      合わせたピントは固定され、撮るときに合わせ直さない（撮り終わるか、解除すると元に戻る）
  14. 1分間だれも触らなければ、映像を止めてカメラの電池を節約する。どの画面でも、押すと再開する
      （シャッターは止まったままでも押せる。タイマーの間と撮影中は止めない）
-     止めたくないときは「自動停止」を切にする（全部の画面に効く。起動し直すと1分に戻る）
+     「自動停止」を押すと、1分・30秒・切に替わる（全部の画面に効く。起動し直すと1分に戻る）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -85,7 +85,7 @@ OUT_OF_FOCUS, LENS_END, STEP_SMALL = 0xA002, 0xA00C, 0xA00E
 FRAME_SECONDS = 1 / 30      # これより速く受け取っても見た目は変わらず、電池だけ減る
 SLOW_SECONDS = 0.2          # なめらかな映像が要らない間（長いタイマーの待ち時間、写真を見ている間）の、映像の間隔
 IDLE_SECONDS = 10           # 誰も見ていなければライブビューを止める
-REST_SECONDS = 60           # 見ていても、これだけ触らなければライブビューを止める
+REST_SECONDS = (60, 30, 0)  # 見ていても、これだけ触らなければライブビューを止める。最初の値で始まる。0は止めない
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
@@ -142,7 +142,7 @@ class Shared:
         self.watched_at = 0.0
         self.fast_at = 0.0      # なめらかな映像を求められた最後の時刻
         self.touched_at = 0.0   # どこかの画面で触ったか、撮った最後の時刻
-        self.may_rest = True    # 触っていなければ映像を止めてよいか
+        self.rest_after = REST_SECONDS[0]   # 触らなければ映像を止めるまでの秒数。0は止めない
         self.resting = False    # 触っていないので、映像を止めているか
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
@@ -858,7 +858,7 @@ def work(camera: RemoteCamera):
             if shared.shoot_at is not None or shared.left or shared.shooting or shared.receiving or moving:
                 shared.touch()
             watched = began - shared.watched_at < IDLE_SECONDS
-            wanted = watched and (not shared.may_rest or began - shared.touched_at < REST_SECONDS)
+            wanted = watched and (not shared.rest_after or began - shared.touched_at < shared.rest_after)
             if wanted and not live and began >= retry_at:
                 code, _ = camera.call(START_LIVE)
                 if code in (OK, BUSY):
@@ -1205,8 +1205,8 @@ function draw() {
   if ($('rest').hidden) $('rest').textContent = '電池の節約中　押すと映像を再開';
   $('testBtn').hidden = $('restBtn').hidden = lost;
   if (!lost) {
-    $('restBtn').textContent = '自動停止 ' + (state.mayRest ? '1分' : '切');
-    $('restBtn').classList.toggle('on', !state.mayRest);
+    $('restBtn').textContent = '自動停止 ' + delayText(state.restAfter);
+    $('restBtn').classList.toggle('on', !state.restAfter);
   }
   if (!lost) {
     $('testBtn').textContent = state.test === null ? 'テスト開始' : state.test < 0 ? 'テスト結果' : 'テスト中 ' + state.test + '分';
@@ -1894,7 +1894,7 @@ live.addEventListener('pointerup', e => {
 live.addEventListener('contextmenu', e => e.preventDefault());
 for (const button of document.querySelectorAll('#focusBar [data-by]'))
   button.onclick = () => ask('/api/nudge?by=' + button.dataset.by, '撮影の間は、ピントを動かせません');
-$('restBtn').onclick = () => ask('/api/rest?on=' + (state && state.mayRest ? 0 : 1), '変えられませんでした');
+$('restBtn').onclick = () => state && ask('/api/rest?after=' + ({ 60: 30, 30: 0 }[state.restAfter] ?? 60), '変えられませんでした');
 $('unlockBtn').onclick = () => ask('/api/unlock', '解除できませんでした');
 $('zoomBtn').onclick = () => {
   if (!view) return;
@@ -2349,7 +2349,7 @@ class Handler(BaseHTTPRequestHandler):
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total,
                          "look": shared.look, "version": VERSION,
                          "liked": sorted(shared.liked),
-                         "resting": shared.resting, "mayRest": shared.may_rest,
+                         "resting": shared.resting, "restAfter": shared.rest_after,
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
@@ -2413,7 +2413,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         shared.touch()
         if url.path == "/api/rest":
-            shared.may_rest = query.get("on") != ["0"]
+            after = query.get("after", [""])[0]
+            if after not in map(str, REST_SECONDS):
+                self._send(b"", "text/plain", 409)
+                return
+            shared.rest_after = int(after)
         if url.path in ("/api/wake", "/api/rest"):
             self._send(b"", "text/plain")
             return
