@@ -11,7 +11,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      3回・5回続けて撮る、撮る瞬間を音で知らせる、もできる（音は押した端末で鳴る）。
      残り10秒からの動きは、絞りが閉じる・光のふちが減る、の2つから選ぶ（全部の画面に出る）
   6. 撮られる人のための、映像の左右反転。カメラを縦に構えると、映像も縦になる
-     （全部の画面で自動。「回転」ボタンで直すこともでき、次に持ち替えるまで続く）
+     （「横のまま」を押した端末では回さない。端末も横にして、大きく見たいとき用）
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
@@ -77,8 +77,8 @@ KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
-TURNS = (0, 90, 270)        # 映像を時計回りに回す角度
-# 映像1コマごとに付く情報の、カメラの向きの場所と値（Z5IIで確かめた。横・縦でボタンが上・縦でボタンが下）
+# 映像1コマごとに付く情報の、カメラの向きの場所と、値ごとの映像を時計回りに回す角度
+# （Z5IIで確かめた。0は横、1は縦でボタンが上、2は縦でボタンが下）
 HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
 SHOT_COUNTS = (1, 3, 5)     # 1回の注文でシャッターを切る回数
 # 変えられる設定。シャッタースピードは、規格の番号（500D）だと値が丸められるのでNikon独自の番号を使う
@@ -652,7 +652,6 @@ def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at = False, 0.0, 0.0
     burst, battery_at = Burst(), 0.0
-    held = None             # カメラの向き。変わったときだけ映像を回す（ボタンで直した分を残すため）
     order, setting_at = ["mode", *SETTINGS], 0.0
     for name in order:
         read_setting(camera, name)
@@ -704,9 +703,8 @@ def work(camera: RemoteCamera):
                 code, data = camera.call(LIVE_IMAGE)
                 start = data.find(b"\xff\xd8\xff")
                 if code == OK and start >= 0:
-                    if start > HELD_AT and data[HELD_AT] != held and data[HELD_AT] in HELD:
-                        held = data[HELD_AT]
-                        shared.turn = HELD[held]
+                    if start > HELD_AT:         # 知らない値なら、直前の向きのまま
+                        shared.turn = HELD.get(data[HELD_AT], shared.turn)
                     if data[start:] != shared.frame:
                         shared.set(frame=data[start:], frame_id=shared.frame_id + 1)
                 elif code != BUSY:      # 再生画面を開いたときなど、映像が止まった
@@ -807,7 +805,7 @@ PAGE = """<!DOCTYPE html>
   #tools button.on { background:#ffe11a; color:#201c00; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
   .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、★の位置を動かさない */
-  .showing #mirrorBtn, .showing #turnBtn, .watch #turnBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
+  .showing #mirrorBtn, .showing #turnBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
@@ -922,7 +920,7 @@ PAGE = """<!DOCTYPE html>
 <button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
 <button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
-<button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="9" width="11" height="11" rx="2"/><path d="M10 3.5h4a5 5 0 0 1 5 5V12"/><path d="M16 9.5l3 3 2.5-3"/></svg>回転</button>
+<button id="turnBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg>横のまま</button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
@@ -1553,26 +1551,15 @@ $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle
 
 // ===== カメラを縦に構えたときの回転 =====
 // カメラから届く映像は、縦に構えても横長のまま。向きは1コマごとに届くので、それに合わせて回す
-// ボタンは、自動と違う向きにしたいとき用。押すたびに 横 → 縦（ボタンが上） → 縦（ボタンが下） と替える
-const TURNS = [0, 270, 90];
-let turned = -1, turnUntil = 0;     // turnUntil: 押した直後は、古いコマの向きに戻さない
-function drawTurn(turn) {
+let cameraTurn = 0, turned = 0, keepWide = false;      // keepWide: この端末では回さない
+function drawTurn() {
+  const turn = keepWide ? 0 : cameraTurn;
   if (turn === turned) return;
   turned = turn;
   document.body.style.setProperty('--turn', turn + 'deg');
   document.body.classList.toggle('turned', turn > 0);
-  $('turnBtn').classList.toggle('on', turn > 0);
-  $('turnBtn').setAttribute('aria-label', '映像の回転 ' + ['なし', '縦（ボタンが上）', '縦（ボタンが下）'][TURNS.indexOf(turn)]);
 }
-$('turnBtn').onclick = async () => {
-  const turn = TURNS[(TURNS.indexOf(turned) + 1) % TURNS.length];
-  turnUntil = performance.now() + 1000;
-  drawTurn(turn);
-  try {
-    const res = await fetch('/api/turn?to=' + turn, { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
-    if (!res.ok) throw 0;
-  } catch { turnUntil = 0; say('映像を回せませんでした'); }
-};
+$('turnBtn').onclick = () => { keepWide = !keepWide; press('turnBtn', keepWide); drawTurn(); };
 
 // ===== 前の写真を映像に重ねる =====
 // 重ねた写真は、次を撮っても替えない（同じ1枚に合わせ続けるため）
@@ -1641,7 +1628,8 @@ async function watchLive() {
           live.width = image.naturalWidth;
           live.height = image.naturalHeight;
         }
-        if (performance.now() > turnUntil) drawTurn(+res.headers.get('X-Turn'));
+        cameraTurn = +res.headers.get('X-Turn');
+        drawTurn();
         live.getContext('2d').drawImage(image, 0, 0);
         live.hidden = false;
       } catch {}                            // 壊れた1コマは飛ばし、前の絵を残す
@@ -2025,7 +2013,7 @@ class Handler(BaseHTTPRequestHandler):
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
-        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test", "/api/turn") or self.headers.get("X-Remote") != "1"
+        if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
@@ -2048,11 +2036,6 @@ class Handler(BaseHTTPRequestHandler):
                 ready = setting["ok"] and value in map(str, setting["list"])
                 if ready:
                     shared.wishes[name] = int(value)
-            elif url.path == "/api/turn":
-                wanted = query.get("to", [""])[0]
-                ready = wanted in map(str, TURNS)
-                if ready:
-                    shared.set(turn=int(wanted), frame_id=shared.frame_id + 1)      # 今の1コマを、新しい向きで送り直す
             elif url.path == "/api/cancel":
                 ready = shared.shoot_at is not None or shared.left > 0
                 shared.shoot_at, shared.left = None, 0
