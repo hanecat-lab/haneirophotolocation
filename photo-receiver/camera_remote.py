@@ -12,7 +12,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      残り10秒からの動きは、絞りが閉じる・光のふちが減る、の2つから選ぶ（全部の画面に出る）
   6. 撮られる人のための、映像の左右反転。カメラを縦に構えると、映像も縦になる
      （端末ごとに「横のまま」「縦のまま」も選べる。「縦のまま」は、縦画面いっぱいに横の映像を出し、
-     ボタンや文字も回す。端末の上側を左にして、横に持って見る）
+     ボタンや文字も回す。端末を横に持って見る。上側が左か右かは「上下」で替える）
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
@@ -778,6 +778,8 @@ PAGE = """<!DOCTYPE html>
     transform:rotate(var(--turn)); }
   /* 縦のまま。画面全体を横長の箱にして、時計回りに回す。小さい画面（dialog）は箱の外に出るので、別に回す */
   .spin #ui { position:fixed; left:0; top:0; width:100dvh; height:100dvw; transform-origin:0 0; transform:translateX(100dvw) rotate(90deg); }
+  .spin.flip #ui { transform:translateY(100dvh) rotate(-90deg); }
+  body:not(.spin) #flipBtn { display:none; }
   .turned.mirror #live, .turned.mirror #ghost { transform:scaleX(-1) rotate(var(--turn)); }
   #photo { z-index:2; touch-action:none; -webkit-touch-callout:none; -webkit-user-drag:none; }
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
@@ -808,7 +810,7 @@ PAGE = """<!DOCTYPE html>
   #tools button.on { background:#ffe11a; color:#201c00; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
   .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、★の位置を動かさない */
-  .showing #mirrorBtn, .showing #turnBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
+  .showing #mirrorBtn, .showing #turnBtn, .showing #flipBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
@@ -912,6 +914,8 @@ PAGE = """<!DOCTYPE html>
   .spin #delays, .spin #test { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
     left:calc(50dvw - min(320px,50dvh - 16px)); transform:rotate(90deg); }
   .spin #choose { width:100dvh; max-width:none; margin:0; inset:0 auto auto 0; transform-origin:0 0; transform:rotate(90deg) translateY(-100%); }
+  .spin.flip #delays, .spin.flip #test { transform:rotate(-90deg); }
+  .spin.flip #choose { transform:translate(100dvw,100dvh) rotate(-90deg) translateY(-100%); }
 </style></head><body><div id="ui">
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
 <img id="ghost" alt="" hidden>
@@ -926,6 +930,7 @@ PAGE = """<!DOCTYPE html>
 <button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
 <button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
+<button id="flipBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18V4M3 8l4-4 4 4M15 4v14M11 14l4 4 4-4"/></svg>上下</button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
@@ -953,13 +958,15 @@ PAGE = """<!DOCTYPE html>
 </div><script>
 const $ = id => document.getElementById(id);
 const live = $('live'), photo = $('photo'), statusBox = $('status'), shootBtn = $('shoot');
-// 「縦のまま」で画面全体（#ui）を時計回りに回している間は、大きさと指の場所を、回した中での値に読み替える
-let spin = false;
+// 「縦のまま」で画面全体（#ui）を回している間は、大きさと指の場所を、回した中での値に読み替える
+let spin = false, flip = false;     // spin: 時計回りに回している。flip: さらに上下を逆にしている
 const viewW = () => spin ? innerHeight : innerWidth, viewH = () => spin ? innerWidth : innerHeight;
-const atX = e => spin ? e.clientY : e.clientX, atY = e => spin ? innerWidth - e.clientX : e.clientY;
+const atX = e => !spin ? e.clientX : flip ? innerHeight - e.clientY : e.clientY;
+const atY = e => !spin ? e.clientY : flip ? e.clientX : innerWidth - e.clientX;
 function boxOf(element) {
   const r = element.getBoundingClientRect();
-  return spin ? { x: r.y, y: innerWidth - r.right, width: r.height, height: r.width } : r;
+  if (!spin) return r;
+  return { x: flip ? innerHeight - r.bottom : r.y, y: flip ? r.x : innerWidth - r.right, width: r.height, height: r.width };
 }
 const wait = ms => new Promise(r => setTimeout(r, ms));
 document.body.classList.toggle('watch', location.pathname === '/watch');    // 見る専用の画面
@@ -1568,7 +1575,8 @@ $('mirrorBtn').onclick = () => press('mirrorBtn', document.body.classList.toggle
 const HOLDS = { auto: '自動回転', wide: '横のまま', tall: '縦のまま' };
 const tallMedia = $('tallCss').media, flatMedia = $('flatCss').media;
 let cameraTurn = 0, turned = 0, hold = 'auto';
-try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); } catch {}
+try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); flip = localStorage.getItem('remoteFlip') === '1'; } catch {}
+document.body.classList.toggle('flip', flip);
 function drawTurn() {
   const turn = hold === 'wide' ? 0 : cameraTurn, whole = hold === 'tall' && !cameraTurn && innerHeight > innerWidth;
   if (turn !== turned) {
@@ -1592,6 +1600,11 @@ $('turnBtn').onclick = () => {
   try { localStorage.setItem('remoteHold', hold); } catch {}
   drawHold();
   drawTurn();
+};
+$('flipBtn').onclick = () => {
+  flip = !flip;
+  try { localStorage.setItem('remoteFlip', flip ? '1' : '0'); } catch {}
+  document.body.classList.toggle('flip', flip);
 };
 addEventListener('resize', drawTurn);
 drawHold();
