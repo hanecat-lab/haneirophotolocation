@@ -75,6 +75,7 @@ AF_THEN_SHOOT = 0xFFFFFFFE
 OUT_OF_FOCUS = 0xA002
 
 FRAME_SECONDS = 1 / 30      # これより速く受け取っても見た目は変わらず、電池だけ減る
+SLOW_SECONDS = 0.2          # なめらかな映像が要らない間（長いタイマーの待ち時間、写真を見ている間）の、映像の間隔
 IDLE_SECONDS = 10           # 誰も見ていなければライブビューを止める
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
@@ -121,6 +122,7 @@ class Shared:
         self.photos = []        # 新しい順の (番号, 中身)
         self.liked = set()      # ★の付いた写真の番号
         self.watched_at = 0.0
+        self.fast_at = 0.0      # なめらかな映像を求められた最後の時刻
         self.explained = False
         self.shoot_at = None    # シャッターを切る時刻。注文がなければ None
         self.look = LOOKS[0]    # カウントダウンの動き。押した端末で選んだものを、全部の画面に出す
@@ -276,7 +278,7 @@ class TestLog:
                 self.data["stops"].append([now - passed, passed])
                 changed = True
             elif (shared.connected and not shared.shooting and not shared.receiving
-                    and time.monotonic() - shared.watched_at < 2):      # 映像を出しているはずの間だけ数える
+                    and time.monotonic() - shared.fast_at < 2):      # なめらかに出しているはずの間だけ数える
                 self.frames += made
                 self.watched += passed
             connected = shared.connected
@@ -665,7 +667,7 @@ def read_angle(head: bytes):
 
 def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
-    live, retry_at, asked_at = False, 0.0, 0.0
+    live, retry_at, asked_at, frame_at = False, 0.0, 0.0, 0.0
     burst, battery_at = Burst(), 0.0
     order, setting_at = ["mode", *SETTINGS], 0.0
     for name in order:
@@ -714,7 +716,8 @@ def work(camera: RemoteCamera):
             elif live and not wanted:
                 camera.call(END_LIVE)
                 live = False
-            if live:
+            if live and (began - shared.fast_at < 1 or began - frame_at >= SLOW_SECONDS):
+                frame_at = began
                 code, data = camera.call(LIVE_IMAGE)
                 start = data.find(b"\xff\xd8\xff")
                 if code == OK and start >= 0:
@@ -1111,7 +1114,7 @@ const STAGE_SECONDS = 10;
 // 撮影と受け取りの間は閉じて待ち、終わってもこの秒数だけ写真が来なければ開く。長い露光と、待ちすぎのときも開く
 const SHUT_SECONDS = 1.5, SHUT_LIMIT = 8;
 let stage = '', stageEnd = 0, stageAt = 0, stageFrom = 0, stageOpen = 1, stageLook = '', busyAt = 0, stageFrame = 0, revealing = -1;
-const calm = matchMedia('(prefers-reduced-motion: reduce)');        // 動きを減らす設定なら、なめらかにせず一段ずつ替える
+const calm = matchMedia('(prefers-reduced-motion: reduce)');        // 端末の「動きを減らす」設定。調査用の表示にだけ使う
 const unit = k => Math.max(0, Math.min(1, k));
 
 function drawEdge(left) {           // left: 残り秒数。0以下は、撮った瞬間の光
@@ -1126,7 +1129,7 @@ function drawEdge(left) {           // left: 残り秒数。0以下は、撮っ�
     return;
   }
   const n = Math.ceil(left), late = n <= 3, line = m * (late ? .075 : .05), g = line / 2, r = m * .07, W = w - line, H = h - line;
-  if (late && !calm.matches) {      // 1秒ごとに、ふちから内側へ光る
+  if (late) {      // 1秒ごとに、ふちから内側へ光る
     const deep = m * .3, power = .75 * (1 - (n - left)) ** 2;
     for (const [x0, y0, x1, y1] of [[0, 0, deep, 0], [w, 0, w - deep, 0], [0, 0, 0, deep], [0, h, 0, h - deep]]) {
       const light = x.createLinearGradient(x0, y0, x1, y1);
@@ -1186,7 +1189,7 @@ function stepStage() {
       return;
     }
     const n = Math.ceil(left), before = n >= stageFrom ? 1 : OPEN[Math.min(10, n + 1)];
-    stageOpen = before + (OPEN[Math.min(10, n)] - before) * (calm.matches ? 1 : ease(unit((n - left) / .24)));
+    stageOpen = before + (OPEN[Math.min(10, n)] - before) * ease(unit((n - left) / .24));
   } else if (stage === 'shut') {
     if (countEnd - now > 600 && !between()) return setStage(iris ? 'back' : '');     // もう次の注文が来た
     if (!iris) return passed > .75 || photoOpen ? setStage('') : drawEdge(-passed);
@@ -1623,7 +1626,7 @@ function drawProbe() {
   const server = state ? state.version : '?', page = '__VERSION__';
   $('probe').textContent = `版 ${page}${server === page ? '' : ' ≠ 本体 ' + server}  ${HOLDS[hold]}${spin ? '（全体を回転' + (flip ? '・上下' : '') + '）' : ''}`
     + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}`
-    + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）`;
+    + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）${saving() ? '  映像を節約中' : ''}`;
 }
 function changeSpin(whole) {
   spin = whole;
@@ -1701,11 +1704,15 @@ async function watchState() {
   }
 }
 
+// 長いタイマーの待ち時間は、映像を減らして電池を節約する。残り30秒からは、立ち位置を直せるようなめらかに戻す
+const saving = () => countEnd - performance.now() > 30000;
 async function watchLive() {
   for (;;) {
     if (photoOpen || document.hidden) { await wait(100); continue; }
     try {
-      const res = await fetch('/api/frame?after=' + frameId,
+      const slow = saving();
+      if (slow) await wait(150);
+      const res = await fetch('/api/frame?after=' + frameId + (slow ? '&slow=1' : ''),
         { cache: 'no-store', signal: AbortSignal.timeout(4000) });
       if (res.status !== 200) continue;     // 新しい映像がまだない（サーバー側で待っている）
       frameId = +res.headers.get('X-Frame');
@@ -2063,8 +2070,11 @@ class Handler(BaseHTTPRequestHandler):
             state["test"] = test_log.minutes()
             self._send(json.dumps(state).encode(), "application/json")
         elif url.path == "/api/frame":
+            query = parse_qs(url.query)
             shared.watched_at = time.monotonic()
-            after = parse_qs(url.query).get("after", [""])[0]
+            if "slow" not in query:
+                shared.fast_at = shared.watched_at
+            after = query.get("after", [""])[0]
             with shared.changed:
                 fresh = shared.changed.wait_for(
                     lambda: shared.frame and str(shared.frame_id) != after, 1)
