@@ -623,6 +623,16 @@ async function ynYunetOrStop(stopped,notify){
 }
 // 画面全体を1回、見つからなければ短い辺に合わせた3つの正方形に分けて調べる。
 // seen＝{map,key}: 同じコマを別の対象でも探すとき、画像を見る処理（重い）は1回だけにして結果を使い回す。大きさなどの絞り込み（accept）は対象ごとに行うので、結果は変わらない。
+// 一括追従の間だけ、取り出したコマの画像を取っておく。前からと後ろからの追従や、別の対象が同じコマを使うとき、動画の頭出しをやり直さない。
+// 上限（YN_FRAME_KEEP バイト、360×640 で約3秒分）を超えたら、使っていない古いコマから捨てる。
+// 対象が2つ以上なら（shared）、上限の半分は最初に取り出したコマのまま残す。古い順に全部捨てると、次の対象が同じ場面を追うときに1コマも残っていないため。
+const YN_FRAME_KEEP=80e6;
+function ynFrameKeep(shared){
+ const first=new Map(),recent=new Map(),half=shared?YN_FRAME_KEEP/2:0;let firstBytes=0,bytes=0;
+ return {get(key){const hit=first.get(key)||recent.get(key);if(hit&&recent.delete(key))recent.set(key,hit);return hit},
+  put(key,image,stamp){const size=image.data.length;if(first.has(key)||recent.has(key))return;if(firstBytes+size<=half){first.set(key,{image,stamp});firstBytes+=size;return}
+   if(size>YN_FRAME_KEEP-half)return;while(bytes+size>YN_FRAME_KEEP-half){const [old,item]=recent.entries().next().value;recent.delete(old);bytes-=item.image.data.length}recent.set(key,{image,stamp});bytes+=size}};
+}
 async function ynYunetWide(yu,canvas,minScore,accept,seen){
  const look=async opt=>{const k=seen&&`${seen.key}|${opt.minScore}|${opt.region?opt.region.x+','+opt.region.y:'all'}`,old=k&&seen.map.get(k);if(old)return old.map(f=>({...f}));const found=await yu.detect(canvas,opt);if(k)seen.map.set(k,found.map(f=>({...f})));return found};
  const w=canvas.width,h=canvas.height,s=Math.min(w,h);let list=(await look({minScore})).filter(accept);if(list.length||Math.max(w,h)<s*1.2)return list;
@@ -1944,7 +1954,7 @@ const ynMotionAnalyse=async(targetId=null,batch=false)=>{
   const vw=video.videoWidth,vh=video.videoHeight,minFace=Math.min(...updated.anchors.flatMap(a=>a.faces.map(f=>Math.min(Math.hypot(f.poly[1].x-f.poly[0].x,f.poly[1].y-f.poly[0].y),Math.hypot(f.poly[3].x-f.poly[0].x,f.poly[3].y-f.poly[0].y))))),long=Math.min(1280,Math.max(640,20*Math.max(vw,vh)/minFace)),scale=Math.min(1,long/Math.max(vw,vh)),width=Math.round(vw*scale),height=Math.round(vh*scale),sx=width/vw,sy=height/vh;
   if(minFace*Math.min(sx,sy)<12)throw Error('顔が小さすぎます。より高解像度の素材か、写真を大きく写した素材を使用してください。');
   const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;const ctx=canvas.getContext('2d',{willReadFrequently:true});
-  let sight=null;const grab=async(time,nudge=false)=>{if(ynCancel.current||session!==ynSession.current)throw Error('中止しました。前回の結果を保持しました。');const stamp=await ynFrameSeek(video,time,nudge);ctx.drawImage(video,0,0,width,height);const rgba=cv.matFromImageData(ctx.getImageData(0,0,width,height)),gray=new cv.Mat();try{cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);gray.ynTimestamp=stamp.time;gray.ynExact=stamp.exact}finally{rgba.delete()}sight=ynBatch.current?.seen&&(stamp.exact||!video.requestVideoFrameCallback)?{map:ynBatch.current.seen,key:`${width}x${height}|${stamp.time.toFixed(4)}`}:null;return gray};
+  let sight=null;const grab=async(time,nudge=false)=>{if(ynCancel.current||session!==ynSession.current)throw Error('中止しました。前回の結果を保持しました。');const keep=ynBatch.current?.frames,key=`${width}x${height}|${time.toFixed(4)}|${nudge}`,kept=keep?.get(key),stamp=kept?kept.stamp:await ynFrameSeek(video,time,nudge);let image=kept?.image;if(kept)ctx.putImageData(image,0,0);else{ctx.drawImage(video,0,0,width,height);image=ctx.getImageData(0,0,width,height);if(keep&&(stamp.exact||!video.requestVideoFrameCallback))keep.put(key,image,{time:stamp.time,exact:stamp.exact})}const rgba=cv.matFromImageData(image),gray=new cv.Mat();try{cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);gray.ynTimestamp=stamp.time;gray.ynExact=stamp.exact}finally{rgba.delete()}sight=ynBatch.current?.seen&&(stamp.exact||!video.requestVideoFrameCallback)?{map:ynBatch.current.seen,key:`${width}x${height}|${stamp.time.toFixed(4)}`}:null;return gray};
   const fps=ynMotionFPS,dirty=updated.fps!==fps?{from:updated.start,to:updated.end}:updated.dirty||{from:updated.start,to:updated.end},from=Math.max(updated.start,dirty.from),to=Math.min(updated.end,dirty.to),anchors=updated.anchors.slice().sort((a,b)=>a.time-b.time),records=new Map();
   const times=ynSampleTimes(video.duration,fps).filter(t=>t>=from-.001&&t<=to+.001);times.push(from,to);times.sort((a,b)=>a-b);const unique=times.filter((t,i)=>!i||t-times[i-1]>.001);
   const expected=unique.length+anchors.length*2,ynAutoTr=updated.type==='face'?(Ut||[]).filter(tr=>tr.history&&tr.history.length):[];
@@ -2007,7 +2017,7 @@ const ynMotionAnalyseAll=async()=>{
  const waiting=ynPendingGroups(ynGroups.current,ynMotionFPS,ynPadding,ynFallback),targets=waiting.map(group=>group.id);
  if(!ynPhoto)for(const g of waiting)if(g.dirty&&ynReachOf(g)==='box'){const last=Math.max(...g.anchors.map(a=>a.time));if(g.dirty.to>last+.002)ynReachCut(g,last)}
  if(!targets.length){ynSetMessage(ynGroups.current.length?'追加・修正した対象はありません。追従済みの結果は保持しています。大きく確認してください。':'顔を追加してから一括追従を実行してください。');return}
- ynBatch.current={index:0,total:targets.length,seen:new Map()};ynBusy.current=true;ynCancel.current=false;ynSetMotionBusy(true);ynSetMotionNotice(true);
+ ynBatch.current={index:0,total:targets.length,seen:new Map(),frames:ynFrameKeep(targets.length>1)};ynBusy.current=true;ynCancel.current=false;ynSetMotionBusy(true);ynSetMotionNotice(true);
  let completed=0;
  try{
   for(const id of targets){
