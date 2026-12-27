@@ -13,7 +13,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   6. 撮られる人のための、映像の左右反転。カメラを傾けると映像も一緒に傾き、縦に構えると縦になる
      （端末ごとに「横のまま」「縦のまま」「固定」も選べる。「縦のまま」は、縦画面いっぱいに横の映像を出し、
      ボタンや文字も回す。端末を横に持って見る。上側が左か右かは「上下」で替える。
-     「固定」は、カメラをどう傾けても映像の枠を動かさず、いつも画面いっぱいに出す。縦画面での上下は「上下」で替える）
+     「固定」は、カメラをどう傾けても映像の枠を動かさず、いつも画面いっぱいに出す。縦画面での上下は、カメラの構え方に合わせて自動で替わる）
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
@@ -107,7 +107,7 @@ HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
 ANGLE_AT = 52
 # 同じく、前後の傾き。0〜360度で、レンズを上に向けると増える。縦に構えている間は -1 が届く
 TILT_AT = 56
-THIRD_AT = 60       # 同じ並びの別機種（D600）では、3つ目の角度。縦に構えたときに使えるかは未確認なので、調査用の表示にだけ出す
+THIRD_AT = 60       # 縦に構えたときの前後の傾き。シャッターボタンが上なら0、下なら180が水平で、横に構えている間は届かない
 # 同じく、ピントの情報の場所。12番目から2バイトずつ、全体の幅・高さ、見えている範囲の幅・高さ・中心、枠の幅・高さ・位置
 VIEW_AT, FOCUSED_AT = 12, 48        # 48番目は、ピントが合うと2
 AF_DRIVE, MOVE_FRAME, MOVE_LENS = 0x90C1, 0x9205, 0x9204
@@ -167,7 +167,7 @@ class Shared:
         self.held = None        # カメラが送ってきた向きの値そのまま（調査用）
         self.angle = None       # カメラを左へ傾けた角度（右は負）。分からなければ None
         self.tilt = None        # レンズを上に向けた角度（下は負）。分からなければ None
-        self.third = ""         # 3つ目の角度らしい値（調査用）
+        self.third = ""         # 縦に構えたときの前後の傾き（THIRD_AT の値のまま）
         self.view = ""          # 見えている範囲とピント枠（VIEW_AT の10個と、合っていれば1）
         self.aim = None         # ブラウザから頼まれた、枠を動かす先 (横, 縦, ピントも合わせるか, 合わせた後の拡大か None)
         self.nudge = 0          # 頼まれた、ピントを動かす量（手前は負）
@@ -1073,7 +1073,7 @@ PAGE = """<!DOCTYPE html>
   /* 縦のまま。画面全体を横長の箱にして、時計回りに回す。小さい画面（dialog）は箱の外に出るので、別に回す */
   .spin #ui { position:fixed; left:0; top:0; width:100dvh; height:100dvw; transform-origin:0 0; transform:translateX(100dvw) rotate(90deg); }
   .spin.flip #ui { transform:translateY(100dvh) rotate(-90deg); }
-  body:not(.spin):not(.filled) #flipBtn { display:none; }
+  body:not(.spin) #flipBtn { display:none; }
   .mirror #live, .mirror #ghost { transform:scaleX(-1) var(--turn,scale(1)); }
   #level { position:fixed; inset:0; width:100%; height:100%; z-index:1; pointer-events:none; stroke-linecap:round; }
   #level path { fill:none; stroke:var(--ink); stroke-width:3; }
@@ -1110,7 +1110,6 @@ PAGE = """<!DOCTYPE html>
     transform:translateY(-50%); display:flex; flex-direction:column; gap:12px; }
   #tools button { width:60px; height:60px; border-radius:50%; border:0; background:rgba(0,0,0,.55);
     font-size:12px; line-height:1.2; font-weight:600; }
-  .filled #tools { gap:6px; margin-top:-16px; }     /* 「上下」の分だけ縦に長くなるので、下の数字に重ならないように詰める */
   #tools svg { display:block; margin:0 auto 2px; }
   #spotBtn:disabled { opacity:.4; }
   #tools button.on { background:#ffe11a; color:#201c00; }
@@ -1949,16 +1948,15 @@ const HOLDS = { auto: '自動回転', wide: '横のまま', tall: '縦のまま'
 const tallMedia = $('tallCss').media, flatMedia = $('flatCss').media;
 let turnSize = 1;       // 回した映像を画面に収めるための縮み
 let cameraTurn = 0, cameraAngle = null, turned = 0, hold = 'auto';     // turned: 今、映像を時計回りに回している角度
-let over = false;       // 固定で、縦画面に出す映像の上下を逆にしている
-try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); flip = localStorage.getItem('remoteFlip') === '1'; over = localStorage.getItem('remoteOver') === '1'; } catch {}
+let fillTo = -90;       // 固定で、縦画面に出す映像を回す角度。シャッターボタンが上の縦構えなら-90、下なら90
+try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); flip = localStorage.getItem('remoteFlip') === '1'; } catch {}
 document.body.classList.toggle('flip', flip);
 const TURN_STEP = 20;     // 1コマで回す角度の上限。カメラの傾きが届かなくなった時などに、映像が飛ばないように
 function drawTurn(atOnce) {
   const whole = hold === 'tall' && innerHeight > innerWidth;
   if (whole !== spin) changeSpin(whole);
-  document.body.classList.toggle('filled', hold === 'fill' && innerHeight > innerWidth);
   const goal = goalTurn();
-  turned = atOnce || live.hidden ? goal : turned + Math.max(-TURN_STEP, Math.min(TURN_STEP, goal - turned));
+  turned = atOnce || live.hidden || hold === 'fill' ? goal : turned + Math.max(-TURN_STEP, Math.min(TURN_STEP, goal - turned));
   // 回した四角が画面に収まる大きさにする
   const fit = Math.min(viewW() / live.width, viewH() / live.height), w = live.width * fit, h = live.height * fit;
   const c = Math.abs(Math.cos(turned * Math.PI / 180)), n = Math.abs(Math.sin(turned * Math.PI / 180));
@@ -1980,7 +1978,9 @@ function goalTurn() {
     else if (lean < 40) pose = 0;
     goal = leanTo * lead(lean);
   }
-  if (hold === 'fill') return innerHeight > innerWidth ? (over ? 90 : -90) : 0;
+  // 固定の上下は、反対側へ30度を超えて傾けたら替える。横に構えている間は、前の上下のまま
+  if (cameraAngle === null ? pose : lean > 30) fillTo = cameraAngle === null ? pose : leanTo * 90;
+  if (hold === 'fill') return innerHeight > innerWidth ? fillTo : 0;
   return hold === 'wide' ? 0 : goal;
 }
 // ===== 水平器 =====
@@ -2010,11 +2010,12 @@ function drawLevel() {
   let end = button.x > viewW() / 2 ? button.x - viewW() / 2 - 8 : Infinity;
   const rise = -Math.sin(base * Math.PI / 180);
   if (Math.abs(rise) > .7) {
-    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'battery'] : ['settings', 'shoot']).map(id => boxOf($(id))).filter(b => b.height);
+    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'battery'] : ['settings', 'shoot', 'tools']).map(id => boxOf($(id)))
+      .filter(b => b.height && b.x + b.width > viewW() / 2 - PITCH_HALF + 20 && b.x < viewW() / 2 + PITCH_HALF + 24);       // 横にずれているボタンは避けなくてよい
     end = Math.min(...boxes.map(b => rise > 0 ? viewH() / 2 - b.y - b.height : b.y - viewH() / 2)) - 8;
   }
-  const scale = Math.round(Math.min(live.width * fit / 2, end) - 17);
-  const long = Math.round(pose ? live.height * fit * .38 : Math.min(live.width * fit * .38, scale - 40)), gap = Math.min(46, Math.round(long * .4));
+  const scale = Math.round(Math.min((pose ? live.height : live.width) * fit / 2, end) - 17);
+  const long = Math.round(Math.min((pose ? live.height : live.width) * fit * .38, scale - 40)), gap = Math.min(46, Math.round(long * .4));
   const [markShade, mark, tilt, text, pitch] = $('levelAt').children;
   $('levelAt').setAttribute('transform', `translate(${viewW() / 2} ${viewH() / 2})`);
   for (const x of [markShade, mark]) {
@@ -2027,9 +2028,11 @@ function drawLevel() {
   text.setAttribute(upright ? 'x' : 'y', 62);
   text.textContent = Math.abs(levelOff).toFixed(1) + '°';
   level.style.setProperty('--ink', inkOf(levelOk));
-  pitch.toggleAttribute('hidden', cameraTilt === null || pose !== 0 || Math.abs(levelOff) > 15);
+  // 縦に構えると、カメラは前後の傾きを別の値で送る。シャッターボタンが下のときは180が水平で、上向きにすると減る
+  const third = parseFloat(cameraThird), upDown = cameraTilt !== null ? cameraTilt : Number.isNaN(third) ? null : Math.abs(third) <= 90 ? third : (180 - third + 540) % 360 - 180;
+  pitch.toggleAttribute('hidden', upDown === null || Math.abs(levelOff) > 15);
   if (pitch.hasAttribute('hidden')) return;
-  pitchOff = steady(pitchOff, cameraTilt);
+  pitchOff = steady(pitchOff, upDown);
   pitchOk = isLevel(pitchOff, pitchOk);
   let marks = '';
   for (let d = -PITCH_MOST; d <= PITCH_MOST; d += 5) marks += `M${d ? d % 10 ? 4 : 0 : -8} ${d * PITCH_HALF / PITCH_MOST}H10`;
@@ -2189,13 +2192,6 @@ $('turnBtn').onclick = () => {
   drawLevel();
 };
 $('flipBtn').onclick = () => {
-  if (hold === 'fill') {
-    over = !over;
-    try { localStorage.setItem('remoteOver', over ? '1' : '0'); } catch {}
-    drawTurn(true);
-    drawLevel();
-    return;
-  }
   flip = !flip;
   try { localStorage.setItem('remoteFlip', flip ? '1' : '0'); } catch {}
   document.body.classList.toggle('flip', flip);
