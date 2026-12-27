@@ -11,6 +11,12 @@
     font:16px/1.6 system-ui,-apple-system,"Hiragino Sans",sans-serif; }
   [hidden] { display:none !important; }
   #photo { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; }
+  #shutter, #edge { position:fixed; inset:0; width:100%; height:100%; pointer-events:none; }
+  #count { position:fixed; inset:0; display:flex; align-items:flex-end; justify-content:center; pointer-events:none;
+    padding-bottom:calc(64px + env(safe-area-inset-bottom)); font-size:30vmin; font-weight:700; line-height:1;
+    font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
+  #count.late { font-size:38vmin; }
+  #count.red { color:#ff6a5e; }
   #wait { position:fixed; inset:0; display:grid; place-content:center; padding:24px; text-align:center;
     white-space:pre-line; font-size:clamp(18px,2.6vw,32px); color:#cfd3da; }
   #info, #warn, #full { position:fixed; background:rgba(0,0,0,.62); border-radius:10px; padding:6px 14px; }
@@ -27,6 +33,9 @@
 <body>
 <img id="photo" alt="撮った写真" hidden>
 <div id="wait" role="status">つないでいます</div>
+<svg id="shutter" aria-hidden="true" hidden></svg>
+<canvas id="edge" aria-hidden="true" hidden></canvas>
+<div id="count" role="timer" hidden></div>
 <div id="info" hidden></div>
 <div id="warn" role="status" hidden></div>
 <button id="full" type="button" hidden>全画面にする</button>
@@ -38,6 +47,8 @@ const LOST_MS = 45000;          // iPhoneは15秒ごとに知らせてくる。3
 let socket = null, heardAt = 0, tries = 0, retry = 0;
 let state = null, stateAt = 0;  // 最後に届いた知らせと、届いた時刻
 let shown = null, loading = null, shownUrl = '', photoRetry = 0;
+let shootAt = 0, countIn = 0, countAt = 0;     // 撮る時刻（この画面の時計。数えていなければ0）と、その元の知らせ
+let pingAt = 0, trip = 0;       // 置き場から届くまでの長さ（往復の半分）
 
 // ===== 知らせを受け取る =====
 function join() {
@@ -48,12 +59,24 @@ function join() {
     if (mine !== socket) return;
     heardAt = Date.now();
     tries = 0;
-    if (event.data === 'pong') return;
+    if (event.data === 'pong') {
+      trip = Math.min(500, (performance.now() - pingAt) / 2);
+      if (shootAt) shootAt = countAt + countIn - trip;
+      return;
+    }
     state = JSON.parse(event.data);
     stateAt = Date.now();
+    countAt = performance.now();
+    countIn = state.count ? state.count.in : 0;
+    shootAt = state.count ? countAt + countIn - trip : 0;
     update();
   };
+  mine.onopen = () => { if (mine === socket) ping(); };
   mine.onclose = () => { if (mine === socket) later(); };
+}
+function ping() {
+  pingAt = performance.now();
+  socket.send('ping');
 }
 function later() {
   const old = socket;
@@ -65,7 +88,7 @@ function later() {
 }
 setInterval(() => {
   if (socket && Date.now() - heardAt > 50000) later();                 // 切れたと知らされずに黙った時
-  else if (socket && socket.readyState === 1) socket.send('ping');
+  else if (socket && socket.readyState === 1) ping();
 }, 20000);
 setInterval(draw, 1000);
 addEventListener('online', () => { tries = 0; if (!socket) join(); });
@@ -74,7 +97,7 @@ document.addEventListener('visibilitychange', () => {
   stayOn();
   tries = 0;
   if (!socket) join();
-  else if (socket.readyState === 1) socket.send('ping');
+  else if (socket.readyState === 1) ping();
 });
 
 // ===== 写真を出す。次の写真がそろうまでは、前の写真を出しておく =====
@@ -82,12 +105,14 @@ function update() {
   clearTimeout(photoRetry);
   if (!state.photo) {
     shown = loading = null;
+    endStage();
     $('photo').removeAttribute('src');
     URL.revokeObjectURL(shownUrl);
     shownUrl = '';
   } else if (state.photo.id !== shown?.id && state.photo.id !== loading) {
     load(state.photo);
   }
+  stepStage();
   draw();
 }
 async function load(photo) {
@@ -109,11 +134,180 @@ async function load(photo) {
   }
   if (loading !== photo.id) return URL.revokeObjectURL(url);           // 待つ間に、次の写真へ進んだ
   loading = null;
-  $('photo').src = url;
-  URL.revokeObjectURL(shownUrl);
-  shownUrl = url;
+  reveal(photo, url);
+}
+// 連写や続けて撮った写真は、最初の1枚だけ動きを付け、残りはすぐに替える
+async function reveal(photo, url) {
+  const closed = stage === 'shut' && look === 'iris' && !calm.matches;      // カウントダウンで、もう閉じている
+  const more = shown && photo.id - shown.id < SERIES_MS;
+  const put = () => {
+    if (shown !== photo) return URL.revokeObjectURL(url);       // 閉じる間に、次の写真へ替わった
+    $('photo').src = url;
+    URL.revokeObjectURL(shownUrl);
+    shownUrl = url;
+    draw();
+  };
+  const first = !shown;
   shown = photo;
-  draw();
+  if (stage === 'count' || (more && !closed)) return put();
+  endStage();
+  const mine = turn;
+  if (calm.matches) {
+    put();
+    $('photo').animate([{ opacity: 0 }, { opacity: 1 }], 400);
+    return;
+  }
+  if (closed) irisTurn = 34;
+  else if (!first) await moveIris(1, 0, 180, mine);
+  put();
+  if (mine !== turn) return;
+  drawIris(0);
+  await moveIris(0, 1, 500, mine);
+  if (mine === turn) endStage();
+}
+
+// ===== 絞り（形は camera_remote.py と同じ） =====
+const SERIES_MS = 5000;         // 前の写真からこの間に撮った写真は、ひと続きとみなす
+const calm = matchMedia('(prefers-reduced-motion: reduce)');    // 「動きを減らす」設定の機器では、数字とフェードだけにする
+const unit = (k) => Math.max(0, Math.min(1, k));
+const ease = (k) => k < .5 ? 2 * k * k : 1 - 2 * (1 - k) * (1 - k);
+const shutter = $('shutter');
+let turn = 0, irisTurn = 0;     // turn: 新しい動きが始まったら、前の動きをやめる。irisTurn: 閉じるにつれて回る角度
+function drawIris(open) {       // open: 0で閉じきり、1で全開
+  const w = innerWidth, h = innerHeight, R = Math.hypot(w, h) * .56, d = R * open;
+  if (!shutter.firstChild) shutter.innerHTML = '<g><path fill="#071a30" fill-rule="evenodd"/>'
+    + [...Array(8)].map((_, i) => `<path transform="rotate(${i * 45})" stroke="#fff" stroke-width="2"/>`).join('') + '</g>';
+  shutter.firstChild.setAttribute('transform', `translate(${w / 2} ${h / 2}) rotate(${irisTurn * (1 - open)})`);
+  const [blades, ...seams] = shutter.firstChild.children;
+  const half = d * Math.tan(Math.PI / 8), v = d / Math.cos(Math.PI / 8);
+  const hole = [...Array(8)].map((_, i) => {
+    const a = (i + .5) * Math.PI / 4;
+    return (v * Math.cos(a)).toFixed(2) + ' ' + (v * Math.sin(a)).toFixed(2);
+  }).join('L');
+  blades.setAttribute('d', `M${R} 0A${R} ${R} 0 1 1 ${-R} 0A${R} ${R} 0 1 1 ${R} 0ZM${hole}Z`);
+  const end = Math.sqrt(Math.max(0, R * R - d * d));
+  seams.forEach((x) => x.setAttribute('d', end > half ? `M${half.toFixed(2)} ${(-d).toFixed(2)}H${end.toFixed(2)}` : ''));
+  shutter.toggleAttribute('hidden', false);
+}
+// 画面の更新が止まる機器でも先へ進むよう、終わりは時計で決める
+async function moveIris(from, to, ms, mine) {
+  const began = performance.now();
+  (function tick() {
+    const k = (performance.now() - began) / ms;
+    if (mine !== turn || k >= 1) return;
+    drawIris(from + (to - from) * ease(k));
+    requestAnimationFrame(tick);
+  })();
+  await new Promise((done) => setTimeout(done, ms));
+  if (mine === turn) drawIris(to);
+}
+
+// ===== 残り10秒からの動き（絞りが閉じる・光のふちが減る） =====
+// stage: '' なし、'count' 数えている、'shut' 撮った直後、'back' 写真が来ないので元に戻る
+const OPEN = [0, .15, .25, .36, .49, .55, .6, .64, .68, .72, .76];     // 残り秒数ごとの、絞りの開き
+const STAGE_SECONDS = 10;
+const SHUT_SECONDS = 1, SHUT_LIMIT = 15;        // 撮影が終わってこれだけ写真が来なければ開く。長い露光で待ちすぎのときも開く
+let stage = '', look = '', stageEnd = 0, stageAt = 0, stageFrom = 0, stageOpen = 1, busyAt = 0, stageFrame = 0;
+function setStage(name) {
+  stage = name;
+  stageAt = busyAt = performance.now();
+}
+function endStage() {
+  turn++;
+  stage = '';
+  irisTurn = 0;
+  shutter.toggleAttribute('hidden', true);
+  $('edge').hidden = $('count').hidden = true;
+}
+function stepStage() {
+  const now = performance.now();
+  if (shootAt && stage !== 'count') {
+    const left = (shootAt - now) / 1000;
+    if (left > .5 && left <= STAGE_SECONDS) {
+      endStage();
+      look = state.count.look;
+      stageEnd = shootAt;
+      stageFrom = Math.max(1, Math.round(left));
+      stageOpen = 1;
+      setStage('count');
+      cancelAnimationFrame(stageFrame);
+      stageFrame = requestAnimationFrame(playStage);
+    }
+  }
+  if (!stage) return;
+  // 知らせのたびに少しずれる。小さいずれでは動かさない（数字や羽が行き来するため）
+  if (stage === 'count' && shootAt && Math.abs(shootAt - stageEnd) > 300) stageEnd = shootAt;
+  const left = (stageEnd - now) / 1000, passed = (now - stageAt) / 1000;
+  const iris = look === 'iris' && !calm.matches;
+  if (stage === 'count') {
+    if (left > STAGE_SECONDS + .5) return endStage();           // 別の注文に替わった
+    if (!shootAt && left > .8) return setStage('back');         // 途中でやめた
+    if (left <= 0) { setStage('shut'); return stepStage(); }
+    const n = Math.ceil(left);
+    $('count').hidden = false;
+    if ($('count').textContent !== String(n)) $('count').textContent = n;
+    $('count').classList.toggle('late', n <= 3);
+    $('count').classList.toggle('red', n <= 3 && look === 'edge');
+    if (calm.matches) return;
+    if (!iris) return drawEdge(left);
+    const before = n >= stageFrom ? 1 : OPEN[Math.min(10, n + 1)];
+    stageOpen = before + (OPEN[Math.min(10, n)] - before) * ease(unit((n - left) / .24));
+  } else if (stage === 'shut') {
+    $('count').hidden = true;
+    if (calm.matches) return endStage();
+    if (!iris) return passed > .75 ? endStage() : drawEdge(-passed);
+    if (loading || state.busy) busyAt = now;
+    if ((now - busyAt) / 1000 > SHUT_SECONDS || passed > SHUT_LIMIT) return setStage('back');
+    stageOpen = OPEN[1] * (1 - ease(unit(passed / .13)));
+  } else {
+    $('count').hidden = true;
+    if (!iris || passed > .3) return endStage();
+    stageOpen += (1 - stageOpen) * unit(passed / .3);
+  }
+  irisTurn = 34;
+  drawIris(stageOpen);
+}
+function playStage() {
+  if (!stage) return;
+  stepStage();
+  stageFrame = requestAnimationFrame(playStage);
+}
+setInterval(() => { if (shootAt || stage) stepStage(); }, 100);
+function drawEdge(left) {       // left: 残り秒数。0以下は、撮った瞬間の光
+  const box = $('edge'), size = Math.min(2, devicePixelRatio || 1);
+  const w = Math.round(innerWidth * size), h = Math.round(innerHeight * size), m = Math.min(w, h), x = box.getContext('2d');
+  if (box.width !== w || box.height !== h) { box.width = w; box.height = h; }
+  box.hidden = false;
+  x.clearRect(0, 0, w, h);
+  if (left <= 0) {
+    x.fillStyle = `rgba(255,255,255,${1 - unit((-left - .15) / .6)})`;
+    x.fillRect(0, 0, w, h);
+    return;
+  }
+  const n = Math.ceil(left), late = n <= 3, line = m * (late ? .075 : .05), g = line / 2, r = m * .07, W = w - line, H = h - line;
+  if (late) {       // 1秒ごとに、ふちから内側へ光る
+    const deep = m * .3, power = .75 * (1 - (n - left)) ** 2;
+    for (const [x0, y0, x1, y1] of [[0, 0, deep, 0], [w, 0, w - deep, 0], [0, 0, 0, deep], [0, h, 0, h - deep]]) {
+      const light = x.createLinearGradient(x0, y0, x1, y1);
+      light.addColorStop(0, `rgba(255,59,46,${power})`);
+      light.addColorStop(1, 'rgba(255,59,46,0)');
+      x.fillStyle = light;
+      x.fillRect(0, 0, w, h);
+    }
+  }
+  x.beginPath();        // 上の真ん中から時計回り
+  x.moveTo(w / 2, g);
+  x.arcTo(g + W, g, g + W, g + H, r); x.arcTo(g + W, g + H, g, g + H, r); x.arcTo(g, g + H, g, g, r); x.arcTo(g, g, g + W, g, r);
+  x.closePath();
+  const long = 2 * (W + H) - 8 * r + 2 * Math.PI * r, rest = long * Math.min(1, left / stageFrom);
+  x.lineWidth = line;
+  x.strokeStyle = 'rgba(0,0,0,.45)';
+  x.stroke();
+  x.strokeStyle = late ? '#ff3b2e' : '#ffe11a';
+  x.setLineDash([rest, long]);
+  x.lineDashOffset = rest - long;
+  x.stroke();
+  x.setLineDash([]);
 }
 
 // ===== 文字 =====

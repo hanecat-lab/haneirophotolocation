@@ -236,7 +236,17 @@ class Shared:
 
 
 shared = Shared()
-far = FarSender and FarSender.load(lambda: shared.photos, lambda: (shared.left, shared.total), stop)
+
+
+def far_plan() -> tuple:
+    """離れた場所の画面へ知らせる、撮影の予定。続けて撮るときのカウントダウンは、1回目だけ知らせる。"""
+    with shared.changed:
+        first = shared.shoot_at is not None and shared.left == shared.total
+        return (shared.left, shared.total, shared.shoot_at if first else None, shared.look,
+                shared.shooting or shared.receiving or shared.left > 0)
+
+
+far = FarSender and FarSender.load(lambda: shared.photos, far_plan, stop)
 
 
 class TestLog:

@@ -2,7 +2,8 @@
 //
 // 送る側（iPhone。鍵が要る）
 //   PUT    /api/<部屋>/photo/<番号>?at=<撮った時刻ms>   写真（JPEG）を1枚置く
-//   POST   /api/<部屋>/beat   {"left": 残り, "total": 全部}   つながっている知らせ
+//   POST   /api/<部屋>/beat   つながっている知らせ。中身は次のとおり（なくてもよい）
+//          {"left": 残り, "total": 全部, "in": 撮るまでのms（数えていなければ null）, "look": 動き, "busy": 撮影中か}
 //   DELETE /api/<部屋>        終わり。写真を全部消す
 // 見る側（アドレスを知っている人）
 //   GET    /v/<部屋>                   見る専用のページ
@@ -18,6 +19,8 @@ const KEEP_MS = 24 * 60 * 60 * 1000;
 const MAX_BYTES = 8 * 1024 * 1024;      // 写真1枚の上限
 const PIECE = 1024 * 1024;              // 1件に入れられる大きさに限りがあるので、分けてしまう
 const MAX_VIEWERS = 30;
+const LOOKS = ["iris", "edge"];         // カウントダウンの動き（絞り・光のふち）
+const MAX_WAIT = 10 * 60 * 1000;        // 撮るまでの長さの上限
 
 const SAFE = {
   "Cache-Control": "no-store",          // 終わったあと、見た人の機器に写真を残させない
@@ -78,7 +81,12 @@ export default {
     }
     if (method === "POST" && what === "beat") {
       const beat = await request.json().catch(() => ({}));
-      await room.beat(Number(beat?.left) || 0, Number(beat?.total) || 0);
+      const wait = Number(beat?.in) || 0;
+      await room.beat({
+        left: Number(beat?.left) || 0, total: Number(beat?.total) || 0, busy: beat?.busy === true,
+        shootAt: wait > 0 && wait <= MAX_WAIT ? Date.now() + wait : 0,
+        look: LOOKS.includes(beat?.look) ? beat.look : LOOKS[0],
+      });
       return text("ok");
     }
     if (method === "DELETE" && !what) {
@@ -143,8 +151,8 @@ export class Room extends DurableObject {
     for (let i = 0; i < names.length; i += 128) await this.store.delete(names.slice(i, i + 128));   // 一度に128件まで
   }
 
-  async beat(left, total) {
-    await this.save({ ...(await this.info()), left, total, seen: Date.now() });
+  async beat(news) {
+    await this.save({ ...(await this.info()), ...news, seen: Date.now() });
     await this.tell();
   }
 
@@ -168,11 +176,12 @@ export class Room extends DurableObject {
 
   // ---- 見る側への知らせ ----
   async state(ended = false) {
-    const { photos, left, total, seen } = await this.info();
-    const last = photos.at(-1);
+    const { photos, left, total, seen, shootAt, look, busy } = await this.info();
+    const last = photos.at(-1), now = Date.now();
     return JSON.stringify({
       photo: last ? { id: last.id, at: last.at } : null, left, total, ended,
-      ago: seen ? Date.now() - seen : null,      // iPhoneから最後に届いてからの長さ
+      count: shootAt > now ? { in: shootAt - now, look } : null, busy: !!busy,
+      ago: seen ? now - seen : null,      // iPhoneから最後に届いてからの長さ
     });
   }
 
