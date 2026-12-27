@@ -73,7 +73,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from camera_check import (
     BUSY, CAPTURE, CLOSE_SESSION, DEVICE_READY, END_LIVE, GET_PROP, LIVE_IMAGE, OK, OPEN_SESSION,
@@ -101,6 +101,7 @@ KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
+HOTSPOT_LINK = "shortcuts://run-shortcut?name=" + quote("テザリング")       # iPhoneで作っておくショートカットの名前
 # 映像1コマごとに付く情報の、カメラの向きの場所と、値ごとの映像を時計回りに回す角度
 # （Z5IIで確かめた。0は横、1は縦でボタンが上、2は縦でボタンが下）
 HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
@@ -1092,6 +1093,23 @@ PAGE = """<!DOCTYPE html>
   #status { position:fixed; z-index:4; left:50%; top:calc(16px + env(safe-area-inset-top));
     transform:translateX(-50%); max-width:90%; padding:8px 18px; border-radius:20px;
     background:rgba(0,0,0,.7); border:1px solid rgba(255,255,255,.25); text-align:center; }
+  /* カメラとの接続が切れたとき（off）。止まった古い映像を、今の映像と見間違えないように暗くする。ask: つなぎ直しの案内を出している */
+  .off #live { opacity:.18; }
+  .off #level, .off #ghost, .off #rest, .off.only #live, body:not(.ask) #again, .showing:not(.only) #again, .comparing #again { display:none; }
+  .ask:not(.showing) #tools, .ask:not(.showing) #testBtn, .ask:not(.showing) #restBtn, .ask:not(.showing) #photosBtn, .ask:not(.showing) .quiet, .ask.only .quiet { display:none; }
+  #again { position:fixed; z-index:5; left:0; right:0; margin:0 auto; width:min(420px,calc(100% - 40px)); top:calc(50% - 40px); transform:translateY(-50%);
+    max-height:calc(100% - 24px); overflow:auto; touch-action:pan-y; padding:20px 20px 8px; border-radius:22px; background:#1c1f24; }
+  #again h2 { margin:0; font-size:20px; }
+  #again p, #again li span { display:block; margin:0; color:#b9c0c9; font-size:14px; }
+  #again ol { margin:16px 0 0; padding:0; list-style:none; counter-reset:step; }
+  #again li { position:relative; padding:0 0 16px 38px; counter-increment:step; }
+  #again li::before { content:counter(step); position:absolute; left:0; top:0; width:26px; height:26px; border-radius:50%;
+    background:#3a4049; text-align:center; font-size:15px; font-weight:700; line-height:26px; }
+  #again button { display:block; width:100%; min-height:48px; border:0; border-radius:14px; }
+  #hotspot { margin-top:8px; background:#ffe11a; color:#201c00; font-weight:700; }
+  #againHint { margin-top:8px !important; }
+  #againEnd { background:none; color:#b9c0c9; }
+  #again i { font-style:normal; white-space:nowrap; }
   button { padding:0; color:inherit; font:inherit; cursor:pointer; }
   button:focus-visible { outline:3px solid #6cf; outline-offset:3px; }
   #shoot { position:fixed; z-index:3; width:84px; height:84px; border-radius:50%;
@@ -1239,6 +1257,13 @@ PAGE = """<!DOCTYPE html>
       bottom:calc(30px + env(safe-area-inset-bottom)); }
     #pager, #settings, #focusBar { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
     #focusBar { bottom:calc(94px + env(safe-area-inset-bottom)); }
+    #again { top:50%; left:calc(20px + env(safe-area-inset-left)); right:auto; margin:0; width:calc(100% - 150px - env(safe-area-inset-left) - env(safe-area-inset-right)); }
+    #again ol { display:grid; grid-template-columns:1fr 1fr 1fr; gap:16px; }
+    #again li { padding:32px 0 0; }
+    #again #hotspot { font-size:15px; white-space:nowrap; }
+    #again #againEnd { position:absolute; right:8px; top:12px; width:80px; }
+    #again { padding-bottom:20px; }
+    .ask:not(.showing) #last { display:none; }      /* 案内に隠れて半端に見えるので、閉じるまで出さない */
 </style><style>
   .spin #delays, .spin #test { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
     left:calc(50dvw - min(320px,50dvh - 16px)); transform:rotate(90deg); }
@@ -1255,6 +1280,11 @@ PAGE = """<!DOCTYPE html>
 <canvas id="edge" aria-hidden="true" hidden></canvas>
 <div id="battery" hidden><svg width="20" height="12" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1" y="1" width="15.5" height="10" rx="2.5"/><path d="M18.7 4.5v3" stroke-linecap="round"/><rect id="batteryBar" x="3" y="3" width="11.5" height="6" rx="1" fill="currentColor" stroke="none"/></svg><span id="batteryText"></span></div>
 <div id="status" role="status">つないでいます</div>
+<section id="again" aria-labelledby="againTitle"><h2 id="againTitle">カメラとつながっていません</h2><p>次の順につなぎ直すと、自動で映像に戻ります</p>
+<ol><li><b>iPhoneの画面を切り替える</b><button id="hotspot">テザリング画面を開く</button><p id="againHint" hidden>画面が替わらない時は、「テザリング」という名前のショートカットを作ります。作り方は、写真中継の「つなぎ方」にあります</p></li>
+<li><b>カメラで<i>「PCと接続」</i>を始める</b><span>MENU → ネットワークメニュー <i>→ PCと接続</i></span></li>
+<li><b>つながったら、<i>a-Shellに戻る</i></b><span>テザリング画面は、つながるまで開いておきます</span></li></ol>
+<button id="againEnd">閉じる</button></section>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
 <div id="tools">
 <button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
@@ -1329,6 +1359,8 @@ function draw() {
   }
   statusBox.textContent = text;
   statusBox.hidden = !text;
+  statusBox.classList.toggle('quiet', !lost && text === state.message);       // つなぎ直しの案内と同じ中身なので、重ねて出さない
+  drawAgain(lost);
   const battery = lost ? null : state.battery;
   $('battery').hidden = !battery;
   if (battery) {
@@ -1365,6 +1397,35 @@ function draw() {
   drawPager();
   drawSettings();
 }
+// 切れてすぐは自動でつながることがあるので、少し待つ。開いた時からつながっていなければ、探しても見つからなかった時に出す
+let offAt = 0, wasOn = false, againClosed = false;
+const onPhone = ['127.0.0.1', 'localhost'].includes(location.hostname);       // 設定の画面を開けるのは、リモコンを動かしているiPhoneだけ
+function drawAgain(lost) {
+  if (!lost && state.connected) {
+    wasOn = true;
+    offAt = 0;
+    againClosed = false;
+    $('againHint').hidden = true;
+  } else if (!lost && !offAt) {
+    offAt = Date.now();
+    setTimeout(draw, 3100);
+  }
+  const off = !lost && !state.connected && !state.message.includes('断られました')
+    && (state.message.includes('見つかりません') || (wasOn && Date.now() - offAt > 3000));
+  document.body.classList.toggle('off', off);
+  document.body.classList.toggle('ask', off && onPhone && !againClosed && location.pathname !== '/watch');
+}
+$('againEnd').onclick = () => { againClosed = true; draw(); };
+$('hotspot').onclick = () => {
+  fetch('/api/hotspot', { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) }).catch(() => {});
+  let left = false;
+  const leave = () => { if (document.hidden) left = true; };
+  document.addEventListener('visibilitychange', leave);
+  setTimeout(() => {
+    document.removeEventListener('visibilitychange', leave);
+    if (!left && !document.hidden) $('againHint').hidden = false;
+  }, 3000);
+};
 let onlyShown = false;
 const photosOnly = () => !!state && state.photosOnly;                         // 映像を出さず、写真だけを見せている
 const ordered = () => countEnd > 0 || (!!state && state.left > 0);          // 撮る予定が残っている
@@ -2702,13 +2763,20 @@ class Handler(BaseHTTPRequestHandler):
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
-                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest", "/api/only") or self.headers.get("X-Remote") != "1"
+                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest", "/api/only", "/api/hotspot") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
             self._send(b"", "text/plain", 403)
             return
         shared.touch()
+        if url.path == "/api/hotspot":
+            # a-Shellからは設定の画面を直接開けないので、ショートカットに開いてもらう。動いている機器自身からだけ
+            here = self.client_address[0] == "127.0.0.1"
+            if here:
+                threading.Thread(target=os.system, args=[f"openurl '{HOTSPOT_LINK}'"], daemon=True).start()
+            self._send(b"", "text/plain", 200 if here else 403)
+            return
         if url.path == "/api/rest":
             after = query.get("after", [""])[0]
             if after not in map(str, REST_SECONDS):
