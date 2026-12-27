@@ -1,14 +1,18 @@
 // カメラリモコンが送った写真を短い間だけ預かり、離れた場所の画面へすぐに出す。
 //
 // 送る側（iPhone。鍵が要る）
-//   PUT    /api/<部屋>/photo/<番号>?at=<撮った時刻ms>   写真（JPEG）を1枚置く
+//   PUT    /api/<部屋>/photo/<番号>?at=<撮った時刻ms>&file=<107-9027>   写真（JPEG）を1枚置く。file はカードの中の番号（なくてもよい）
 //   POST   /api/<部屋>/beat   つながっている知らせ。中身は次のとおり（なくてもよい）
 //          {"left": 残り, "total": 全部, "in": 撮るまでのms（数えていなければ null）, "look": 動き, "busy": 撮影中か,
-//           "battery": カメラの電池（%。分からなければ null）, "trouble": 撮れなかった理由など（なければ空）}
+//           "battery": カメラの電池（%。分からなければ null）, "trouble": 撮れなかった理由など（なければ空）,
+//           "stars": 前に受け取った★の版（まだなら空）, "drop": ★を全部消すなら true}
+//          stars があれば、返事は {"viewers": "数/上限", "stars": 前の版から変わっていれば、だれがどの写真に★を付けたか}
 //   DELETE /api/<部屋>        終わり。写真を全部消す
 // 見る側（アドレスを知っている人）
 //   GET    /v/<部屋>                   見る専用のページ
-//   GET    /api/<部屋>/watch           新しい写真の知らせ（WebSocket）
+//   GET    /api/<部屋>/watch           新しい写真の知らせ（WebSocket）。★はここから届く
+//          {"who": ブラウザごとの長いでたらめな文字, "name": 名前, "photo": 番号, "on": 付けるか}
+//          返事は {"mine": 自分が★を付けた番号}。ほかの人の★は、だれにも送らない
 //   GET    /api/<部屋>/photo/<番号>    写真
 //
 // 部屋の名前は、iPhoneが作る長いでたらめな文字。鍵は、最初に使った鍵だけを以後も受け付ける。
@@ -21,6 +25,7 @@ const MAX_BYTES = 8 * 1024 * 1024;      // 写真1枚の上限
 const PIECE = 1024 * 1024;              // 1件に入れられる大きさに限りがあるので、分けてしまう
 const MAX_VIEWERS = 30;
 const QUIET_MS = 75 * 1000;            // これだけ合図のない画面は、電波が切れたとみなして数えない（隠れたタブの合図は1分に1回ほど）
+const MAX_PEOPLE = 100, MAX_MARKS = 1000;      // ★を付けられる人数と、1人が付けられる枚数
 const LOOKS = ["iris", "edge"];         // カウントダウンの動き（絞り・光のふち）
 const MAX_WAIT = 10 * 60 * 1000;        // 撮るまでの長さの上限
 
@@ -79,7 +84,8 @@ export default {
       const head = new Uint8Array(data, 0, Math.min(3, data.byteLength));
       if (data.byteLength > MAX_BYTES) return text("too large", 413);
       if (head[0] !== 0xff || head[1] !== 0xd8 || head[2] !== 0xff) return text("jpeg only", 415);
-      await room.addPhoto(Number(id), Number(searchParams.get("at")) || Date.now(), data);
+      await room.addPhoto(Number(id), Number(searchParams.get("at")) || Date.now(), data,
+        /^\d{3}-\d{4}$/.test(searchParams.get("file")) ? searchParams.get("file") : "");
       return text(await room.viewers());
     }
     if (method === "POST" && what === "beat") {
@@ -92,7 +98,9 @@ export default {
         battery: beat?.battery >= 1 && beat.battery <= 100 ? Math.round(beat.battery) : null,
         trouble: String(beat?.trouble || "").slice(0, 80),
       });
-      return text(await room.viewers());
+      const viewers = await room.viewers();
+      if (typeof beat?.stars !== "string") return text(viewers);
+      return text(JSON.stringify({ viewers, stars: await room.stars(beat.stars, beat.drop === true) }));
     }
     if (method === "DELETE" && !what) {
       await room.end();
@@ -136,10 +144,10 @@ export class Room extends DurableObject {
     await this.tell();
   }
 
-  async addPhoto(id, at, data) {
+  async addPhoto(id, at, data, file) {
     this.incomingAt = 0;
     const info = await this.info();
-    const photo = { id, at, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE) };
+    const photo = { id, at, file, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE) };
     const pieces = Object.fromEntries(this.names(photo).map((name, i) => [name, data.slice(i * PIECE, (i + 1) * PIECE)]));
     // 同じ番号は置き換える。遅れて届いても、撮った順（番号順）に並べる
     const all = [...info.photos.filter((p) => p.id !== id), photo].sort((a, b) => a.id - b.id);
@@ -187,6 +195,49 @@ export class Room extends DurableObject {
     await this.tell();
   }
 
+  // ---- ★ ----
+  // 外した★も「外した」と残す。iPhoneが、前に受け取った★を消せるように
+  async stars(known, drop) {
+    if (drop) {
+      await this.store.delete("stars");
+      for (const viewer of this.ctx.getWebSockets()) if (viewer.deserializeAttachment()?.who) this.answer(viewer, []);
+      return { rev: "", people: [] };
+    }
+    const stars = await this.store.get("stars");
+    if (!stars || stars.rev === known) return null;
+    return { rev: stars.rev, people: Object.values(stars.people).map(({ key, name, no, marks }) => ({
+      key, name: name || `画面${no}`, marks: Object.entries(marks).map(([id, { file, on }]) => [Number(id), file, on]),
+    })) };
+  }
+
+  async webSocketMessage(viewer, message) {
+    let ask;
+    try { ask = message.length <= 500 && JSON.parse(message); } catch { return; }
+    if (!/^[A-Za-z0-9_-]{16,40}$/.test(ask?.who)) return;
+    const { who } = ask, key = (await digest(who)).slice(0, 12);
+    const name = [...String(ask.name || "").replace(/[\p{C}\p{Z}]+/gu, " ").trim()].slice(0, 20).join("");
+    viewer.serializeAttachment({ at: Date.now(), who });
+    const stars = (await this.store.get("stars")) || { people: {} };
+    const photo = (await this.info()).photos.find((p) => p.id === ask.photo);
+    const old = stars.people[who], count = Object.keys(stars.people).length;
+    const person = old || { key, name, no: count + 1, marks: {} };
+    let changed = !!old && old.name !== name;
+    person.name = name;
+    if (photo && (old || (ask.on === true && count < MAX_PEOPLE)) && !!person.marks[photo.id]?.on !== (ask.on === true)
+        && (person.marks[photo.id] || Object.keys(person.marks).length < MAX_MARKS)) {
+      person.marks[photo.id] = { file: photo.file || "", on: ask.on === true };
+      stars.people[who] = person;
+      changed = true;
+    }
+    if (changed) await this.store.put("stars", { ...stars, rev: crypto.randomUUID() });
+    const mine = Object.entries(person.marks).filter(([, mark]) => mark.on).map(([id]) => Number(id));
+    for (const other of this.ctx.getWebSockets()) if (other.deserializeAttachment()?.who === who) this.answer(other, mine);
+  }
+
+  answer(viewer, mine) {
+    try { viewer.send(JSON.stringify({ mine })); } catch { /* もう閉じている */ }
+  }
+
   // ---- 見る側への知らせ ----
   async state(ended = false) {
     const { photos, left, total, seen, shootAt, look, busy, battery, trouble } = await this.info();
@@ -211,7 +262,7 @@ export class Room extends DurableObject {
   viewers() {
     const from = Date.now() - QUIET_MS;
     const live = this.ctx.getWebSockets().filter((viewer) => viewer.readyState === WebSocket.OPEN
-      && Math.max(viewer.deserializeAttachment() || 0, this.ctx.getWebSocketAutoResponseTimestamp(viewer) || 0) > from);
+      && Math.max(viewer.deserializeAttachment()?.at || 0, this.ctx.getWebSocketAutoResponseTimestamp(viewer) || 0) > from);
     return `${live.length}/${MAX_VIEWERS}`;
   }
 
@@ -219,12 +270,10 @@ export class Room extends DurableObject {
     if (this.ctx.getWebSockets().length >= MAX_VIEWERS) return text("full", 429);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment(Date.now());
+    server.serializeAttachment({ at: Date.now() });
     server.send(await this.state());
     return new Response(null, { status: 101, webSocket: client });
   }
-
-  webSocketMessage() {}
 
   webSocketClose(viewer) {
     try { viewer.close(); } catch { /* もう閉じている */ }

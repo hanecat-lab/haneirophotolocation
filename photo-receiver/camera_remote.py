@@ -39,6 +39,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
      同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
  19. ★を付けた写真のファイル番号を「★一覧」に残す（/view だけ。起動し直しても残る。コピーできる）
+     「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
  20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
@@ -71,6 +72,7 @@ import json
 import math
 import os
 import queue
+import re
 import struct
 import socket
 import threading
@@ -257,7 +259,9 @@ def far_plan() -> tuple:
                 shared.failed if shared.connected else "カメラとつながっていません")
 
 
-far = FarSender and FarSender.load(lambda: shared.photos, far_plan, stop)
+far = FarSender and FarSender.load(lambda: shared.photos, far_plan, stop,
+                                   lambda number: "-".join(f"{part:0{size}d}" for part, size in zip(shared.names.get(number, ()), (3, 4))),
+                                   lambda people: stars.take(people))
 
 
 class TestLog:
@@ -452,49 +456,121 @@ test_log = TestLog()
 
 # ===== カメラ係 =====
 class Stars:
-    """★を付けた写真のファイル番号。写真そのものと違い、リモコンを止めても残す。"""
+    """★を付けた写真のファイル番号。写真そのものと違い、リモコンを止めても残す。
+
+    1枚は [撮った日, フォルダーの番号, ファイルの番号]。手元の★と、「遠くへ送る」の画面で付けた人ごとの★を分けて持つ。
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.rows = []          # [撮った日, フォルダーの番号, ファイルの番号]
+        self.rows = []          # 手元で付けた★
+        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★}
 
     def load(self):
         try:
-            rows = [[str(day), int(folder), int(file)] for day, folder, file in json.loads(STARS_FILE.read_text("utf-8"))]
-        except (OSError, ValueError, TypeError):
+            data = json.loads(STARS_FILE.read_text("utf-8"))
+            if isinstance(data, list):      # 手元の★だけだった頃の形
+                data = {"mine": data, "far": {}}
+            rows = self._rows(data["mine"])
+            people = {str(key): {"name": str(person["name"]), "rows": self._rows(person["rows"])}
+                      for key, person in data["far"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return
         with self.lock:
-            self.rows = rows
+            self.rows, self.far = rows, people
 
-    def _save(self, rows: list) -> bool:
+    @staticmethod
+    def _rows(rows) -> list:
+        return [[str(day), int(folder), int(file)] for day, folder, file in rows]
+
+    def _save(self, rows: list, people: dict) -> bool:
         try:            # 書いている途中で落ちても、前の一覧を壊さない
             draft = STARS_FILE.with_name("remote_stars.new.json")
-            draft.write_text(json.dumps(rows), "utf-8")
+            draft.write_text(json.dumps({"mine": rows, "far": people}, ensure_ascii=False), "utf-8")
             os.replace(draft, STARS_FILE)
         except OSError as err:
-            shared.set(notice=f"★一覧を保存できません（{err}）")
+            print(f"★一覧を保存できません（{err}）", flush=True)
             return False
-        self.rows = rows
+        self.rows, self.far = rows, people
         return True
 
-    def mark(self, number: int, name: tuple, on: bool):
-        row = [time.strftime("%Y-%m-%d", time.localtime(number / 1000)), *name]
+    @staticmethod
+    def row(number: int, folder: int, file: int) -> list:
+        return [time.strftime("%Y-%m-%d", time.localtime(number / 1000)), folder, file]
+
+    def mark(self, number: int, name: tuple, on: bool) -> bool:
+        row = self.row(number, *name)
         with self.lock:
-            if on != (row in self.rows):
-                self._save(sorted(self.rows + [row]) if on else [old for old in self.rows if old != row])
+            return on == (row in self.rows) or self._save(
+                sorted(self.rows + [row]) if on else [old for old in self.rows if old != row], self.far)
+
+    def take(self, people: list):
+        """遠くの画面の★を受け取る。届くのは今回送った写真の分だけなので、前の撮影の分は残す。"""
+        with self.lock:
+            after = dict(self.far)
+            for key, name, marks in people:
+                rows = list(after.get(key, {"rows": []})["rows"])
+                for number, file, on in marks:
+                    if not re.fullmatch(r"\d{3}-\d{4}", file):
+                        continue
+                    row = self.row(number, *map(int, file.split("-")))
+                    if on != (row in rows):
+                        rows = rows + [row] if on else [old for old in rows if old != row]
+                after[key] = {"name": name, "rows": sorted(rows)}
+            if after != self.far:
+                self._save(self.rows, after)
 
     def clear(self) -> bool:
         with self.lock:
-            return self._save([])
+            return self._save([], {})
 
-    def text(self) -> str:
+    def _people(self) -> list:
+        """★を付けた人の (名前, ★)。手元が先頭。同じ名前の別の画面には、番号を付ける。"""
+        people, used = [("自分", self.rows)] if self.rows else [], {"自分": 1}
+        for person in self.far.values():
+            if person["rows"]:
+                used[person["name"]] = used.get(person["name"], 0) + 1
+                again = used[person["name"]]
+                people.append((person["name"] + (f" {again}" if again > 1 else ""), person["rows"]))
+        return people
+
+    def count(self) -> int:
+        with self.lock:
+            return len({tuple(row) for _, rows in self._people() for row in rows})
+
+    def pickers(self, names: dict) -> dict:
+        """写真の番号 → その写真に★を付けた、遠くの人の名前。"""
+        with self.lock:
+            people = [(name, rows) for name, rows in self._people() if rows is not self.rows]
+            found = {number: [name for name, rows in people if self.row(number, *file) in rows]
+                     for number, file in names.items()} if people else {}
+        return {number: who for number, who in found.items() if who}
+
+    @staticmethod
+    def _list(rows, line, gap: str) -> str:
         """撮った日とフォルダーごとに、ファイルの番号を並べる。"""
         groups = {}
+        for row in rows:
+            groups.setdefault((row[0], row[1]), []).append(line(row))
+        return "\n".join(f"{int(day[5:7])}/{int(day[8:10])} フォルダー{folder}（{len(files)}枚）\n{gap.join(files)}"
+                         for (day, folder), files in groups.items())
+
+    def text(self) -> str:
+        """人ごとの★と、最後に、2人以上が選んだ写真（多い順）。"""
         with self.lock:
-            for day, folder, file in self.rows:
-                groups.setdefault((day, folder), []).append(f"{file:04d}")
-        return "\n\n".join(f"{int(day[5:7])}/{int(day[8:10])} フォルダー{folder}（{len(files)}枚）\n{' '.join(files)}"
-                           for (day, folder), files in groups.items())
+            people = self._people()
+        parts = [(name, self._list(rows, lambda row: f"{row[2]:04d}", " ")) for name, rows in people]
+        if len(people) == 1 and people[0][0] == "自分":
+            return parts[0][1]
+        if len(people) > 1:
+            who = {}
+            for name, rows in people:
+                for row in rows:
+                    who.setdefault(tuple(row), []).append(name)
+            shared_rows = sorted((row for row in who if len(who[row]) > 1), key=lambda row: (row[:2], -len(who[row]), row[2]))
+            parts.append(("2人以上が選んだ写真", self._list(
+                shared_rows, lambda row: f"{row[2]:04d} ★{len(who[row])}（{'・'.join(who[row])}）", "\n") or "なし"))
+        return "\n\n".join(f"■ {name}\n{body}" for name, body in parts)
 
 
 stars = Stars()
@@ -1288,6 +1364,10 @@ PAGE = """<!DOCTYPE html>
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
   #starsBtn { position:fixed; z-index:3; left:calc(270px + env(safe-area-inset-left)); top:calc(108px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
+  #picked { position:fixed; z-index:3; left:50%; transform:translateX(-50%); bottom:calc(92px + env(safe-area-inset-bottom)); max-width:calc(100% - 32px);
+    padding:6px 14px; border-radius:18px; background:rgba(0,0,0,.6); color:#ffe11a; font-size:15px; font-weight:700; pointer-events:none;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  body:not(.showing) #picked, .comparing #picked, .watch #picked { display:none; }
   #restBtn.none { color:rgba(255,255,255,.6); }
   #photosBtn.on, #farBtn.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
@@ -1393,6 +1473,7 @@ PAGE = """<!DOCTYPE html>
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
       bottom:calc(36px + env(safe-area-inset-bottom)); }
     #pager, #settings { bottom:calc(128px + env(safe-area-inset-bottom)); }
+    #picked { bottom:calc(196px + env(safe-area-inset-bottom)); }
     #focusBar { bottom:calc(180px + env(safe-area-inset-bottom)); }
     body:not(.watch) #count.near { padding-bottom:calc(188px + env(safe-area-inset-bottom)); }
     #compare { flex-direction:column; }
@@ -1401,6 +1482,7 @@ PAGE = """<!DOCTYPE html>
       bottom:calc(30px + env(safe-area-inset-bottom)); }
     #pager, #settings, #focusBar { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
     #focusBar { bottom:calc(94px + env(safe-area-inset-bottom)); }
+    #picked { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); bottom:calc(98px + env(safe-area-inset-bottom)); max-width:50%; }
     #again { top:50%; left:calc(20px + env(safe-area-inset-left)); right:auto; margin:0; width:calc(100% - 150px - env(safe-area-inset-left) - env(safe-area-inset-right)); }
     #again ol { display:grid; grid-template-columns:1fr 1fr 1fr; gap:16px; }
     #again li { padding:32px 0 0; }
@@ -1442,6 +1524,7 @@ PAGE = """<!DOCTYPE html>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
+<div id="picked" hidden></div>
 <div id="compare" hidden>
 <div class="pane"><img alt="比べる写真1"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
 <div class="pane"><img alt="比べる写真2"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
@@ -1874,6 +1957,9 @@ function drawPager() {
   $('newer').disabled = i === 0;
   press('likeBtn', liked().includes(shownId));
   $('likeBtn').disabled = !state;
+  const who = farLiked(shownId);
+  $('picked').hidden = !who.length;
+  $('picked').textContent = '★ ' + (who.length > 3 ? who.slice(0, 2).join('・') + ' ほか' + (who.length - 2) + '人' : who.join('・'));
   $('spotBtn').disabled = !state || !state.spots[shownId];
   $('compareBtn').hidden = !state || state.photos.length < 2;
   $('onlyBtn').hidden = !liked().length;
@@ -1912,9 +1998,10 @@ addEventListener('keydown', e => {
 });
 
 // ===== 好きな写真 =====
-let onlyLiked = false, knownLiked = null;   // knownLiked: 前の確認のときの★
+let onlyLiked = false, knownFar = null, knownLiked = null;   // knownLiked: 前の確認のときの★
 const ownLikes = new Set();         // この画面で付けた★は、自分には知らせない
 const liked = () => state ? state.liked : [];
+const farLiked = id => state && state.farLiked[id] || [];        // 「遠くへ送る」の画面で★を付けた人の名前
 // 見て回る写真の番号。★だけのときも、今見ている写真は外さない（★を外した瞬間に消えないように）
 const idsFor = id => !state ? [] : state.photos.filter(x => !onlyLiked || x === id || state.liked.includes(x));
 
@@ -1937,6 +2024,10 @@ function noticeLikes() {            // 撮る人の画面に、ほかの画面�
   const fresh = knownLiked && state.liked.some(id => !knownLiked.includes(id) && !ownLikes.has(id));
   knownLiked = state.liked;
   if (fresh && !document.body.classList.contains('watch')) say('★ 好きな写真に選ばれました');
+  const far = Object.entries(state.farLiked).flatMap(([id, who]) => who.map(name => id + ' ' + name));
+  const more = knownFar && far.find(x => !knownFar.includes(x));
+  knownFar = far;
+  if (more && !document.body.classList.contains('watch')) say('★ ' + more.slice(more.indexOf(' ') + 1) + ' が選びました');
 }
 $('likeBtn').onclick = () => { touchPhoto(); toggleLike(shownId); };
 $('onlyBtn').onclick = () => {
@@ -1982,7 +2073,7 @@ $('starsCopy').onclick = async () => {
 $('starsClear').onclick = async () => {
   if (!sureClear) {
     sureClear = true;
-    $('starsClear').textContent = 'もう一度押すと、★を全部外して消します';
+    $('starsClear').textContent = 'もう一度押すと、全員の★を外して消します';
     return;
   }
   await askStars('clear');
@@ -2959,6 +3050,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(PAGE.encode(), "text/html; charset=utf-8")
         elif url.path == "/api/state":
             with shared.changed:
+                names = dict(shared.names)
                 state = {"connected": shared.connected, "message": shared.message,
                          "shooting": shared.shooting,
                          "exposure": None if shared.exposure is None else
@@ -2973,7 +3065,8 @@ class Handler(BaseHTTPRequestHandler):
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
-            state["card"], state["stars"] = shared.card, len(stars.rows)
+            state["card"], state["stars"] = shared.card, stars.count()
+            state["farLiked"] = stars.pickers(names)
             state["test"] = test_log.minutes()
             state["far"] = far and far.brief()
             self._send(json.dumps(state).encode(), "application/json")
@@ -3057,6 +3150,9 @@ class Handler(BaseHTTPRequestHandler):
                 done = query.get("act") == ["clear"] and stars.clear()
                 if done:
                     shared.set(liked=set())
+                    if far and far.on:      # 置き場に残っていると、次に★が付いた時に、全部戻ってきてしまう
+                        far.drop_stars = True
+                        far.wake.set()
             self._send(stars.text().encode(), "text/plain; charset=utf-8", 200 if done else 409)
             return
         if url.path == "/api/rest":
@@ -3121,7 +3217,8 @@ class Handler(BaseHTTPRequestHandler):
                 shared.liked = shared.liked | found if on else shared.liked - found
                 for number in found:
                     if number in shared.names:
-                        stars.mark(number, shared.names[number], on)
+                        if not stars.mark(number, shared.names[number], on):
+                            shared.set(notice="★一覧に保存できませんでした")
                     elif on:
                         shared.set(notice="この写真はファイル番号が分からないため、★一覧には入りません")
             else:
