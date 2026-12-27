@@ -5,6 +5,7 @@
 同じ場所に置くと、リモコンに「遠くへ送る」が出る。far_view.txt がなければ何も変わらない。
 
 送るための鍵と、見る人に渡すアドレスは、最初に使うときにここで作り、far_view_state.json に残す。
+見る人が付けた★は、つながっている知らせの返事で受け取る（だれが、どの写真に付けたか）。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
 
@@ -38,12 +39,17 @@ class FarSender:
     plan() は (残りの回数, 全部の回数, 撮る時刻か None, カウントダウンの動き, 撮影や受け取りの途中か,
     カメラの電池（%）か None, 撮れなかった理由など)。
     撮る時刻は time.monotonic() のもので、1回目のカウントダウンの間だけ入れる。
+    file_of(番号) は、カードの中での "107-9027" の形の番号（分からなければ空）。
+    on_stars() には、★が変わるたびに [(人の見分け, 名前, [(番号, file_of の形, 付いているか), …]), …] を渡す。
     """
 
-    def __init__(self, address: str, photos, plan, stop: threading.Event):
+    def __init__(self, address: str, photos, plan, stop: threading.Event, file_of=lambda number: "", on_stars=lambda people: None):
         self.address, self.photos, self.plan, self.stop = address, photos, plan, stop
+        self.file_of, self.on_stars = file_of, on_stars
         self.url = urlsplit(address)
         self.link = None
+        self.stars_rev = ""     # 最後に受け取った★の版
+        self.drop_stars = False     # 置き場の★も消すよう頼まれたか
         self.wake = threading.Event()
         self.lock = threading.Lock()
         self.done = set()       # 送ったか、送らないと決めた写真の番号
@@ -67,12 +73,12 @@ class FarSender:
             self.on, self.ending = False, True      # 前の撮影の続きではないので、残っている写真を消す
 
     @classmethod
-    def load(cls, photos, plan, stop):
+    def load(cls, photos, plan, stop, *more):
         try:
             address = ADDRESS_FILE.read_text("utf-8").strip().rstrip("/")
         except (OSError, ValueError):
             return None
-        return cls(address, photos, plan, stop) if urlsplit(address).netloc else None
+        return cls(address, photos, plan, stop, *more) if urlsplit(address).netloc else None
 
     def save(self):
         self.saved_at = time.monotonic()
@@ -86,6 +92,7 @@ class FarSender:
                 return self.on
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
             self.sent, self.fails, self.denied, self.told, self.viewers = 0, 0, False, None, None
+            self.stars_rev, self.drop_stars = "", False
             self.on = True
             self.save()
         self.wake.set()
@@ -138,7 +145,7 @@ class FarSender:
                 "limit": self.viewers[1] if self.viewers else None}
 
     # ---- 送る ----
-    def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json"):
+    def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json") -> bytes:
         """1回分のやり取り。しばらく使わない間に切れた接続なら、つなぎ直して1度だけやり直す。"""
         while True:
             fresh = self.link is None
@@ -162,10 +169,32 @@ class FarSender:
             if answer.status != 200:
                 self.close()
                 raise ConnectionError(f"HTTP {answer.status}")
-            found = re.fullmatch(rb"(\d+)/(\d+)", text)     # 写真や知らせへの返事には、見ている画面の数が入る
-            if found:
-                self.viewers = int(found[1]), int(found[2])
-            return
+            self.read_viewers(text.decode("utf-8", "replace"))      # 写真への返事には、見ている画面の数が入る
+            return text
+
+    def read_viewers(self, text: str):
+        found = re.fullmatch(r"(\d+)/(\d+)", text)
+        if found:
+            self.viewers = int(found[1]), int(found[2])
+
+    def beat(self, **news):
+        """つながっていることと今の様子を知らせ、見ている画面の数と、新しい★を受け取る。"""
+        drop = self.drop_stars
+        answer = self.call("POST", "/beat", json.dumps({**news, "stars": self.stars_rev, "drop": drop}).encode())
+        try:
+            answer = json.loads(answer)
+            self.read_viewers(answer["viewers"])
+            stars = answer["stars"]
+            if self.drop_stars and not drop:        # 待つ間に、消すよう頼まれた。古い★は受け取らない
+                return
+            self.drop_stars = False
+            if stars:
+                self.on_stars([(str(person["key"]), " ".join(str(person["name"]).split())[:20],
+                                [(int(number), str(file), bool(on)) for number, file, on in person["marks"]])
+                               for person in stars["people"]])
+                self.stars_rev = str(stars["rev"])
+        except (ValueError, KeyError, TypeError):       # ★を知らない、前の置き場
+            pass
 
     def close(self):
         if self.link:
@@ -175,6 +204,7 @@ class FarSender:
     def step(self):
         """今やることを1つだけする。"""
         if self.ending:
+            self.beat(left=0, total=0, busy=False)      # 終える直前に付いた★も、消す前に受け取る
             self.call("DELETE", "")
             with self.lock:
                 self.ending = False
@@ -194,7 +224,7 @@ class FarSender:
             number, data = waiting[0]       # たまっているときは、新しい写真から見せる
             began = time.monotonic()
             try:
-                self.call("PUT", f"/photo/{number}?at={number}", data, "image/jpeg")
+                self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}", data, "image/jpeg")
             except Denied as err:
                 if err.args[0] == 403:
                     raise
@@ -205,13 +235,12 @@ class FarSender:
             self.done.add(number)
             self.beat_at = time.monotonic()
         elif (news != self.told or now - self.beat_at > BEAT_SECONDS
-                or self.told_busy and not busy):
+                or self.told_busy and not busy or self.drop_stars):
             kept = self.link is not None
             # 届くまでの長さ（往復の半分）を引いて、見る側の数字を合わせる
             wait = None if shoot_at is None else max(0, round((shoot_at - now - self.trip / 2) * 1000))
-            self.call("POST", "/beat", json.dumps({"left": left, "total": total, "in": wait,
-                                                   "look": look, "busy": busy,
-                                                   "battery": battery, "trouble": trouble}).encode())
+            self.beat(**{"left": left, "total": total, "in": wait, "look": look, "busy": busy,
+                         "battery": battery, "trouble": trouble})
             self.beat_at, self.told, self.told_busy = time.monotonic(), news, busy
             if kept:        # つなぎ直した分の長さは入れない
                 self.trip = min(1.0, self.beat_at - now)

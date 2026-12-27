@@ -38,6 +38,9 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      横に構えているときは、前後の傾きも右の縦の目盛りに出す（縦に構えると、カメラが前後の傾きを送ってこない）
  18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
      同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
+ 19. ★を付けた写真のファイル番号を「★一覧」に残す（/view だけ。起動し直しても残る。コピーできる）
+     「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
+ 20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -69,6 +72,7 @@ import json
 import math
 import os
 import queue
+import re
 import struct
 import socket
 import threading
@@ -90,6 +94,7 @@ except ImportError:         # 離れた場所へ送らないなら、なくて�
 
 HTTP_PORT = 8765
 VERSION = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:4]      # 今動いている版の見分け（中身が変われば変わる）
+STORAGE_INFO = 0x1005       # カード1枚の、空きと残り枚数
 GET_STORAGES, GET_OBJECT, LARGE_THUMB, GET_EVENT = 0x1004, 0x1009, 0x90C4, 0x90C7
 # 「PCと接続」では標準の読み出し（1008・1009）が断られるため、
 # Nikon独自の命令で大きさを聞き、少しずつ読む
@@ -135,11 +140,13 @@ FIXED = {"shutter": ("P", "A", "AUTO"), "aperture": ("P", "S", "AUTO"), "iso": (
 SETTING_SECONDS = 0.4       # 設定を1つ聞き直す間隔（ダイヤルで変えたときに追いかけるため）
 BATTERY_SECONDS = 60        # カメラの電池残量を聞き直す間隔
 BATTERY_LOW = (10, 20)      # 残量がここまで減ったら、1回ずつ文字で知らせる（%）
+CARD_LOW = (0, 50, 200)     # カードの残りがここまで減ったら、1回ずつ文字で知らせる（枚）
 LONG_SECONDS = 2            # これ以上の露光は、残り時間を画面に出す
 SHOT_SECONDS = 2 * 900 + 120    # 撮り終わるのを待つ長さ。一番長い露光（15分）と、同じだけかかるノイズ低減の分
 WORKING = (BUSY, 0xA200, 0xA201, 0xA202)    # カメラが撮影中・処理中のときの返事
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト記録。始めるたびに新しくなる
+STARS_FILE = Path(__file__).resolve().parent / "remote_stars.json"   # ★を付けた写真のファイル番号
 TEST_ROW_SECONDS = 60       # 電池と映像の速さを残す間隔（細かく書くと、それ自体が電池を使う）
 TEST_PAUSE_SECONDS = 10     # 1秒ごとの見回りがこれ以上空いたら、リモコンが止まっていたとみなす
 TEST_RESUME_SECONDS = 3600  # 途中で落ちても、この間に起動し直せばテストを続ける
@@ -163,6 +170,7 @@ class Shared:
         self.frame, self.frame_id = b"", 0
         self.photos = []        # 新しい順の (番号, 中身)
         self.liked = set()      # ★の付いた写真の番号
+        self.names = {}         # 写真の番号 → カードの中での (フォルダーの番号, ファイルの番号)
         self.watched_at = 0.0
         self.fast_at = 0.0      # なめらかな映像を求められた最後の時刻
         self.touched_at = 0.0   # どこかの画面で触ったか、撮った最後の時刻
@@ -194,6 +202,8 @@ class Shared:
         self.battery = None     # カメラの電池残量（%）。分からなければ None
         self.battery_told = 100     # 残りわずかだと最後に知らせた残量（%）。まだなら 100
         self.battery_left = None    # 電池があと何分もつか。まだ分からなければ None
+        self.card = None        # カードの残り枚数。分からなければ None
+        self.card_told = None   # 残りわずかだと最後に知らせた枚数。まだなら None
         self.spot = None        # 今のピント枠の (横, 縦, 全体の幅, 全体の高さ)。映像を止めている間は None
         self.shot_spots = {}    # まだ受け取っていない写真の番号 → 撮ったときの spot
         self.spots = {}         # 写真の番号 → 撮ったときの spot と、写真の回し方（EXIFの値）
@@ -224,6 +234,7 @@ class Shared:
                 kept.pop(plain[-1] if plain else -1)
             ids = {number for number, _ in kept}
             self.set(photos=kept, liked=self.liked & ids,
+                     names={number: name for number, name in self.names.items() if number in ids},
                      spots={number: spot for number, spot in self.spots.items() if number in ids})
 
     def take_order(self) -> bool:
@@ -248,7 +259,9 @@ def far_plan() -> tuple:
                 shared.failed if shared.connected else "カメラとつながっていません")
 
 
-far = FarSender and FarSender.load(lambda: shared.photos, far_plan, stop)
+far = FarSender and FarSender.load(lambda: shared.photos, far_plan, stop,
+                                   lambda number: "-".join(f"{part:0{size}d}" for part, size in zip(shared.names.get(number, ()), (3, 4))),
+                                   lambda people: stars.take(people))
 
 
 class TestLog:
@@ -442,6 +455,133 @@ test_log = TestLog()
 
 
 # ===== カメラ係 =====
+class Stars:
+    """★を付けた写真のファイル番号。写真そのものと違い、リモコンを止めても残す。
+
+    1枚は [撮った日, フォルダーの番号, ファイルの番号]。手元の★と、「遠くへ送る」の画面で付けた人ごとの★を分けて持つ。
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rows = []          # 手元で付けた★
+        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★}
+        self.lost = set()       # 番号が分からず一覧に入れられないと、もう知らせた (人の見分け, 写真の番号)
+
+    def load(self):
+        try:
+            data = json.loads(STARS_FILE.read_text("utf-8"))
+            if isinstance(data, list):      # 手元の★だけだった頃の形
+                data = {"mine": data, "far": {}}
+            rows = self._rows(data["mine"])
+            people = {str(key): {"name": str(person["name"]), "rows": self._rows(person["rows"])}
+                      for key, person in data["far"].items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return
+        with self.lock:
+            self.rows, self.far = rows, people
+
+    @staticmethod
+    def _rows(rows) -> list:
+        return [[str(day), int(folder), int(file)] for day, folder, file in rows]
+
+    def _save(self, rows: list, people: dict) -> bool:
+        try:            # 書いている途中で落ちても、前の一覧を壊さない
+            draft = STARS_FILE.with_name("remote_stars.new.json")
+            draft.write_text(json.dumps({"mine": rows, "far": people}, ensure_ascii=False), "utf-8")
+            os.replace(draft, STARS_FILE)
+        except OSError as err:
+            print(f"★一覧を保存できません（{err}）", flush=True)
+            return False
+        self.rows, self.far = rows, people
+        return True
+
+    @staticmethod
+    def row(number: int, folder: int, file: int) -> list:
+        return [time.strftime("%Y-%m-%d", time.localtime(number / 1000)), folder, file]
+
+    def mark(self, number: int, name: tuple, on: bool) -> bool:
+        row = self.row(number, *name)
+        with self.lock:
+            return on == (row in self.rows) or self._save(
+                sorted(self.rows + [row]) if on else [old for old in self.rows if old != row], self.far)
+
+    def take(self, people: list):
+        """遠くの画面の★を受け取る。届くのは今回送った写真の分だけなので、前の撮影の分は残す。"""
+        lost = {(key, number): name for key, name, marks in people for number, file, on in marks if on and not file}
+        fresh = [name for mark, name in lost.items() if mark not in self.lost]
+        self.lost |= set(lost)
+        if fresh:
+            shared.set(notice=f"★ {fresh[0]} が選んだ写真は、ファイル番号が分からないため★一覧に入りません")
+        with self.lock:
+            after = dict(self.far)
+            for key, name, marks in people:
+                rows = list(after.get(key, {"rows": []})["rows"])
+                for number, file, on in marks:
+                    if not re.fullmatch(r"\d{3}-\d{4}", file):
+                        continue
+                    row = self.row(number, *map(int, file.split("-")))
+                    if on != (row in rows):
+                        rows = rows + [row] if on else [old for old in rows if old != row]
+                after[key] = {"name": name, "rows": sorted(rows)}
+            if after != self.far:
+                self._save(self.rows, after)
+
+    def clear(self) -> bool:
+        with self.lock:
+            return self._save([], {})
+
+    def _people(self) -> list:
+        """★を付けた人の (名前, ★)。手元が先頭。同じ名前の別の画面には、番号を付ける。"""
+        people, used = [("自分", self.rows)] if self.rows else [], {"自分": 1}
+        for person in self.far.values():
+            if person["rows"]:
+                used[person["name"]] = used.get(person["name"], 0) + 1
+                again = used[person["name"]]
+                people.append((person["name"] + (f" {again}" if again > 1 else ""), person["rows"]))
+        return people
+
+    def count(self) -> int:
+        with self.lock:
+            return len({tuple(row) for _, rows in self._people() for row in rows})
+
+    def pickers(self, names: dict) -> dict:
+        """写真の番号 → その写真に★を付けた、遠くの人の名前。"""
+        with self.lock:
+            people = [(name, rows) for name, rows in self._people() if rows is not self.rows]
+            found = {number: [name for name, rows in people if self.row(number, *file) in rows]
+                     for number, file in names.items()} if people else {}
+        return {number: who for number, who in found.items() if who}
+
+    @staticmethod
+    def _list(rows, line, gap: str) -> str:
+        """撮った日とフォルダーごとに、ファイルの番号を並べる。"""
+        groups = {}
+        for row in rows:
+            groups.setdefault((row[0], row[1]), []).append(line(row))
+        return "\n".join(f"{int(day[5:7])}/{int(day[8:10])} フォルダー{folder}（{len(files)}枚）\n{gap.join(files)}"
+                         for (day, folder), files in groups.items())
+
+    def text(self) -> str:
+        """人ごとの★と、最後に、2人以上が選んだ写真（多い順）。"""
+        with self.lock:
+            people = self._people()
+        parts = [(name, self._list(rows, lambda row: f"{row[2]:04d}", " ")) for name, rows in people]
+        if len(people) == 1 and people[0][0] == "自分":
+            return parts[0][1]
+        if len(people) > 1:
+            who = {}
+            for name, rows in people:
+                for row in rows:
+                    who.setdefault(tuple(row), []).append(name)
+            shared_rows = sorted((row for row in who if len(who[row]) > 1), key=lambda row: (row[:2], -len(who[row]), row[2]))
+            parts.append(("2人以上が選んだ写真", self._list(
+                shared_rows, lambda row: f"{row[2]:04d} ★{len(who[row])}（{'・'.join(who[row])}）", "\n") or "なし"))
+        return "\n\n".join(f"■ {name}\n{body}" for name, body in parts)
+
+
+stars = Stars()
+
+
 class RemoteCamera(Camera):
     """お知らせの中身（写真の番号）も受け取るカメラ。"""
 
@@ -649,6 +789,12 @@ def photo_turn(data: bytes) -> int:
     return 1
 
 
+def photo_name(handle: int):
+    """カメラが付けた写真の番号に含まれている、(フォルダーの番号, ファイルの番号)。違う形なら None（Z5IIで確かめた）。"""
+    folder, file = handle >> 14 & 0x3FF, handle & 0x3FFF
+    return (folder, file) if 100 <= folder <= 999 and file <= 9999 else None
+
+
 def fetch_photo(camera: RemoteCamera, handle: int, number: int):
     shared.set(message="写真を受け取り中")
     began = time.monotonic()
@@ -657,6 +803,9 @@ def fetch_photo(camera: RemoteCamera, handle: int, number: int):
         spot = shared.shot_spots.pop(number, None)
         if spot:
             shared.spots[number] = (*spot, photo_turn(data))
+        name = photo_name(handle)
+        if name:
+            shared.names[number] = name
         shared.add_photo(data, number)
         print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、"
               f"{time.monotonic() - began:.1f}秒）", flush=True)
@@ -758,6 +907,34 @@ def tell_battery(value):
         shared.set(notice=f"カメラの電池が残り{value}%です")
     if limit < shared.battery_told or value > shared.battery_told + 2:      # 電池を替えたら、また知らせる
         shared.battery_told = limit
+
+
+def read_card(camera: RemoteCamera):
+    """カードの残り枚数。分からなければ None。2枚入っていれば、先にいっぱいになる方。"""
+    code, data = camera.call(GET_STORAGES)
+    count = min(struct.unpack_from("<I", data)[0], (len(data) - 4) // 4) if code == OK and len(data) >= 4 else 0
+    lefts = []
+    for storage in struct.unpack_from(f"<{count}I", data, 4) if count else ():
+        code, info = camera.call(STORAGE_INFO, storage)
+        if code == BUSY:
+            return shared.card
+        if code == OK and len(info) >= 26:      # カードのない差し込み口は、断られる
+            lefts.append(struct.unpack_from("<I", info, 22)[0])
+    lefts = [left for left in lefts if left != 0xFFFFFFFF]
+    # 1枚目がいっぱいになったら2枚目へ、という設定なら、0枚のカードがあっても撮れる
+    return min([left for left in lefts if left] or lefts, default=None)
+
+
+def tell_card(left):
+    if left is None:
+        return
+    limit = next((limit for limit in CARD_LOW if left <= limit), None)
+    told = shared.card_told
+    if limit is not None and (told is None or limit < told):
+        shared.set(notice=f"カードの残りが{left}枚です" if left else "カードがいっぱいです")
+        shared.card_told = limit
+    elif told is not None and left > told + 10:     # カードを替えたら、また知らせる
+        shared.card_told = limit
 
 
 def read_setting(camera: RemoteCamera, name: str):
@@ -918,7 +1095,7 @@ def read_angle(head: bytes, place: int = ANGLE_AT):
 def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at, frame_at = False, 0.0, 0.0, 0.0
-    burst, battery_at = Burst(), 0.0
+    burst, battery_at, card_at = Burst(), 0.0, 0.0
     moving, then_zoom = None, None      # ピントを動かしている途中なら、終わったときに呼ぶもの（映像は止めずに待つ）
     shared.live_size, shared.nudge = None, 0
     shared.resting, shared.spot, shared.shot_spots = False, None, {}
@@ -963,6 +1140,10 @@ def work(camera: RemoteCamera):
                 battery = read_battery(camera)
                 shared.set(battery=battery, battery_left=battery_clock.add(time.time(), battery))
                 tell_battery(battery)
+            if began >= card_at and not (shared.left or burst.busy()):      # 続けて撮っている間は、撮影を遅らせない
+                card_at = began + BATTERY_SECONDS
+                shared.set(card=read_card(camera))
+                tell_card(shared.card)
             if began - asked_at > 0.3:
                 asked_at = began
                 camera.poll_events()
@@ -970,6 +1151,7 @@ def work(camera: RemoteCamera):
                 handle, number, at = camera.added.get()
                 shared.touch()
                 shared.failed = ""
+                card_at = 0.0
                 if shared.spot:
                     shared.shot_spots[number] = shared.spot
                 test_log.count("photos")
@@ -1079,7 +1261,7 @@ def camera_loop(ip, guid: bytes):
             if shared.shoot_at is not None or shared.left:
                 shared.set(notice="カメラとの接続が切れたため、撮影をやめました")
             shared.set(connected=False, shoot_at=None, left=0, receiving=False,
-                       battery=None, mode="", settings={}, wishes={})
+                       battery=None, card=None, mode="", settings={}, wishes={})
             if camera:
                 camera.close()
                 searching = time.monotonic()
@@ -1126,7 +1308,7 @@ PAGE = """<!DOCTYPE html>
   /* カメラとの接続が切れたとき（off）。止まった古い映像を、今の映像と見間違えないように暗くする。ask: つなぎ直しの案内を出している */
   .off #live { opacity:.18; }
   .off #level, .off #ghost, .off #rest, .off.only #live, body:not(.ask) #again, .showing:not(.only) #again, .comparing #again { display:none; }
-  .ask:not(.showing) #tools, .ask:not(.showing) #testBtn, .ask:not(.showing) #restBtn, .ask:not(.showing) #photosBtn, .ask:not(.showing) #farBtn, .ask:not(.showing) .quiet, .ask.only .quiet { display:none; }
+  .ask:not(.showing) #tools, .ask:not(.showing) #testBtn, .ask:not(.showing) #restBtn, .ask:not(.showing) #photosBtn, .ask:not(.showing) #farBtn, .ask:not(.showing) #starsBtn, .ask:not(.showing) .quiet, .ask.only .quiet { display:none; }
   #again { position:fixed; z-index:5; left:0; right:0; margin:0 auto; width:min(420px,calc(100% - 40px)); top:calc(50% - 40px); transform:translateY(-50%);
     max-height:calc(100% - 24px); overflow:auto; touch-action:pan-y; padding:20px 20px 8px; border-radius:22px; background:#1c1f24; }
   #again h2 { margin:0; font-size:20px; }
@@ -1175,6 +1357,8 @@ PAGE = """<!DOCTYPE html>
   #probe { position:fixed; left:0; right:0; bottom:0; z-index:9; margin:0; padding:4px 8px; background:#ffe11a; color:#000;
     font:700 13px/1.35 ui-monospace,Menlo,monospace; white-space:pre-wrap; pointer-events:none; }
   #battery.low { background:#c3201c; }
+  #cardText { margin-left:3px; }
+  #cardText.low { margin-right:-5px; padding:2px 7px; border-radius:11px; background:#c3201c; }
   .showing:not(.only) #battery, .comparing #battery, .watch #battery { display:none; }     /* 「写真だけ」は写真が出たままなので、残量も出しておく */
   #testBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; }
@@ -1184,21 +1368,28 @@ PAGE = """<!DOCTYPE html>
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
   #farBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(108px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
+  #starsBtn { position:fixed; z-index:3; left:calc(270px + env(safe-area-inset-left)); top:calc(108px + env(safe-area-inset-top));
+    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
+  #picked { position:fixed; z-index:3; left:50%; transform:translateX(-50%); bottom:calc(92px + env(safe-area-inset-bottom)); max-width:calc(100% - 32px);
+    padding:6px 14px; border-radius:18px; background:rgba(0,0,0,.6); color:#ffe11a; font-size:15px; font-weight:700; pointer-events:none;
+    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  body:not(.showing) #picked, .comparing #picked, .watch #picked { display:none; }
   #restBtn.none { color:rgba(255,255,255,.6); }
   #photosBtn.on, #farBtn.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
   .showing #testBtn, .comparing #testBtn, .watch #testBtn, .showing #restBtn, .comparing #restBtn, .watch #restBtn,
   .only #restBtn, .only #zoomBtn, .showing:not(.only) #photosBtn, .comparing #photosBtn, .watch #photosBtn,
-  .showing:not(.only) #farBtn, .comparing #farBtn, .watch #farBtn { display:none; }
-  #test, #far { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
+  .showing:not(.only) #farBtn, .comparing #farBtn, .watch #farBtn,
+  .showing:not(.only) #starsBtn, .comparing #starsBtn, .watch #starsBtn { display:none; }
+  #test, #far, #stars { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
-  #test::backdrop, #far::backdrop { background:rgba(0,0,0,.5); }
-  #test h2, #far h2 { margin:0 0 8px; font-size:16px; }
-  #test p, #far p { margin:0 0 8px; font-size:14px; }
+  #test::backdrop, #far::backdrop, #stars::backdrop { background:rgba(0,0,0,.5); }
+  #test h2, #far h2, #stars h2 { margin:0 0 8px; font-size:16px; }
+  #test p, #far p, #stars p { margin:0 0 8px; font-size:14px; }
   #test label, #test .ask p { display:block; margin:12px 0 6px; font-size:14px; font-weight:600; }
   #test select { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#3a3a3c; color:#fff; font:inherit; }
   #test .ask div { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
-  #test button, #far button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #test button, #far button, #stars button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
   #farCount b { font-size:26px; font-variant-numeric:tabular-nums; }
@@ -1207,7 +1398,8 @@ PAGE = """<!DOCTYPE html>
   #test .ask button { margin:0; font-size:13px; }
   #test button.on { background:#ffe11a; color:#201c00; }
   #test button:disabled, #far button:disabled { opacity:.4; }
-  #testText { display:block; width:100%; height:400px; max-height:55vh; padding:10px; border:0; border-radius:12px; background:#000; color:#fff;
+  #stars #starsText { height:200px; font-size:16px; }
+  #testText, #starsText { display:block; width:100%; height:400px; max-height:55vh; padding:10px; border:0; border-radius:12px; background:#000; color:#fff;
     font:13px/1.5 system-ui,-apple-system,"Hiragino Sans",sans-serif; resize:none; -webkit-user-select:text; user-select:text; }
   #settings { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:flex; align-items:center; white-space:nowrap;
     bottom:calc(24px + env(safe-area-inset-bottom)); border-radius:24px; background:rgba(0,0,0,.6); padding:0 6px; }
@@ -1287,6 +1479,7 @@ PAGE = """<!DOCTYPE html>
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
       bottom:calc(36px + env(safe-area-inset-bottom)); }
     #pager, #settings { bottom:calc(128px + env(safe-area-inset-bottom)); }
+    #picked { bottom:calc(196px + env(safe-area-inset-bottom)); }
     #focusBar { bottom:calc(180px + env(safe-area-inset-bottom)); }
     body:not(.watch) #count.near { padding-bottom:calc(188px + env(safe-area-inset-bottom)); }
     #compare { flex-direction:column; }
@@ -1295,6 +1488,7 @@ PAGE = """<!DOCTYPE html>
       bottom:calc(30px + env(safe-area-inset-bottom)); }
     #pager, #settings, #focusBar { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
     #focusBar { bottom:calc(94px + env(safe-area-inset-bottom)); }
+    #picked { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); bottom:calc(98px + env(safe-area-inset-bottom)); max-width:50%; }
     #again { top:50%; left:calc(20px + env(safe-area-inset-left)); right:auto; margin:0; width:calc(100% - 150px - env(safe-area-inset-left) - env(safe-area-inset-right)); }
     #again ol { display:grid; grid-template-columns:1fr 1fr 1fr; gap:16px; }
     #again li { padding:32px 0 0; }
@@ -1303,10 +1497,10 @@ PAGE = """<!DOCTYPE html>
     #again { padding-bottom:20px; }
     .ask:not(.showing) #last { display:none; }      /* 案内に隠れて半端に見えるので、閉じるまで出さない */
 </style><style>
-  .spin #delays, .spin #test, .spin #far { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
+  .spin #delays, .spin #test, .spin #far, .spin #stars { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
     left:calc(50dvw - min(320px,50dvh - 16px)); transform:rotate(90deg); }
   .spin #choose { width:100dvh; max-width:none; margin:0; inset:0 auto auto 0; transform-origin:0 0; transform:rotate(90deg) translateY(-100%); }
-  .spin.flip #delays, .spin.flip #test, .spin.flip #far { transform:rotate(-90deg); }
+  .spin.flip #delays, .spin.flip #test, .spin.flip #far, .spin.flip #stars { transform:rotate(-90deg); }
   .spin.flip #choose { transform:translate(100dvw,100dvh) rotate(-90deg) translateY(-100%); }
 </style></head><body><div id="ui">
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
@@ -1316,7 +1510,7 @@ PAGE = """<!DOCTYPE html>
 <svg id="shutter" aria-hidden="true" hidden></svg>
 <button id="rest" hidden></button>
 <canvas id="edge" aria-hidden="true" hidden></canvas>
-<div id="battery" hidden><svg width="20" height="12" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1" y="1" width="15.5" height="10" rx="2.5"/><path d="M18.7 4.5v3" stroke-linecap="round"/><rect id="batteryBar" x="3" y="3" width="11.5" height="6" rx="1" fill="currentColor" stroke="none"/></svg><span id="batteryText"></span></div>
+<div id="battery" hidden><svg width="20" height="12" viewBox="0 0 20 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1" y="1" width="15.5" height="10" rx="2.5"/><path d="M18.7 4.5v3" stroke-linecap="round"/><rect id="batteryBar" x="3" y="3" width="11.5" height="6" rx="1" fill="currentColor" stroke="none"/></svg><span id="batteryText"></span><span id="cardText"></span></div>
 <div id="status" role="status">つないでいます</div>
 <section id="again" aria-labelledby="againTitle"><h2 id="againTitle">カメラとつながっていません</h2><p>次の順につなぎ直すと、自動で映像に戻ります</p>
 <ol><li><b>iPhoneの画面を切り替える</b><button id="hotspot">テザリング画面を開く</button><p id="againHint" hidden>画面が替わらない時は、「テザリング」という名前のショートカットを作ります。作り方は、写真中継の「つなぎ方」にあります</p></li>
@@ -1336,6 +1530,7 @@ PAGE = """<!DOCTYPE html>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
+<div id="picked" hidden></div>
 <div id="compare" hidden>
 <div class="pane"><img alt="比べる写真1"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
 <div class="pane"><img alt="比べる写真2"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
@@ -1355,6 +1550,10 @@ PAGE = """<!DOCTYPE html>
 <button id="restBtn" hidden></button>
 <button id="photosBtn" aria-pressed="false" hidden>写真だけ</button>
 <button id="farBtn" aria-pressed="false" hidden></button>
+<button id="starsBtn" hidden></button>
+<dialog id="stars" aria-labelledby="starsTitle"><h2 id="starsTitle">★を付けた写真</h2><p id="starsNote" role="status"></p>
+<textarea id="starsText" readonly aria-label="★を付けた写真のファイル番号"></textarea>
+<button id="starsCopy">番号をコピー</button><button id="starsClear">一覧を消す</button><button id="starsEnd">閉じる</button></dialog>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
 <div id="farOn"><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
@@ -1411,7 +1610,10 @@ function draw() {
   if (battery) {
     const m = state.batteryLeft, left = !m || text ? '' : ' 約' + (m >= 90 ? Math.round(m / 30) / 2 + '時間' : (m >= 20 ? Math.round(m / 5) * 5 : m) + '分');       // お知らせが出ている間は、重なるので出さない
     $('batteryText').textContent = battery + '%' + left;
-    $('battery').setAttribute('aria-label', 'カメラの電池 ' + battery + '%' + (left && '、あと' + left));
+    const card = state.card, few = card != null && card <= 200;
+    $('cardText').textContent = card == null || text ? '' : card + '枚';
+    $('cardText').classList.toggle('low', few && !text);
+    $('battery').setAttribute('aria-label', 'カメラの電池 ' + battery + '%' + (left && '、あと' + left) + (card == null ? '' : '、カードの残り ' + card + '枚'));
     $('battery').classList.toggle('low', battery <= 20);
     $('batteryBar').setAttribute('width', 11.5 * battery / 100);
   }
@@ -1423,6 +1625,8 @@ function draw() {
   press('photosBtn', onlyShown);
   $('testBtn').hidden = $('restBtn').hidden = $('photosBtn').hidden = lost;
   $('farBtn').hidden = lost || !state.far;
+  $('starsBtn').hidden = lost || !state.stars;
+  if (!lost) $('starsBtn').textContent = '★一覧 ' + state.stars;
   if (!lost && state.far) {
     press('farBtn', state.far.on);
     $('farBtn').textContent = state.far.ending ? '遠くの写真を消去中' : state.far.bad ? '遠くへ送れません' + (state.far.waiting ? '（' + state.far.waiting + '枚）' : '')
@@ -1759,6 +1963,9 @@ function drawPager() {
   $('newer').disabled = i === 0;
   press('likeBtn', liked().includes(shownId));
   $('likeBtn').disabled = !state;
+  const who = farLiked(shownId);
+  $('picked').hidden = !who.length;
+  $('picked').textContent = '★ ' + (who.length > 3 ? who.slice(0, 2).join('・') + ' ほか' + (who.length - 2) + '人' : who.join('・'));
   $('spotBtn').disabled = !state || !state.spots[shownId];
   $('compareBtn').hidden = !state || state.photos.length < 2;
   $('onlyBtn').hidden = !liked().length;
@@ -1797,9 +2004,10 @@ addEventListener('keydown', e => {
 });
 
 // ===== 好きな写真 =====
-let onlyLiked = false, knownLiked = null;   // knownLiked: 前の確認のときの★
+let onlyLiked = false, knownFar = null, knownLiked = null;   // knownLiked: 前の確認のときの★
 const ownLikes = new Set();         // この画面で付けた★は、自分には知らせない
 const liked = () => state ? state.liked : [];
+const farLiked = id => state && state.farLiked[id] || [];        // 「遠くへ送る」の画面で★を付けた人の名前
 // 見て回る写真の番号。★だけのときも、今見ている写真は外さない（★を外した瞬間に消えないように）
 const idsFor = id => !state ? [] : state.photos.filter(x => !onlyLiked || x === id || state.liked.includes(x));
 
@@ -1822,6 +2030,10 @@ function noticeLikes() {            // 撮る人の画面に、ほかの画面�
   const fresh = knownLiked && state.liked.some(id => !knownLiked.includes(id) && !ownLikes.has(id));
   knownLiked = state.liked;
   if (fresh && !document.body.classList.contains('watch')) say('★ 好きな写真に選ばれました');
+  const far = Object.entries(state.farLiked).flatMap(([id, who]) => who.map(name => id + ' ' + name));
+  const more = knownFar && far.find(x => !knownFar.includes(x));
+  knownFar = far;
+  if (more && !document.body.classList.contains('watch')) say('★ ' + more.slice(more.indexOf(' ') + 1) + ' が選びました');
 }
 $('likeBtn').onclick = () => { touchPhoto(); toggleLike(shownId); };
 $('onlyBtn').onclick = () => {
@@ -1830,6 +2042,51 @@ $('onlyBtn').onclick = () => {
   if (onlyLiked && newest && !liked().includes(shownId)) showPhoto(newest);
   drawPager();
 };
+
+// ===== ★を付けた写真の、ファイル番号の一覧 =====
+let sureClear = false;
+async function askStars(act) {
+  try {
+    const res = await fetch('/api/stars' + (act ? '?act=' + act : ''), { method: act ? 'POST' : 'GET', cache: 'no-store',
+      headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw 0;
+    $('starsText').value = await res.text();
+    $('starsCopy').disabled = $('starsClear').disabled = !$('starsText').value;
+    $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。';
+  } catch { $('starsNote').textContent = act ? '消せませんでした' : 'iPhoneに届きませんでした'; }
+}
+function resetStars() {
+  sureClear = false;
+  $('starsCopy').textContent = '番号をコピー';
+  $('starsClear').textContent = '一覧を消す';
+}
+$('starsBtn').onclick = () => {
+  resetStars();
+  $('starsText').value = $('starsNote').textContent = '';
+  $('starsCopy').disabled = $('starsClear').disabled = true;
+  $('stars').showModal();
+  askStars();
+};
+$('starsCopy').onclick = async () => {
+  const box = $('starsText');
+  box.focus();
+  box.setSelectionRange(0, box.value.length);
+  let ok = document.execCommand('copy');      // httpの住所では、新しい方式のコピーが使えない
+  if (!ok) try { await navigator.clipboard.writeText(box.value); ok = true; } catch {}
+  resetStars();
+  $('starsCopy').textContent = ok ? 'コピーしました' : 'コピーできません。画面を撮ってください';
+};
+$('starsClear').onclick = async () => {
+  if (!sureClear) {
+    sureClear = true;
+    $('starsClear').textContent = 'もう一度押すと、全員の★を外して消します';
+    return;
+  }
+  await askStars('clear');
+  resetStars();
+};
+$('starsEnd').onclick = () => $('stars').close();
+$('stars').onclick = e => { if (e.target === $('stars')) $('stars').close(); };   // 外側を押したら閉じる
 
 // ===== 2枚を並べて比べる =====
 const panes = [...document.querySelectorAll('.pane')].map(box => {
@@ -2123,7 +2380,7 @@ function drawLevel() {
   let end = button.x > viewW() / 2 ? button.x - viewW() / 2 - 8 : Infinity;
   const rise = -Math.sin(base * Math.PI / 180);
   if (Math.abs(rise) > .7) {
-    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'farBtn', 'battery'] : ['settings', 'shoot', 'tools']).map(id => boxOf($(id)))
+    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'farBtn', 'starsBtn', 'battery'] : ['settings', 'shoot', 'tools']).map(id => boxOf($(id)))
       .filter(b => b.height && b.x + b.width > viewW() / 2 - PITCH_HALF + 20 && b.x < viewW() / 2 + PITCH_HALF + 24);       // 横にずれているボタンは避けなくてよい
     end = Math.min(...boxes.map(b => rise > 0 ? viewH() / 2 - b.y - b.height : b.y - viewH() / 2)) - 8;
   }
@@ -2799,6 +3056,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(PAGE.encode(), "text/html; charset=utf-8")
         elif url.path == "/api/state":
             with shared.changed:
+                names = dict(shared.names)
                 state = {"connected": shared.connected, "message": shared.message,
                          "shooting": shared.shooting,
                          "exposure": None if shared.exposure is None else
@@ -2813,6 +3071,8 @@ class Handler(BaseHTTPRequestHandler):
                          "countdown": None if shared.shoot_at is None else
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
+            state["card"], state["stars"] = shared.card, stars.count()
+            state["farLiked"] = stars.pickers(names)
             state["test"] = test_log.minutes()
             state["far"] = far and far.brief()
             self._send(json.dumps(state).encode(), "application/json")
@@ -2842,6 +3102,8 @@ class Handler(BaseHTTPRequestHandler):
                        cache="private, max-age=86400" if data else "no-store")
         elif url.path == "/api/test":
             self._send(test_log.report().encode(), "text/plain; charset=utf-8")
+        elif url.path == "/api/stars":
+            self._send(stars.text().encode(), "text/plain; charset=utf-8")
         elif url.path == "/api/far" and far:
             self._send(json.dumps(far.info()).encode(), "application/json")
         elif url.path in ("/stop", "/stop-old"):
@@ -2869,7 +3131,7 @@ class Handler(BaseHTTPRequestHandler):
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
-                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest", "/api/only", "/api/hotspot", "/api/far") or self.headers.get("X-Remote") != "1"
+                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest", "/api/only", "/api/hotspot", "/api/far", "/api/stars") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
@@ -2888,6 +3150,16 @@ class Handler(BaseHTTPRequestHandler):
             if act:
                 act()
             self._send(json.dumps(far.info()).encode() if act else b"", "application/json", 200 if act else 409)
+            return
+        if url.path == "/api/stars":        # 一覧だけ消えて写真に★が残ると食い違うので、両方なくす
+            with shared.changed:
+                done = query.get("act") == ["clear"] and stars.clear()
+                if done:
+                    shared.set(liked=set())
+                    if far and far.on:      # 置き場に残っていると、次に★が付いた時に、全部戻ってきてしまう
+                        far.drop_stars = True
+                        far.wake.set()
+            self._send(stars.text().encode(), "text/plain; charset=utf-8", 200 if done else 409)
             return
         if url.path == "/api/rest":
             after = query.get("after", [""])[0]
@@ -2947,8 +3219,14 @@ class Handler(BaseHTTPRequestHandler):
                 wanted = query.get("id", [""])[0]
                 found = {number for number, _ in shared.photos if str(number) == wanted}
                 ready = bool(found)
-                shared.liked = (shared.liked | found if query.get("on") == ["1"]
-                                else shared.liked - found)
+                on = query.get("on") == ["1"]
+                shared.liked = shared.liked | found if on else shared.liked - found
+                for number in found:
+                    if number in shared.names:
+                        if not stars.mark(number, shared.names[number], on):
+                            shared.set(notice="★一覧に保存できませんでした")
+                    elif on:
+                        shared.set(notice="この写真はファイル番号が分からないため、★一覧には入りません")
             else:
                 ready = (shared.connected and not shared.shooting
                          and shared.shoot_at is None and not shared.left)
@@ -3032,6 +3310,7 @@ def main():
                               args=(args.ip, bytes.fromhex(state["guid"])))
     worker.start()
     test_log.load()
+    stars.load()
     threading.Thread(target=test_log.run, daemon=True).start()
     if far:
         threading.Thread(target=far.run, daemon=True).start()

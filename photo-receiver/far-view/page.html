@@ -38,14 +38,28 @@
   button:disabled { opacity:.3; cursor:default; }
   #latest { position:fixed; left:50%; transform:translateX(-50%); bottom:max(14px,env(safe-area-inset-bottom)); background:#ffe11a; color:#201c00;
     border-color:transparent; font-weight:700; }
+  #star { position:fixed; right:max(14px,env(safe-area-inset-right)); bottom:calc(74px + env(safe-area-inset-bottom)); width:64px; height:64px;
+    padding:0; border-radius:50%; font-size:32px; line-height:1; }
+  #me { max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #star.on { background:#ffe11a; color:#201c00; border-color:transparent; }
+  dialog { width:min(360px,calc(100% - 32px)); padding:20px; border:0; border-radius:20px; background:#1c1f24; color:#fff; }
+  dialog::backdrop { background:rgba(0,0,0,.6); }
+  dialog h2 { margin:0 0 6px; font-size:19px; }
+  dialog p { margin:0 0 14px; color:#b9c0c9; font-size:14px; }
+  dialog input { width:100%; height:50px; margin-bottom:12px; padding:0 14px; border:1px solid rgba(255,255,255,.4); border-radius:12px; background:#000;
+    color:#fff; font:inherit; font-size:18px; -webkit-user-select:text; user-select:text; }
+  dialog button { width:100%; min-height:50px; margin-top:8px; border-radius:12px; font-size:16px; }
+  #nameOk { background:#ffe11a; color:#201c00; border-color:transparent; font-weight:700; }
   @media (max-width:700px) {
     #warn { top:calc(60px + env(safe-area-inset-top)); }
     #tools, #latest { bottom:calc(66px + env(safe-area-inset-bottom)); }
+    #star { bottom:calc(122px + env(safe-area-inset-bottom)); }
+    #me { max-width:80px; }
     #latest { left:max(14px,env(safe-area-inset-left)); transform:none; }
     #news { bottom:calc(124px + env(safe-area-inset-bottom)); }
   }
   body.still { cursor:none; }
-  body.still #tools, body.still #older, body.still #newer { visibility:hidden; }
+  body.still #tools, body.still #star:not(.on), body.still #older, body.still #newer { visibility:hidden; }
 </style>
 </head>
 <body>
@@ -61,7 +75,11 @@
 <button id="older" type="button" aria-label="前の写真" hidden>‹</button>
 <button id="newer" type="button" aria-label="次の写真" hidden>›</button>
 <button id="latest" type="button" hidden>最新の写真へ</button>
-<div id="tools"><button id="sound" type="button"></button><button id="full" type="button" hidden>全画面にする</button></div>
+<button id="star" type="button" aria-label="好きな写真に選ぶ" aria-pressed="false" hidden>☆</button>
+<dialog id="ask" aria-labelledby="askTitle"><h2 id="askTitle">お名前</h2><p>選んだ写真と名前が、撮っている人に届きます。ほかの人の画面には出ません。</p>
+<input id="name" type="text" maxlength="20" autocomplete="off" enterkeyhint="done" aria-label="お名前" placeholder="例：田中">
+<button id="nameOk" type="button">この名前で選ぶ</button><button id="nameSkip" type="button">名前なしで選ぶ</button></dialog>
+<div id="tools"><button id="me" type="button" hidden></button><button id="sound" type="button"></button><button id="full" type="button" hidden>全画面にする</button></div>
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
@@ -88,7 +106,12 @@ function join() {
       if (shootAt) shootAt = countAt + countIn - trip;
       return;
     }
-    state = JSON.parse(event.data);
+    const news = JSON.parse(event.data);
+    if (news.mine) {
+      picked = new Set(news.mine);
+      return drawNews();
+    }
+    state = news;
     stateAt = Date.now();
     countAt = performance.now();
     countIn = state.count ? state.count.in : 0;
@@ -97,7 +120,11 @@ function join() {
     if (shootAt) orderAt = shootAt;
     update();
   };
-  mine.onopen = () => { if (mine === socket) ping(); };
+  mine.onopen = () => {
+    if (mine !== socket) return;
+    ping();
+    if (me.who) tellStar();     // 前に付けた★を、置き場から受け取り直す
+  };
   mine.onclose = () => { if (mine === socket) later(); };
 }
 function ping() {
@@ -162,6 +189,7 @@ function put(photo, url) {
 }
 function update() {
   clearTimeout(photoRetry);
+  if (state.ended) picked.clear();
   if (!state.photo) {
     shown = loading = null;
     newest = 0;
@@ -237,17 +265,61 @@ $('older').onclick = older;
 $('newer').onclick = newer;
 $('latest').onclick = () => move(0);
 addEventListener('keydown', (e) => {
+  if ($('ask').open) return;
   if (e.key === 'ArrowLeft') older();
   if (e.key === 'ArrowRight') newer();
 });
 let from = null;                // なぞり始めた場所
-addEventListener('pointerdown', (e) => { from = e.isPrimary && !e.target.closest('button') ? e : null; });
+addEventListener('pointerdown', (e) => { from = e.isPrimary && !e.target.closest('button, dialog') ? e : null; });
 addEventListener('pointercancel', () => { from = null; });
 addEventListener('pointerup', (e) => {
   const x = from && e.isPrimary ? e.clientX - from.clientX : 0, y = from ? e.clientY - from.clientY : 0;
   from = null;
   if (Math.abs(x) > 50 && Math.abs(x) > 1.5 * Math.abs(y)) x > 0 ? older() : newer();
 });
+
+// ===== ★。この画面で付けた分だけが見える。名前は、最初に付ける時に1度だけ聞く =====
+let picked = new Set(), me = {};         // me: このブラウザの見分け（who）と名前。名前が空なら、置き場が「画面1」のように呼ぶ
+try { me = JSON.parse(localStorage.getItem('farMe')) || {}; } catch { /* 覚えられない */ }
+const online = () => socket && socket.readyState === 1;
+function tellStar(photo, on) {
+  socket.send(JSON.stringify({ who: me.who, name: me.name, photo, on }));
+}
+function keepMe(name) {
+  me = { who: me.who || Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''), name: name.trim() };
+  try { localStorage.setItem('farMe', JSON.stringify(me)); } catch { /* 覚えられない */ }
+}
+function star(id) {
+  if (!online() || !photos().some((p) => p.id === id)) return;
+  const on = !picked.has(id);
+  if (on) picked.add(id); else picked.delete(id);         // 返事を待たずに替える。違っていれば、返事で直る
+  tellStar(id, on);
+  drawNews();
+}
+let starId = 0;                 // 名前を決めたら★を付ける写真。0なら、名前を変えるだけ
+function askName(id) {
+  starId = id;
+  $('name').value = me.name || '';
+  $('nameOk').textContent = id ? 'この名前で選ぶ' : 'この名前にする';
+  $('nameSkip').textContent = id ? '名前なしで選ぶ' : '名前なしにする';
+  $('ask').showModal();
+}
+function named(name) {
+  keepMe(name);
+  $('ask').close();
+  if (starId) star(starId); else if (online()) tellStar();
+  drawNews();
+}
+$('star').onclick = () => { if (shown) me.who ? star(shown.id) : askName(shown.id); };
+$('me').onclick = () => askName(0);
+$('nameOk').onclick = () => named($('name').value);
+$('nameSkip').onclick = () => named('');
+$('name').onkeydown = (e) => {
+  if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;      // 漢字の変換を決めるEnterは除く
+  e.preventDefault();           // 閉じた後に、同じEnterで★のボタンまで押されないように
+  named($('name').value);
+};
+$('ask').onclick = (e) => { if (e.target === $('ask')) $('ask').close(); };     // 外側を押したら、選ばずに閉じる
 
 // ===== 絞り（形は camera_remote.py と同じ） =====
 const SERIES_MS = 5000;         // 前の写真からこの間に撮った写真は、ひと続きとみなす
@@ -430,6 +502,14 @@ function drawNews() {
   $('older').disabled = at >= photos().length - 1;
   $('newer').disabled = at === 0;
   $('latest').hidden = none || at === 0;
+  const on = !!shown && picked.has(shown.id);
+  $('star').hidden = !shown || !!stage || at < 0;
+  $('star').disabled = !online();
+  $('star').textContent = on ? '★' : '☆';
+  $('star').classList.toggle('on', on);
+  $('star').setAttribute('aria-pressed', on);
+  $('me').hidden = !me.who;
+  $('me').textContent = me.name || '名前なし';
 }
 
 // ===== 撮る合図の音（camera_remote.py と同じ音。この画面だけで鳴る） =====
