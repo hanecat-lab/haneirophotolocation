@@ -1950,24 +1950,23 @@ try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem
 document.body.classList.toggle('flip', flip);
 function drawTurn() {
   const whole = hold === 'tall' && innerHeight > innerWidth;
-  const goal = goalTurn(), rest = goal - turned;
-  turned = Math.abs(rest) < .5 ? goal : turned + rest * .4;      // 1コマごとに近づける
-  if (whole !== spin) { turned = goal; changeSpin(whole); }
+  turned = goalTurn();
+  if (whole !== spin) changeSpin(whole);
   // 回した四角が画面に収まる大きさにする
   const fit = Math.min(viewW() / live.width, viewH() / live.height), w = live.width * fit, h = live.height * fit;
   const c = Math.abs(Math.cos(turned * Math.PI / 180)), n = Math.abs(Math.sin(turned * Math.PI / 180));
   const size = turnSize = Math.min(viewW() / (w * c + h * n), viewH() / (w * n + h * c));
   document.body.style.setProperty('--turn', turned ? `rotate(${turned.toFixed(2)}deg) scale(${size.toFixed(4)})` : 'scale(1)');
 }
-// 枠が動かないままだと、カメラを左へ傾けたとき景色が右へ回って見える。途中の角度でも、枠をカメラと同じ方へ回す
-// 15度までと75度からは動かさない（手で持ったときの小さな傾きで、枠が揺れないように）
-// 動きを減らす設定でも回す（回さないと、かえって景色が反対へ大きく動いて見える）
+// 映像の枠は、縦か横のどちらかだけにする（途中の角度では回さない。斜めにすると、まわりが黒く空くため）
+// 横から縦へは60度、縦から横へは30度まで傾けたら切り替える。離してあるのは、45度の近くで何度も切り替わらないように
+let pose = 0;           // カメラの構え方。映像を縦に見せるために、時計回りに回す角度（0・90・-90）
 function goalTurn() {
-  if (hold === 'wide') return 0;
-  const held = cameraTurn > 180 ? cameraTurn - 360 : cameraTurn;
-  if (cameraAngle === null || Math.abs(cameraAngle) > 135) return held;
-  const k = unit((Math.abs(cameraAngle) - 15) / 60);
-  return -Math.sign(cameraAngle) * 90 * k * k * (3 - 2 * k);
+  const lean = Math.abs(cameraAngle);
+  if (cameraAngle === null) pose = cameraTurn > 180 ? cameraTurn - 360 : cameraTurn;     // 真上や真下に向けている間は、カメラの判断に合わせる
+  else if (pose ? lean < 30 : lean <= 60) pose = 0;
+  else if (!pose || lean < 150) pose = cameraAngle > 0 ? -90 : 90;      // 逆さに近いときは、縦の上下を替えない
+  return hold === 'wide' ? 0 : pose;
 }
 // ===== 水平器 =====
 // 線は景色の水平に合わせて傾き、両端の短い印は映像の枠に合わせて動かない。一直線になれば水平
@@ -1983,7 +1982,7 @@ function drawLevel() {
   const level = $('level');
   level.toggleAttribute('hidden', !levelOn || cameraAngle === null || live.hidden || location.pathname === '/watch');
   if (level.hasAttribute('hidden')) return;
-  const side = Math.round(cameraAngle / 90), off = cameraAngle - side * 90;    // side: 縦に構えていれば奇数
+  const side = -pose / 90, off = (cameraAngle - side * 90 + 540) % 360 - 180;     // side: 横に構えていれば0、縦なら1か-1
   levelOff = steady(levelOff, off);
   levelOk = isLevel(levelOff, levelOk);
   const mirror = document.body.classList.contains('mirror') ? -1 : 1;
@@ -1993,7 +1992,7 @@ function drawLevel() {
   // 目盛りは映像の右端に置く。シャッターのボタンが右にある並べ方では、その手前まで
   const button = boxOf($('shoot')), end = button.x > viewW() / 2 ? button.x - viewW() / 2 - 8 : Infinity;
   const scale = Math.round(Math.min(live.width * fit / 2, end) - 17);
-  const long = Math.round(side % 2 ? live.height * fit * .38 : Math.min(live.width * fit * .38, scale - 40)), gap = Math.min(46, Math.round(long * .4));
+  const long = Math.round(pose ? live.height * fit * .38 : Math.min(live.width * fit * .38, scale - 40)), gap = Math.min(46, Math.round(long * .4));
   const [markShade, mark, tilt, text, pitch] = $('levelAt').children;
   $('levelAt').setAttribute('transform', `translate(${viewW() / 2} ${viewH() / 2})`);
   for (const x of [markShade, mark]) {
@@ -2006,7 +2005,7 @@ function drawLevel() {
   text.setAttribute(upright ? 'x' : 'y', 62);
   text.textContent = Math.abs(levelOff).toFixed(1) + '°';
   level.style.setProperty('--ink', inkOf(levelOk));
-  pitch.toggleAttribute('hidden', cameraTilt === null || side !== 0);
+  pitch.toggleAttribute('hidden', cameraTilt === null || pose !== 0);
   if (pitch.hasAttribute('hidden')) return;
   pitchOff = steady(pitchOff, cameraTilt);
   pitchOk = isLevel(pitchOff, pitchOk);
