@@ -465,6 +465,7 @@ class Stars:
         self.lock = threading.Lock()
         self.rows = []          # 手元で付けた★
         self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★}
+        self.lost = set()       # 番号が分からず一覧に入れられないと、もう知らせた (人の見分け, 写真の番号)
 
     def load(self):
         try:
@@ -506,6 +507,11 @@ class Stars:
 
     def take(self, people: list):
         """遠くの画面の★を受け取る。届くのは今回送った写真の分だけなので、前の撮影の分は残す。"""
+        lost = {(key, number): name for key, name, marks in people for number, file, on in marks if on and not file}
+        fresh = [name for mark, name in lost.items() if mark not in self.lost]
+        self.lost |= set(lost)
+        if fresh:
+            shared.set(notice=f"★ {fresh[0]} が選んだ写真は、ファイル番号が分からないため★一覧に入りません")
         with self.lock:
             after = dict(self.far)
             for key, name, marks in people:
