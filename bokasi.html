@@ -1483,6 +1483,8 @@ async function ynUnpackMasks(pack){const next=new Map();if(!pack||!pack.list)ret
 function ynClockText(t){return `${Math.floor(t/60)}:${(t%60).toFixed(1).padStart(4,'0')}`}
 // Hide-leak check: a masked face (merged badge) that stops while a face is probably still there.
 // gap = an ID ends and another starts at the same place after an unmasked stretch; lost / late = an ID ends / begins in the middle of the frame.
+// 枠が消えた後・現れる前に、囲んだ顔のぼかしが続いているかを見る長さ（秒）。
+const YN_LEAK_SPAN=1;
 function ynLeakScan(facesAt,tracks,cuts,t0,t1,dur,vw,vh,step){
  step=step||.1;const share=(a,b)=>a.some(i=>b.includes(i));
  let prev=[],prevT=t0;const gone=[],born=[];
@@ -1502,12 +1504,12 @@ function ynLeakScan(facesAt,tracks,cuts,t0,t1,dur,vw,vh,step){
   born.forEach((b,i)=>{if(used.has(i))return;const dt=b.time-g.time;if(dt<-1||dt>2.5)return;const cg=centre(g.box),cb=centre(b.box),lim=Math.max(g.box.w,g.box.h,b.box.w,b.box.h)*1.6,d=Math.hypot(cg.x-cb.x,cg.y-cb.y);if(d>lim)return;const score=d/lim+Math.abs(dt);if(score<bestScore){bestScore=score;best=i}});
   if(best>=0){
    used.add(best);const b=born[best],gap=b.time-g.time-step;
-   if(gap>=.15&&!ynAcrossCut(cuts,g.time,b.time)&&(real(g.ids)||real(b.ids))){const start=g.time+step,end=b.time-step;out.push({type:'gap',sev:gap>=.3?'high':'mid',start,end,focus:(start+end)/2,label:`${ynClockText(start)}〜${ynClockText(end)}`,text:`顔の枠が約${gap.toFixed(1)}秒 途切れます。顔が隠れていない可能性があります`})}
+   if(gap>=.15&&!ynAcrossCut(cuts,g.time,b.time)&&(real(g.ids)||real(b.ids))){const start=g.time+step,end=b.time-step;out.push({type:'gap',from:{t:g.time,box:g.box},to:{t:b.time,box:b.box},sev:gap>=.3?'high':'mid',start,end,focus:(start+end)/2,label:`${ynClockText(start)}〜${ynClockText(end)}`,text:`顔の枠が約${gap.toFixed(1)}秒 途切れます。顔が隠れていない可能性があります`})}
    continue;
   }
-  if(!nearEdge(g.box)&&g.time<dur-.4&&!nearCut(g.time)&&real(g.ids)){const focus=Math.min(dur,g.time+step*2);out.push({type:'lost',sev:'mid',start:g.time,end:g.time,focus,label:ynClockText(focus),text:'顔の枠が画面の途中で消えます。顔がまだ映っていないか確認してください'})}
+  if(!nearEdge(g.box)&&g.time<dur-.4&&!nearCut(g.time)&&real(g.ids)){const focus=Math.min(dur,g.time+step*2);out.push({type:'lost',from:{t:g.time,box:g.box},to:{t:Math.min(dur,g.time+YN_LEAK_SPAN)},sev:'mid',start:g.time,end:g.time,focus,label:ynClockText(focus),text:'顔の枠が画面の途中で消えます。顔がまだ映っていないか確認してください'})}
  }
- born.forEach((b,i)=>{if(used.has(i))return;if(b.time<=.4||nearEdge(b.box)||nearCut(b.time)||!real(b.ids))return;const focus=Math.max(0,b.time-step*2);out.push({type:'late',sev:'mid',start:b.time,end:b.time,focus,label:ynClockText(focus),text:'顔の枠が途中から現れます。直前に顔が映っていないか確認してください'})});
+ born.forEach((b,i)=>{if(used.has(i))return;if(b.time<=.4||nearEdge(b.box)||nearCut(b.time)||!real(b.ids))return;const focus=Math.max(0,b.time-step*2);out.push({type:'late',from:{t:Math.max(0,b.time-YN_LEAK_SPAN)},to:{t:b.time,box:b.box},sev:'mid',start:b.time,end:b.time,focus,label:ynClockText(focus),text:'顔の枠が途中から現れます。直前に顔が映っていないか確認してください'})});
  out.sort((a,b)=>a.start-b.start);
  return out;
 }
@@ -2714,8 +2716,14 @@ const ynSaveBar=()=>{
   if(ynSavedAt)return G('div',{className:'yn-save-line',children:[D('span',{children:`💾 自動保存済み ${ynFmtSaved(ynSavedAt)}`}),D('button',{className:'yn-save-clear',onClick:ynClearSaved,children:'保存を消す'})]});
   return null;
 };
+// 囲んだ顔のぼかしで隠れている候補か: 1つの対象が、枠のある端の時刻でその顔を隠していて、from〜to の間ずっと途切れずに出ていること。
+// 囲んだ区間が途中で始まる・終わる、別の人のぼかし、その間に「なぞって消す」がある場合は、候補に残す。
+const ynLeakHeld=item=>{const {from,to}=item;if(!from||!to||[...Nn.current].some(([tm,cv])=>cv?.width&&tm>=from.t-.3&&tm<=to.t+.3))return false;
+  const covers=(g,tm,box)=>{let fr=null;try{fr=ynGroupFrameFx(g,tm,ynFaceFix.current,ynCuts.current)}catch{}if(!fr?.ok)return false;if(!box)return true;
+    return (fr.fallback&&fr.plane?[ynFaceBoxFromPoly(fr.plane)]:(fr.faces||[]).map(f=>f.box||ynFaceBoxFromPoly(f.poly))).some(b=>{const px=b.w*ynPadding,py=b.h*ynPadding;return ynCoverFrac(box,{x:b.x-px,y:b.y-py,w:b.w+2*px,h:b.h+2*py})>=.7})};
+  return ynGroups.current.some(g=>{if(!covers(g,from.t,from.box)||!covers(g,to.t,to.box))return false;for(let tm=from.t;tm<to.t;tm+=1/30)if(!covers(g,tm))return false;return true})};
 const ynLeakList=()=>{const video=n.current;let t0=Infinity,t1=-Infinity;for(const tr of Ut)for(const h of tr.history||[]){const tm=h.time||0;if(tm<t0)t0=tm;if(tm>t1)t1=tm}
-  return ynLeakScan(tm=>nc(tm).faces||[],Ut,ynCuts.current,Math.max(0,t0-.4),t1+.4,video?.duration||t1+1,video?.videoWidth||960,video?.videoHeight||540,.1)};
+  return ynLeakScan(tm=>nc(tm).faces||[],Ut,ynCuts.current,Math.max(0,t0-.4),t1+.4,video?.duration||t1+1,video?.videoWidth||960,video?.videoHeight||540,.1).filter(x=>!ynLeakHeld(x))};
 // 確認済みの印は、その場面の隠れ方（自動・囲んだ顔の位置、手描き、余白）が印を付けた時と同じ間だけ、調べ直しても残す。
 const ynLeakSig=item=>{const R=Math.round,out=[ynPadding,ynExclusive];
   for(const tm of [item.start-.3,item.start-.1,item.focus,(item.start+item.end)/2,item.end+.1,item.end+.3]){if(tm<0)continue;
