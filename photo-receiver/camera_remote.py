@@ -33,6 +33,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  16. 「写真だけ」を押すと、映像を止めたまま、撮った写真を次の1枚まで大きく出し続ける（電池の節約。全部の画面に効く）
      この画面のシャッターやタイマーを使う間だけ、映像が動く。起動し直すと切に戻る
  17. 「水平」を押すと、カメラの左右の傾きを、映像の中の線と数字で出す（1度未満で緑になる。/view だけ。端末ごとに覚える）
+     横に構えているときは、前後の傾きも右の縦の目盛りに出す（縦に構えると、カメラが前後の傾きを送ってこない）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -103,7 +104,9 @@ LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち
 HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
 # 同じく、傾きの角度の場所。65536で1度。横で0度、左へ傾けると増え、縦でボタンが上なら90度、下なら270度
 ANGLE_AT = 52
-TILT_AT = 56        # 同じ並びの別機種（D600）では、ここが前後の傾き。Z5IIでは未確認なので、調査用の表示にだけ出す
+# 同じく、前後の傾き。0〜360度で、レンズを上に向けると増える。縦に構えている間は -1 が届く
+TILT_AT = 56
+THIRD_AT = 60       # 同じ並びの別機種（D600）では、3つ目の角度。縦に構えたときに使えるかは未確認なので、調査用の表示にだけ出す
 # 同じく、ピントの情報の場所。12番目から2バイトずつ、全体の幅・高さ、見えている範囲の幅・高さ・中心、枠の幅・高さ・位置
 VIEW_AT, FOCUSED_AT = 12, 48        # 48番目は、ピントが合うと2
 AF_DRIVE, MOVE_FRAME, MOVE_LENS = 0x90C1, 0x9205, 0x9204
@@ -162,7 +165,8 @@ class Shared:
         self.turn = 0           # カメラを縦に構えたときに、映像を回す角度
         self.held = None        # カメラが送ってきた向きの値そのまま（調査用）
         self.angle = None       # カメラを左へ傾けた角度（右は負）。分からなければ None
-        self.tilt = ""          # 前後の傾きらしい値（調査用）
+        self.tilt = None        # レンズを上に向けた角度（下は負）。分からなければ None
+        self.third = ""         # 3つ目の角度らしい値（調査用）
         self.view = ""          # 見えている範囲とピント枠（VIEW_AT の10個と、合っていれば1）
         self.aim = None         # ブラウザから頼まれた、枠を動かす先 (横, 縦, ピントも合わせるか, 合わせた後の拡大か None)
         self.nudge = 0          # 頼まれた、ピントを動かす量（手前は負）
@@ -881,18 +885,12 @@ def read_view(head: bytes) -> str:
     return ",".join(map(str, [*words, int(head[FOCUSED_AT] == 2 or shared.green), int(shared.locked)]))
 
 
-def read_angle(head: bytes):
-    raw = int.from_bytes(head[ANGLE_AT:ANGLE_AT + 4], "big", signed=True) if len(head) >= ANGLE_AT + 4 else -1
+def read_angle(head: bytes, place: int = ANGLE_AT):
+    raw = int.from_bytes(head[place:place + 4], "big", signed=True) if len(head) >= place + 4 else -1
     angle = raw / 65536
     if not 0 <= angle <= 360:       # 真上や真下に向けると、角度の代わりに -1 が届く
         return None
     return angle - 360 if angle > 180 else angle
-
-
-def read_tilt(head: bytes) -> str:
-    if len(head) < TILT_AT + 4:
-        return ""
-    return f"{int.from_bytes(head[TILT_AT:TILT_AT + 4], 'big', signed=True) / 65536:.1f}"
 
 
 def work(camera: RemoteCamera):
@@ -994,7 +992,9 @@ def work(camera: RemoteCamera):
                         shared.held = data[HELD_AT]
                         shared.turn = HELD.get(shared.held, shared.turn)
                     shared.angle = read_angle(data[:start])
-                    shared.tilt = read_tilt(data[:start])
+                    shared.tilt = read_angle(data[:start], TILT_AT)
+                    third = read_angle(data[:start], THIRD_AT)
+                    shared.third = "" if third is None else f"{third:.1f}"
                     shared.view = read_view(data[:start])
                     watch_frame(shared.view)
                     find_spot(shared.view)
@@ -1079,6 +1079,10 @@ PAGE = """<!DOCTYPE html>
   #level .shade { stroke:rgba(0,0,0,.5); stroke-width:6; }
   #level text { fill:var(--ink); stroke:rgba(0,0,0,.6); stroke-width:4; paint-order:stroke; font-size:20px; font-weight:700;
     text-anchor:middle; dominant-baseline:central; font-variant-numeric:tabular-nums; }
+  #level #pitch path { stroke-width:2; }
+  #level #pitch .shade { stroke-width:5; }
+  #level #pitch circle { fill:var(--ink); stroke:rgba(0,0,0,.6); stroke-width:2; }
+  #level #pitch text { font-size:16px; text-anchor:end; }
   .zoomed #level { display:none; }
   #photo { z-index:2; touch-action:none; -webkit-touch-callout:none; -webkit-user-drag:none; }
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
@@ -1242,7 +1246,7 @@ PAGE = """<!DOCTYPE html>
 </style></head><body><div id="ui">
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
 <img id="ghost" alt="" hidden>
-<svg id="level" aria-hidden="true" hidden><g id="levelAt"><path class="shade"/><path/><g><path class="shade"/><path/></g><text></text></g></svg>
+<svg id="level" aria-hidden="true" hidden><g id="levelAt"><path class="shade"/><path/><g><path class="shade"/><path/></g><text></text><g id="pitch"><path class="shade"/><path/><circle r="7"/><text x="11"></text></g></g></svg>
 <img id="photo" alt="撮った写真" hidden>
 <svg id="shutter" aria-hidden="true" hidden></svg>
 <button id="rest" hidden></button>
@@ -1967,20 +1971,30 @@ function goalTurn() {
 }
 // ===== 水平器 =====
 // 線は景色の水平に合わせて傾き、両端の短い印は映像の枠に合わせて動かない。一直線になれば水平
+// 前後の傾きは、右の縦の目盛りに出す（5度ごと、上下20度まで）。レンズを上に向けると玉が上がる
 let levelOn = false, levelOff = 0, levelOk = false;     // levelOff: 水平からのずれ（度）。手の揺れで数字がちらつかないよう、ならした値
+let cameraTilt = null, pitchOff = 0, pitchOk = false;
+const PITCH_HALF = 84, PITCH_MOST = 20;                 // 目盛りの半分の長さ（画素）と、そこまでの角度
+const steady = (old, now) => Math.abs(now - old) > 5 ? now : old + (now - old) * .3;
+const isLevel = (off, was) => Math.abs(off) < (was ? 1.2 : 1);      // 境目で色がちらつかないように、戻るほうを少し広くする
+const inkOf = ok => ok ? '#3ddc5a' : '#fff';
 try { levelOn = localStorage.getItem('remoteLevel') === '1'; } catch {}
 function drawLevel() {
   const level = $('level');
   level.toggleAttribute('hidden', !levelOn || cameraAngle === null || live.hidden || location.pathname === '/watch');
   if (level.hasAttribute('hidden')) return;
   const side = Math.round(cameraAngle / 90), off = cameraAngle - side * 90;    // side: 縦に構えていれば奇数
-  levelOff = Math.abs(off - levelOff) > 5 ? off : levelOff + (off - levelOff) * .3;
-  levelOk = Math.abs(levelOff) < (levelOk ? 1.2 : 1);       // 境目で色がちらつかないように、戻るほうを少し広くする
+  levelOff = steady(levelOff, off);
+  levelOk = isLevel(levelOff, levelOk);
   const mirror = document.body.classList.contains('mirror') ? -1 : 1;
-  const base = mirror * (turned + side * 90), upright = Math.abs(Math.sin(base * Math.PI / 180)) > .7;    // 横のままで縦に構えると、線も縦になる
+  const base = mirror * (turned + side * 90);
+  const upright = Math.abs(Math.sin((base + mirror * levelOff) * Math.PI / 180)) > .7;    // 横のままで縦に構えると、線も縦になる
   const fit = Math.min(viewW() / live.width, viewH() / live.height) * turnSize;
-  const long = Math.round((side % 2 ? live.height : live.width) * fit * .38), gap = Math.min(46, Math.round(long * .4));
-  const [markShade, mark, tilt, text] = $('levelAt').children;
+  // 目盛りは映像の右端に置く。シャッターのボタンが右にある並べ方では、その手前まで
+  const button = boxOf($('shoot')), end = button.x > viewW() / 2 ? button.x - viewW() / 2 - 8 : Infinity;
+  const scale = Math.round(Math.min(live.width * fit / 2, end) - 17);
+  const long = Math.round(side % 2 ? live.height * fit * .38 : Math.min(live.width * fit * .38, scale - 40)), gap = Math.min(46, Math.round(long * .4));
+  const [markShade, mark, tilt, text, pitch] = $('levelAt').children;
   $('levelAt').setAttribute('transform', `translate(${viewW() / 2} ${viewH() / 2})`);
   for (const x of [markShade, mark]) {
     x.setAttribute('d', `M${-long - 26} 0h18M${long + 8} 0h18`);
@@ -1991,7 +2005,21 @@ function drawLevel() {
   text.setAttribute(upright ? 'y' : 'x', 0);
   text.setAttribute(upright ? 'x' : 'y', 62);
   text.textContent = Math.abs(levelOff).toFixed(1) + '°';
-  level.style.setProperty('--ink', levelOk ? '#3ddc5a' : '#fff');
+  level.style.setProperty('--ink', inkOf(levelOk));
+  pitch.toggleAttribute('hidden', cameraTilt === null || side !== 0);
+  if (pitch.hasAttribute('hidden')) return;
+  pitchOff = steady(pitchOff, cameraTilt);
+  pitchOk = isLevel(pitchOff, pitchOk);
+  let marks = '';
+  for (let d = -PITCH_MOST; d <= PITCH_MOST; d += 5) marks += `M${d ? d % 10 ? 4 : 0 : -8} ${d * PITCH_HALF / PITCH_MOST}H10`;
+  const [marksShade, marksLine, ball, number] = pitch.children;
+  for (const x of [marksShade, marksLine]) x.setAttribute('d', marks);
+  pitch.setAttribute('transform', `translate(${scale} 0)`);
+  ball.setAttribute('cy', (-Math.max(-1, Math.min(1, pitchOff / PITCH_MOST)) * PITCH_HALF).toFixed(1));
+  number.setAttribute('y', PITCH_HALF + 20);
+  const degrees = Math.abs(pitchOff).toFixed(1);
+  number.textContent = (degrees === '0.0' ? '' : pitchOff > 0 ? '上 ' : '下 ') + degrees + '°';
+  pitch.style.setProperty('--ink', inkOf(pitchOk));
 }
 $('levelBtn').onclick = () => {
   levelOn = !levelOn;
@@ -2112,13 +2140,13 @@ $('zoomBtn').onclick = () => {
   ask('/api/zoom?to=' + next, '撮影の間は、拡大できません');
 };
 // ===== 向きの調査用の表示（電池残量を押すと出る） =====
-let cameraHeld = '', cameraTilt = '';
+let cameraHeld = '', cameraThird = '';
 $('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; drawProbe(); };
 function drawProbe() {
   if ($('probe').hidden) return;
   const server = state ? state.version : '?', page = '__VERSION__';
   $('probe').textContent = `版 ${page}${server === page ? '' : ' ≠ 本体 ' + server}  ${HOLDS[hold]}${spin ? '（全体を回転' + (flip ? '・上下' : '') + '）' : ''}`
-    + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}  前後 ${cameraTilt || 'なし'}`
+    + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}  前後 ${cameraTilt === null ? 'なし' : cameraTilt + '度'}  3つ目 ${cameraThird || 'なし'}`
     + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）${saving() ? '  映像を節約中' : ''}`;
 }
 function changeSpin(whole) {
@@ -2222,7 +2250,8 @@ async function watchLive() {
         cameraTurn = +res.headers.get('X-Turn');
         cameraAngle = res.headers.get('X-Angle') ? +res.headers.get('X-Angle') : null;
         cameraHeld = res.headers.get('X-Held');
-        cameraTilt = res.headers.get('X-Tilt');
+        cameraTilt = res.headers.get('X-Tilt') ? +res.headers.get('X-Tilt') : null;
+        cameraThird = res.headers.get('X-Third');
         drawTurn();
         drawProbe();
         live.getContext('2d').drawImage(image, 0, 0);
@@ -2580,7 +2609,8 @@ class Handler(BaseHTTPRequestHandler):
                 frame, number, turn, angle = shared.frame, shared.frame_id, shared.turn, shared.angle
             if fresh:
                 self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn)), ("X-Held", str(shared.held)),
-                                                         ("X-View", shared.view), ("X-Tilt", shared.tilt),
+                                                         ("X-View", shared.view), ("X-Third", shared.third),
+                                                         ("X-Tilt", "" if shared.tilt is None else f"{shared.tilt:.1f}"),
                                                          ("X-Angle", "" if angle is None else f"{angle:.1f}")])
             else:
                 self.send_response(204)
