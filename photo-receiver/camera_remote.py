@@ -2165,13 +2165,33 @@ $('zoomBtn').onclick = () => {
 };
 // ===== 向きの調査用の表示（電池残量を押すと出る） =====
 let cameraHeld = '', cameraThird = '';
-$('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; drawProbe(); };
+$('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; askMotion(); drawProbe(); };
+// この端末の傾きを読めるかの調査。読めれば「縦のまま」の上下を、持ち方に合わせて自動で替えられる
+let motionState = 'まだ', motionCount = 0, motionText = '', motionDrawn = 0;
+async function askMotion() {
+  if (motionState !== 'まだ') return;
+  if (!window.DeviceMotionEvent) { motionState = 'この画面では使えない'; return; }
+  motionState = '確認中';
+  addEventListener('devicemotion', e => {
+    const g = e.accelerationIncludingGravity;
+    motionCount++;
+    motionText = g && g.x !== null ? `  左右 ${g.x.toFixed(1)}  上下 ${g.y.toFixed(1)}  奥 ${g.z.toFixed(1)}` : '  値が空';
+    if (performance.now() - motionDrawn < 200) return;
+    motionDrawn = performance.now();
+    drawProbe();
+  });
+  // iPhoneでは、押した時にだけ許可を聞ける
+  try { motionState = DeviceMotionEvent.requestPermission ? await DeviceMotionEvent.requestPermission() : '許可は不要'; }
+  catch (e) { motionState = '断られた ' + e.name + ' ' + e.message; }
+  drawProbe();
+}
 function drawProbe() {
   if ($('probe').hidden) return;
   const server = state ? state.version : '?', page = '__VERSION__';
   $('probe').textContent = `版 ${page}${server === page ? '' : ' ≠ 本体 ' + server}  ${HOLDS[hold]}${spin ? '（全体を回転' + (flip ? '・上下' : '') + '）' : ''}`
     + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}  前後 ${cameraTilt === null ? 'なし' : cameraTilt + '度'}  3つ目 ${cameraThird || 'なし'}`
-    + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）${saving() ? '  映像を節約中' : ''}`;
+    + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）${saving() ? '  映像を節約中' : ''}`
+    + `\nこの端末の傾き  許可 ${motionState}  安全な接続 ${isSecureContext ? 'はい' : 'いいえ'}  届いた数 ${motionCount}${motionText}  画面の角度 ${screen.orientation ? screen.orientation.angle : window.orientation}`;
 }
 function changeSpin(whole) {
   spin = whole;
