@@ -85,7 +85,7 @@ from photo_receiver import (
 HTTP_PORT = 8765
 VERSION = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:4]      # 今動いている版の見分け（中身が変われば変わる）
 GET_STORAGES, GET_OBJECT, LARGE_THUMB, GET_EVENT = 0x1004, 0x1009, 0x90C4, 0x90C7
-# 「コンピューターと接続」では標準の読み出し（1008・1009）が断られるため、
+# 「PCと接続」では標準の読み出し（1008・1009）が断られるため、
 # Nikon独自の命令で大きさを聞き、少しずつ読む
 OBJECT_SIZE, READ_PART, LIST_OBJECTS = 0x9421, 0x9431, 0x9434
 READ_CHUNK = 1024 * 1024
@@ -1026,7 +1026,7 @@ def camera_loop(ip, guid: bytes):
         pause = 2
         shared.set(connected=False, message="カメラを探しています"
                    if time.monotonic() - searching < 30 else
-                   "カメラが見つかりません。カメラで「コンピューターと接続」を始めてください")
+                   "カメラが見つかりません。カメラで「PCと接続」を始めてください")
         try:
             sock = try_connect([ip] if ip else candidates())
             if sock is None:
