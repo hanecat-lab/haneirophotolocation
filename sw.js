@@ -1,6 +1,6 @@
 const CACHE_NAME='event-flow-shell-v2';
 // 実機でどの版の sw.js が動いているかを sw-diag.html で見分けるための印。sw.js を変えたら更新する。
-const SW_VERSION='2026-12-23-photo-location';
+const SW_VERSION='2026-12-27-bokasi-yunet';
 // 外部の部品とフォントをどう扱ったかの記録（sw-diag.html に表示する）。
 const LOG_CACHE='sw-diag-log-v1';
 const LOG_KEY=new URL('./__sw-diag-log.json',self.location.href).href;
@@ -13,7 +13,7 @@ const OFFLINE_PAGES=['./event.html','./Vlog-Studio.html','./bokasi.html','./phot
 // 外部の部品を保存するのは、このページが読み込んだものだけ。
 const CDN_CLIENT_PAGES=['./Vlog-Studio.html','./bokasi.html','./photo-location.html'];
 // このサイトに置いた大きな部品。名前に版が入っているので、外部の部品と同じく保存してある版を先に使う。
-const LOCAL_PARTS=['./lib/opencv-4.9.0.js'];
+const LOCAL_PARTS=['./lib/opencv-4.9.0.js','./lib/face-yunet-2023mar/yunet-face-1.mjs','./lib/face-yunet-2023mar/ort-1.20.1.wasm.min.mjs','./lib/face-yunet-2023mar/ort-1.20.1-simd-threaded.mjs','./lib/face-yunet-2023mar/ort-1.20.1-simd-threaded.wasm','./lib/face-yunet-2023mar/face_detection_yunet_2023mar.onnx'];
 const NETWORK_TIMEOUT_MS=3000;
 const pathOf=href=>new URL(href,self.location.href).pathname;
 const KEEP_PATHS=new Set([...APP_SHELL,...OFFLINE_PAGES].map(pathOf));
