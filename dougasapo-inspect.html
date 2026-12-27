@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CineMove 3D 自己点検</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 24px; background: #0b1220; color: #e6edf6; font: 14px/1.7 system-ui, -apple-system, "Hiragino Sans", sans-serif; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  h2 { font-size: 15px; margin: 28px 0 8px; padding-bottom: 6px; border-bottom: 1px solid #22304a; }
+  p { margin: 6px 0; color: #9fb0c8; }
+  button { margin: 14px 0; padding: 10px 20px; font-size: 15px; border: 0; border-radius: 8px; background: #2f6df0; color: #fff; cursor: pointer; }
+  button:disabled { background: #30405e; cursor: default; }
+  #status { margin: 8px 0; color: #7fd4a0; min-height: 1.7em; }
+  table { border-collapse: collapse; margin: 6px 0 2px; font-variant-numeric: tabular-nums; }
+  th, td { border: 1px solid #22304a; padding: 3px 10px; text-align: left; }
+  th { background: #16203a; font-weight: 600; }
+  .ok { color: #7fd4a0; }
+  .ng { color: #ff9a8b; }
+  .note { font-size: 12.5px; color: #7f8ea8; }
+  iframe { position: fixed; left: -9999px; width: 900px; height: 820px; border: 0; }
+</style>
+</head>
+<body>
+<h1>CineMove 3D 自己点検</h1>
+<p>dougasapo.html を読み込み、全ショット × 全シーンのカメラ経路を機械的に検査します。アプリ本体にはテスト用のコードを入れていません。常にその場の dougasapo.html を読むので、検査とアプリがずれません。</p>
+<p class="note">撮影モードごとに新しい iframe で実行します。モードをまたいで状態が残ると結果が変わるためです。</p>
+<button id="run">検査を実行</button>
+<div id="status"></div>
+<div id="out"></div>
+
+<script>
+(() => {
+  'use strict';
+  // しきい値。変えたらこの表示も一緒に変わる。
+  const TH = { deadRatio: .25, maxAngStep: 20, collideMargin: .05, nearBlock: .9, blockRatio: .35, subjectRadius: .7, hiddenRatio: .6 };
+
+  const PROBE = [
+    'window.__inspect = (mode) => {',
+    '  const THREE = window.THREE; const rows = [];',
+    '  const TH = ' + JSON.stringify(TH) + ';',
+    '  const skip = new Set([cameraRig, smartphoneRig, pathLine, pathArrow, pathMarkers, motionGuides, scenicGuideRing, targetGuideRing, reelCeiling, productPassProp].filter(Boolean));',
+    '  const collect = () => { const a = []; const w = (n) => { if (!n.visible || skip.has(n)) return; if (n.isMesh) a.push(n); n.children.forEach(w); }; w(scene); return a; };',
+    '  const solidsOf = (all) => all.filter(m => new THREE.Box3().setFromObject(m).getSize(new THREE.Vector3()).y >= .08);',
+    // 形状ごとにローカル座標で厳密に判定する。ボックス近似では円柱や球の角で誤検出する。
+    '  const insideMesh = (mesh, world) => {',
+    '    const p = world.clone().applyMatrix4(new THREE.Matrix4().copy(mesh.matrixWorld).invert());',
+    '    const g = mesh.geometry, q = g.parameters || {}, M = TH.collideMargin;',
+    '    if (g.type === "BoxGeometry") return Math.abs(p.x) < q.width / 2 - M && Math.abs(p.y) < q.height / 2 - M && Math.abs(p.z) < q.depth / 2 - M;',
+    '    if (g.type === "CylinderGeometry" || g.type === "ConeGeometry") {',
+    '      const h = q.height, rt = g.type === "ConeGeometry" ? 0 : q.radiusTop, rb = g.type === "ConeGeometry" ? q.radius : q.radiusBottom;',
+    '      if (Math.abs(p.y) >= h / 2 - M) return false;',
+    '      return Math.hypot(p.x, p.z) < rb + (rt - rb) * ((p.y + h / 2) / h) - M; }',
+    '    if (g.type === "SphereGeometry" || g.type === "IcosahedronGeometry") return p.length() < q.radius - M;',
+    '    if (g.type === "PlaneGeometry" || g.type === "TorusGeometry") return false;',
+    '    const b = new THREE.Box3().setFromObject(mesh).expandByScalar(-M);',
+    '    return !b.isEmpty() && b.containsPoint(world); };',
+    '  const ray = new THREE.Raycaster();',
+    '  const cam = new THREE.PerspectiveCamera(50, 1, .1, 200);',
+    '  setCaptureMode(mode);',
+    '  const scenes = mode === "smartphone" ? ["architecture","people","cafe","apparel","beauty","travel","nature","night"] : ["architecture"];',
+    '  const moves = activeMoves();',
+    '  for (let i = 0; i < moves.length; i++) { for (let s = 0; s < scenes.length; s++) {',
+    '    setMove(i); setActiveScene(scenes[s], { silent: true });',
+    '    const move = currentMove();',
+    // --- 動き: 経路長・視線の振れ・不連続・停止区間 ---
+    '    const N = 60; const pos = [], tgt = [];',
+    '    for (let k = 0; k <= N; k++) { const tr = getCameraTransform(k / N); pos.push(tr.position.clone()); tgt.push(tr.target.clone()); }',
+    '    let len = 0, ang = 0, maxAng = 0, dead = 0;',
+    '    for (let k = 1; k <= N; k++) {',
+    '      const d = pos[k].distanceTo(pos[k - 1]); len += d;',
+    '      const a = tgt[k - 1].clone().sub(pos[k - 1]).normalize(), b2 = tgt[k].clone().sub(pos[k]).normalize();',
+    '      const g = Math.acos(Math.max(-1, Math.min(1, a.dot(b2)))) * 180 / Math.PI; ang += g; maxAng = Math.max(maxAng, g);',
+    // 首を振るだけのパン・チルトは位置が動かない。位置と視線のどちらも止まっているときだけ数える。
+    '      if (d < 1e-4 && g < .05) dead++; }',
+    // --- 貫通: 各時刻で動く物も追随させる ---
+    '    let hitSolid = 0, hitName = ""; const C = 40;',
+    '    for (let k = 0; k <= C; k++) {',
+    '      updateScene(k / C);',
+    '      const p2 = getCameraTransform(getGuidedMotionProgress(k / C)).position;',
+    '      const sol = solidsOf(collect());',
+    '      for (let q2 = 0; q2 < sol.length; q2++) if (insideMesh(sol[q2], p2)) { hitSolid++; hitName = sol[q2].geometry.type; break; } }',
+    // --- 画角の塞がり・被写体の可視 ---
+    '    updateScene(0);',
+    '    const aimPoint = getCameraTransform(getGuidedMotionProgress(0)).target.clone();',
+    '    const subject = collect().filter(m => new THREE.Box3().setFromObject(m).distanceToPoint(aimPoint) < TH.subjectRadius);',
+    '    const subjSet = new Set(subject);',
+    '    let maxBlock = 0, blockBy = "", maxHidden = 0, minSeen = 1, sawSubject = false;',
+    '    const ts = [0, .5, 1];',
+    '    for (let z = 0; z < ts.length; z++) {',
+    '      const t = ts[z]; const designed = Boolean(move.coverShot) && t >= .5;',
+    '      updateScene(t);',
+    '      const tr = getCameraTransform(getGuidedMotionProgress(t));',
+    '      const dir = tr.target.clone().sub(tr.position).normalize();',
+    '      cam.position.copy(tr.position).addScaledVector(dir, .18); cam.lookAt(tr.target);',
+    '      cam.aspect = mode === "smartphone" ? 9 / 16 : 824 / 420;',
+    '      cam.fov = THREE.MathUtils.radToDeg(2 * Math.atan(24 / (2 * Number(state.params.focal))));',
+    '      cam.updateProjectionMatrix(); cam.updateMatrixWorld();',
+    '      const all = collect(); const sol = solidsOf(all);',
+    '      let total = 0, blocked = 0, seen = 0, potential = 0; const by = {};',
+    '      for (let gx = 0; gx < 9; gx++) for (let gy = 0; gy < 15; gy++) {',
+    '        total++;',
+    '        ray.setFromCamera({ x: (gx + .5) / 9 * 2 - 1, y: (gy + .5) / 15 * 2 - 1 }, cam);',
+    '        const sh = ray.intersectObjects(sol, false);',
+    '        if (sh.length && sh[0].distance < TH.nearBlock && !subjSet.has(sh[0].object)) { blocked++; by[sh[0].object.geometry.type] = (by[sh[0].object.geometry.type] || 0) + 1; }',
+    '        if (!subject.length) continue;',
+    '        if (!ray.intersectObjects(subject, false).length) continue;',
+    '        potential++;',
+    '        const ah = ray.intersectObjects(all, false);',
+    '        if (ah.length && subjSet.has(ah[0].object)) seen++; }',
+    '      if (!designed && blocked / total > maxBlock) { maxBlock = blocked / total; const top = Object.keys(by).sort((a, b) => by[b] - by[a])[0]; blockBy = top || ""; }',
+    '      if (!designed && potential) { sawSubject = true; maxHidden = Math.max(maxHidden, 1 - seen / potential); minSeen = Math.min(minSeen, seen / total); } }',
+    '    rows.push({ mode: mode, id: move.id, name: move.name, scene: state.activeScene,',
+    '      cover: Boolean(move.coverShot), staticShot: Boolean(move.staticShot),',
+    '      len: +len.toFixed(2), ang: +ang.toFixed(1), maxAng: +maxAng.toFixed(1), dead: +(dead / N).toFixed(2),',
+    '      inside: +(hitSolid / (C + 1)).toFixed(3), hitName: hitName,',
+    '      block: +maxBlock.toFixed(3), blockBy: blockBy,',
+    '      parts: subject.length, sawSubject: sawSubject, hidden: +maxHidden.toFixed(2), seen: sawSubject ? +minSeen.toFixed(3) : null });',
+    '  } }',
+    '  return rows;',
+    '};'
+  ].join('\n');
+
+  const el = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+  async function runMode(source, mode) {
+    const doc = source.replace('      function start() {', PROBE + '\n      function start() {');
+    const frame = document.createElement('iframe');
+    frame.srcdoc = doc;
+    document.body.appendChild(frame);
+    try {
+      await new Promise((resolve, reject) => {
+        const limit = Date.now() + 40000;
+        const tick = () => {
+          const w = frame.contentWindow;
+          if (w && typeof w.__inspect === 'function' && w.THREE) return resolve();
+          if (Date.now() > limit) return reject(new Error(mode + ' の読み込みが40秒を超えました'));
+          setTimeout(tick, 150);
+        };
+        frame.addEventListener('load', () => setTimeout(tick, 1200), { once: true });
+      });
+      return frame.contentWindow.__inspect(mode);
+    } finally { frame.remove(); }
+  }
+
+  function section(title, note, rows, columns) {
+    const head = columns.map((c) => '<th>' + esc(c[0]) + '</th>').join('');
+    const body = rows.map((r) => '<tr>' + columns.map((c) => '<td>' + esc(c[1](r)) + '</td>').join('') + '</tr>').join('');
+    const verdict = rows.length
+      ? '<span class="ng">' + rows.length + ' 件</span>'
+      : '<span class="ok">該当なし</span>';
+    return '<h2>' + esc(title) + ' — ' + verdict + '</h2>'
+      + '<p class="note">' + esc(note) + '</p>'
+      + (rows.length ? '<table><tr>' + head + '</tr>' + body + '</table>' : '');
+  }
+
+  el('run').addEventListener('click', async () => {
+    el('run').disabled = true; el('out').innerHTML = '';
+    try {
+      el('status').textContent = 'dougasapo.html を読み込み中…';
+      const source = await fetch('dougasapo.html', { cache: 'no-store' }).then((r) => {
+        if (!r.ok) throw new Error('dougasapo.html を読めません (' + r.status + ')');
+        return r.text();
+      });
+      if (!source.includes('      function start() {')) throw new Error('注入位置 function start() が見つかりません');
+      el('status').textContent = 'カメラリグを検査中…';
+      const rig = await runMode(source, 'camera');
+      el('status').textContent = 'スマートフォンを検査中…';
+      const phone = await runMode(source, 'smartphone');
+      const rows = rig.concat(phone);
+      const label = (r) => (r.mode === 'camera' ? 'リグ' : 'スマホ') + ' ' + r.name;
+
+      const frozen = rows.filter((r) => !r.staticShot && r.len < .02 && r.ang < 1);
+      const jump = rows.filter((r) => r.maxAng > TH.maxAngStep);
+      const stall = rows.filter((r) => !r.staticShot && r.dead > TH.deadRatio && !(r.len < .02 && r.ang < 1));
+      const pierce = rows.filter((r) => r.inside > 0);
+      const blocked = rows.filter((r) => r.block >= TH.blockRatio);
+      const hidden = rows.filter((r) => r.sawSubject && r.hidden >= TH.hiddenRatio);
+      const noAim = rows.filter((r) => r.parts === 0);
+
+      el('out').innerHTML =
+        '<h2>結果</h2><p>検査した組み合わせ: ' + rows.length + ' 通り（リグ ' + rig.length + ' / スマホ ' + phone.length + '）</p>'
+        + section('動きが無い', '固定ショット以外で、経路長 0.02m 未満かつ視線の振れ 1 度未満。シーン別変換で基本経路の動きが捨てられると起きる。',
+            frozen, [['ショット', label], ['シーン', (r) => r.scene]])
+        + section('視線が飛ぶ', '1 ステップで ' + TH.maxAngStep + ' 度以上回る。注視点がカメラの真上や真下を通ると向きが反転して起きる。',
+            jump, [['ショット', label], ['シーン', (r) => r.scene], ['最大', (r) => r.maxAng + '°'], ['合計', (r) => r.ang + '°']])
+        + section('止まっている区間が長い', '固定ショット以外で、位置も視線も止まっているステップが ' + (TH.deadRatio * 100) + '% を超える。イージングの端は通常 4% 程度。',
+            stall, [['ショット', label], ['シーン', (r) => r.scene], ['停止', (r) => (r.dead * 100).toFixed(0) + '%'], ['経路長', (r) => r.len + 'm']])
+        + section('壁や什器を貫通', '形状ごとにローカル座標で厳密判定し、面から ' + TH.collideMargin + 'm 以上内側に入った区間。',
+            pierce, [['ショット', label], ['シーン', (r) => r.scene], ['区間', (r) => (r.inside * 100).toFixed(0) + '%'], ['相手', (r) => r.hitName]])
+        + section('画角が至近の物で埋まる', TH.nearBlock + 'm より近い物体が画面の ' + (TH.blockRatio * 100) + '% 以上を占める。被写体自身と、遮蔽ショットの後半は設計どおりなので除く。',
+            blocked, [['ショット', label], ['シーン', (r) => r.scene], ['塞がり', (r) => (r.block * 100).toFixed(0) + '%'], ['相手', (r) => r.blockBy]])
+        + section('被写体が隠れる', '開始時の注視点から ' + TH.subjectRadius + 'm 以内を被写体とみなし、その ' + (TH.hiddenRatio * 100) + '% 以上が手前の物に隠れる。',
+            hidden, [['ショット', label], ['シーン', (r) => r.scene], ['隠れ', (r) => (r.hidden * 100).toFixed(0) + '%'], ['見える面積', (r) => (r.seen * 100).toFixed(1) + '%']])
+        + '<h2>参考: 注視点が物体の上に無いショット — ' + noAim.length + ' 件</h2>'
+        + '<p class="note">パン・トラック・チルトは空間を狙うのが正しいので、ここに出るのは異常ではない。被写体の可視判定だけが成立しない。</p>'
+        + (noAim.length ? '<table><tr><th>ショット</th><th>シーン</th></tr>'
+            + noAim.map((r) => '<tr><td>' + esc(label(r)) + '</td><td>' + esc(r.scene) + '</td></tr>').join('') + '</table>' : '');
+      const bad = frozen.length + jump.length + stall.length + pierce.length + blocked.length + hidden.length;
+      el('status').innerHTML = bad
+        ? '<span class="ng">要対応 ' + bad + ' 件</span>'
+        : '<span class="ok">すべて該当なし</span>';
+    } catch (err) {
+      el('status').innerHTML = '<span class="ng">' + esc(err.message) + '</span>';
+    } finally { el('run').disabled = false; }
+  });
+})();
+</script>
+</body>
+</html>
