@@ -34,7 +34,8 @@ class Denied(Exception):
 class FarSender:
     """photos() は新しい順の (番号, 中身)。番号は撮った時刻（ミリ秒）。
 
-    plan() は (残りの回数, 全部の回数, 撮る時刻か None, カウントダウンの動き, 撮影や受け取りの途中か)。
+    plan() は (残りの回数, 全部の回数, 撮る時刻か None, カウントダウンの動き, 撮影や受け取りの途中か,
+    カメラの電池（%）か None, 撮れなかった理由など)。
     撮る時刻は time.monotonic() のもので、1回目のカウントダウンの間だけ入れる。
     """
 
@@ -49,7 +50,7 @@ class FarSender:
         self.fails = 0          # 続けて失敗した回数
         self.denied = False
         self.beat_at, self.saved_at = 0.0, 0.0
-        self.told, self.told_busy = None, False     # 最後に知らせた (残り, 全部, 撮る時刻) と、途中かどうか
+        self.told, self.told_busy = None, False     # 最後に知らせた中身と、途中かどうか
         self.busy_at = 0.0      # 最後に撮影や受け取りの途中だった時刻
         self.trip = 0.0         # 知らせ1回の、行って帰るまでの秒数
         try:
@@ -175,13 +176,13 @@ class FarSender:
             print("遠くへ送るのを終え、ネットの写真を消しました", flush=True)
             return
         waiting = self.waiting()
-        left, total, shoot_at, look, busy = self.plan()
-        now, news = time.monotonic(), (left, total, shoot_at)
+        left, total, shoot_at, look, busy, battery, trouble = self.plan()
+        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble)
         if busy:
             self.busy_at = now
         busy = now - self.busy_at <= IDLE_SECONDS
         # カウントダウンの始まりは、たまった写真より先に知らせる
-        counting = shoot_at is not None and shoot_at - now > 1 and news != self.told
+        counting = shoot_at is not None and shoot_at - now > 1 and (self.told is None or shoot_at != self.told[2])
         if waiting and not counting:
             number, data = waiting[0]       # たまっているときは、新しい写真から見せる
             began = time.monotonic()
@@ -202,7 +203,8 @@ class FarSender:
             # 届くまでの長さ（往復の半分）を引いて、見る側の数字を合わせる
             wait = None if shoot_at is None else max(0, round((shoot_at - now - self.trip / 2) * 1000))
             self.call("POST", "/beat", json.dumps({"left": left, "total": total, "in": wait,
-                                                   "look": look, "busy": busy}).encode())
+                                                   "look": look, "busy": busy,
+                                                   "battery": battery, "trouble": trouble}).encode())
             self.beat_at, self.told, self.told_busy = time.monotonic(), news, busy
             if kept:        # つなぎ直した分の長さは入れない
                 self.trip = min(1.0, self.beat_at - now)

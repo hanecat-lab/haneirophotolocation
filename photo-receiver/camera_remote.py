@@ -158,6 +158,7 @@ class Shared:
         self.message = "カメラを探しています"
         self.notice = ""        # 1回だけ見せるお知らせ
         self.notice_id = 0
+        self.failed = ""        # 最後の撮影で撮れなかった理由。次に撮るまで残す（離れた場所の画面に出す）
         self.shooting = False
         self.frame, self.frame_id = b"", 0
         self.photos = []        # 新しい順の (番号, 中身)
@@ -230,7 +231,7 @@ class Shared:
         with self.changed:
             if self.shoot_at is None or time.monotonic() < self.shoot_at:
                 return False
-            self.shoot_at, self.shooting = None, True
+            self.shoot_at, self.shooting, self.failed = None, True, ""
             self.left -= 1
             return True
 
@@ -243,7 +244,8 @@ def far_plan() -> tuple:
     with shared.changed:
         first = shared.shoot_at is not None and shared.left == shared.total
         return (shared.left, shared.total, shared.shoot_at if first else None, shared.look,
-                shared.shooting or shared.receiving or shared.left > 0)
+                shared.shooting or shared.receiving or shared.left > 0, shared.battery,
+                shared.failed if shared.connected else "カメラとつながっていません")
 
 
 far = FarSender and FarSender.load(lambda: shared.photos, far_plan, stop)
@@ -530,9 +532,9 @@ def shoot(camera: RemoteCamera):
         if code == OK:
             code = wait_shot(camera, 60 if bulb else SHOT_SECONDS, 0.25 if long else 0.05)
         if code == OUT_OF_FOCUS:
-            shared.set(notice="ピントが合わず、撮れませんでした")
+            shared.set(notice="ピントが合わず、撮れませんでした", failed="ピントが合わず、撮れませんでした")
         elif code != OK:
-            shared.set(notice=f"撮れませんでした（{code_text(code)}）")
+            shared.set(notice=f"撮れませんでした（{code_text(code)}）", failed=f"撮れませんでした（{code_text(code)}）")
         test_log.count("shots")
         if code != OK:
             test_log.count("failed")
@@ -659,7 +661,7 @@ def fetch_photo(camera: RemoteCamera, handle: int, number: int):
         print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、"
               f"{time.monotonic() - began:.1f}秒）", flush=True)
     except Refused as err:
-        shared.set(notice=f"撮れましたが、写真を取り出せません（{err}）")
+        shared.set(notice=f"撮れましたが、写真を取り出せません（{err}）", failed="撮れましたが、写真を取り出せませんでした")
         explain_refusal(camera, handle)
     finally:
         shared.set(message="")
@@ -967,6 +969,7 @@ def work(camera: RemoteCamera):
             while not camera.added.empty():
                 handle, number, at = camera.added.get()
                 shared.touch()
+                shared.failed = ""
                 if shared.spot:
                     shared.shot_spots[number] = shared.spot
                 test_log.count("photos")
@@ -2945,7 +2948,7 @@ class Handler(BaseHTTPRequestHandler):
                 if ready:
                     shared.shoot_at = time.monotonic() + int(delay)
                     shared.left = shared.total = int(count)
-                    shared.look = look
+                    shared.look, shared.failed = look, ""
                     shared.aim, shared.nudge = None, 0
                     if shared.zoomed or shared.zoom_wish:       # 構図を確かめて撮れるように、全体に戻す
                         shared.zoom_wish = 0

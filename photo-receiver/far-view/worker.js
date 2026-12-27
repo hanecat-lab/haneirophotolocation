@@ -3,7 +3,8 @@
 // 送る側（iPhone。鍵が要る）
 //   PUT    /api/<部屋>/photo/<番号>?at=<撮った時刻ms>   写真（JPEG）を1枚置く
 //   POST   /api/<部屋>/beat   つながっている知らせ。中身は次のとおり（なくてもよい）
-//          {"left": 残り, "total": 全部, "in": 撮るまでのms（数えていなければ null）, "look": 動き, "busy": 撮影中か}
+//          {"left": 残り, "total": 全部, "in": 撮るまでのms（数えていなければ null）, "look": 動き, "busy": 撮影中か,
+//           "battery": カメラの電池（%。分からなければ null）, "trouble": 撮れなかった理由など（なければ空）}
 //   DELETE /api/<部屋>        終わり。写真を全部消す
 // 見る側（アドレスを知っている人）
 //   GET    /v/<部屋>                   見る専用のページ
@@ -72,6 +73,7 @@ export default {
     if (!(await fromOwner(request, env))) return text("not allowed", 403);
     if (method === "PUT" && what === "photo" && id) {
       if (Number(request.headers.get("Content-Length") || 0) > MAX_BYTES) return text("too large", 413);
+      await room.incoming();        // 中身が届き終わる前に、写真が来ることを知らせる
       const data = await request.arrayBuffer();
       const head = new Uint8Array(data, 0, Math.min(3, data.byteLength));
       if (data.byteLength > MAX_BYTES) return text("too large", 413);
@@ -86,6 +88,8 @@ export default {
         left: Number(beat?.left) || 0, total: Number(beat?.total) || 0, busy: beat?.busy === true,
         shootAt: wait > 0 && wait <= MAX_WAIT ? Date.now() + wait : 0,
         look: LOOKS.includes(beat?.look) ? beat.look : LOOKS[0],
+        battery: beat?.battery >= 1 && beat.battery <= 100 ? Math.round(beat.battery) : null,
+        trouble: String(beat?.trouble || "").slice(0, 80),
       });
       return text("ok");
     }
@@ -126,7 +130,13 @@ export class Room extends DurableObject {
     return Array.from({ length: photo.pieces }, (_, i) => `photo:${photo.id}:${i}`);
   }
 
+  async incoming() {
+    this.incomingAt = Date.now();
+    await this.tell();
+  }
+
   async addPhoto(id, at, data) {
+    this.incomingAt = 0;
     const info = await this.info();
     const photo = { id, at, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE) };
     const pieces = Object.fromEntries(this.names(photo).map((name, i) => [name, data.slice(i * PIECE, (i + 1) * PIECE)]));
@@ -152,11 +162,13 @@ export class Room extends DurableObject {
   }
 
   async beat(news) {
+    this.incomingAt = 0;        // iPhoneは1つずつ送るので、知らせが来たなら写真は途中ではない
     await this.save({ ...(await this.info()), ...news, seen: Date.now() });
     await this.tell();
   }
 
   async end() {
+    this.incomingAt = 0;
     await this.store.deleteAlarm();
     await this.store.deleteAll();
     await this.tell(true);
@@ -176,10 +188,12 @@ export class Room extends DurableObject {
 
   // ---- 見る側への知らせ ----
   async state(ended = false) {
-    const { photos, left, total, seen, shootAt, look, busy } = await this.info();
+    const { photos, left, total, seen, shootAt, look, busy, battery, trouble } = await this.info();
     const last = photos.at(-1), now = Date.now();
     return JSON.stringify({
-      photo: last ? { id: last.id, at: last.at } : null, left, total, ended,
+      photo: last ? { id: last.id, at: last.at } : null,
+      photos: photos.map(({ id, at }) => ({ id, at })).reverse(),       // 新しい順
+      sending: !!this.incomingAt, battery: battery || null, trouble: trouble || "", left, total, ended,
       count: shootAt > now ? { in: shootAt - now, look } : null, busy: !!busy,
       ago: seen ? now - seen : null,      // iPhoneから最後に届いてからの長さ
     });
