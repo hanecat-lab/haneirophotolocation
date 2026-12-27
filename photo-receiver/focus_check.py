@@ -303,7 +303,7 @@ def run(args, result: dict):
     if not state["paired"]:
         say("先に camera_check.py でペア設定を済ませてください")
         return
-    say("カメラ側で「コンピューターと接続」の接続を始めてください")
+    say("カメラ側で「PCと接続」の接続を始めてください")
     camera = connect(args.ip, bytes.fromhex(state["guid"]))
     if camera is None:
         return

@@ -127,7 +127,7 @@ def measure(args, rows: list, steps: set) -> bool:
     if not state["paired"]:
         say("先に camera_check.py でペア設定を済ませてください")
         return False
-    say("カメラ側で「コンピューターと接続」の接続を始めてください")
+    say("カメラ側で「PCと接続」の接続を始めてください")
     meter = Meter(args, bytes.fromhex(state["guid"]))
     meter.steps = steps
     seconds, ready, failed, met = args.minutes * 60, False, 0, False
