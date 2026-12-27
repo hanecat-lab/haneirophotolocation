@@ -22,7 +22,7 @@ ADDRESS_FILE = HERE / "far_view.txt"
 STATE_FILE = HERE / "far_view_state.json"
 TIMEOUT = 20
 BEAT_SECONDS = 15           # つながっていることを、これだけの間隔で知らせる（見る側は45秒で「切れた」と出す）
-IDLE_SECONDS = 1            # 撮り終わってこれだけ写真が来なければ、もう来ないと知らせる
+IDLE_SECONDS = 3            # 撮り終わってこれだけ写真が来なければ、もう来ないと知らせる（カメラが写真を渡すまで、少し間が空く）
 RETRY_SECONDS = (1, 2, 4, 8, 15)
 RESUME_SECONDS = 3600       # 送っている途中で落ちても、この間に起動し直せば続きから送る
 
@@ -179,6 +179,7 @@ class FarSender:
         now, news = time.monotonic(), (left, total, shoot_at)
         if busy:
             self.busy_at = now
+        busy = now - self.busy_at <= IDLE_SECONDS
         # カウントダウンの始まりは、たまった写真より先に知らせる
         counting = shoot_at is not None and shoot_at - now > 1 and news != self.told
         if waiting and not counting:
@@ -196,7 +197,7 @@ class FarSender:
             self.done.add(number)
             self.beat_at = time.monotonic()
         elif (news != self.told or now - self.beat_at > BEAT_SECONDS
-                or self.told_busy and now - self.busy_at > IDLE_SECONDS):
+                or self.told_busy and not busy):
             kept = self.link is not None
             # 届くまでの長さ（往復の半分）を引いて、見る側の数字を合わせる
             wait = None if shoot_at is None else max(0, round((shoot_at - now - self.trip / 2) * 1000))
