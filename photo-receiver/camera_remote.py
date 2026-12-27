@@ -1201,6 +1201,8 @@ PAGE = """<!DOCTYPE html>
   #test button, #far button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
+  #farCount b { font-size:26px; font-variant-numeric:tabular-nums; }
+  #farCount small { display:block; font-size:12px; opacity:.75; }
   #far #farGo { background:#ffe11a; color:#201c00; }
   #test .ask button { margin:0; font-size:13px; }
   #test button.on { background:#ffe11a; color:#201c00; }
@@ -1354,6 +1356,7 @@ PAGE = """<!DOCTYPE html>
 <button id="photosBtn" aria-pressed="false" hidden>写真だけ</button>
 <button id="farBtn" aria-pressed="false" hidden></button>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
+<p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
 <div id="farOn"><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
 <button id="farCopy">アドレスをコピー</button><button id="farStop">終える（ネットの写真を消す）</button></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
@@ -1423,7 +1426,7 @@ function draw() {
   if (!lost && state.far) {
     press('farBtn', state.far.on);
     $('farBtn').textContent = state.far.ending ? '遠くの写真を消去中' : state.far.bad ? '遠くへ送れません' + (state.far.waiting ? '（' + state.far.waiting + '枚）' : '')
-      : state.far.on ? '遠くへ送信中' : '遠くへ送る';
+      : state.far.on ? '遠くへ送信中' + (state.far.viewers == null ? '' : '　' + state.far.viewers + '画面') : '遠くへ送る';
   }
   if (!lost) {
     $('restBtn').textContent = '自動停止 ' + (state.restAfter ? delayText(state.restAfter) : 'なし');
@@ -2686,6 +2689,10 @@ function drawFar(info) {
   $('farOff').hidden = on;
   $('farGo').disabled = $('farNew').disabled = busy;
   $('farNote').textContent = info.note || '撮った写真をネットの置き場へ送り、離れた場所の画面に出します。アドレスを知っている人は、だれでも見られます。写真は「終える」を押すか、24時間たつと消えます。';
+  const count = $('farCount');
+  count.hidden = !on || info.bad || info.viewers == null;
+  count.querySelector('b').textContent = info.viewers;
+  count.querySelector('small').textContent = info.limit + '画面まで';
   $('farCode').setAttribute('d', info.code);
   $('farText').textContent = info.address;
 }
@@ -2703,7 +2710,7 @@ async function askFar(act) {
 $('farBtn').onclick = () => {
   $('farCopy').textContent = 'アドレスをコピー';
   $('farNew').textContent = '新しいアドレスにする';
-  $('farOn').hidden = $('farOff').hidden = true;
+  $('farOn').hidden = $('farOff').hidden = $('farCount').hidden = true;
   $('farNote').textContent = '';
   $('far').showModal();
   askFar();

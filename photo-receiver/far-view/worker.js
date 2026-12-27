@@ -20,6 +20,7 @@ const KEEP_MS = 24 * 60 * 60 * 1000;
 const MAX_BYTES = 8 * 1024 * 1024;      // 写真1枚の上限
 const PIECE = 1024 * 1024;              // 1件に入れられる大きさに限りがあるので、分けてしまう
 const MAX_VIEWERS = 30;
+const QUIET_MS = 75 * 1000;            // これだけ合図のない画面は、電波が切れたとみなして数えない（隠れたタブの合図は1分に1回ほど）
 const LOOKS = ["iris", "edge"];         // カウントダウンの動き（絞り・光のふち）
 const MAX_WAIT = 10 * 60 * 1000;        // 撮るまでの長さの上限
 
@@ -79,7 +80,7 @@ export default {
       if (data.byteLength > MAX_BYTES) return text("too large", 413);
       if (head[0] !== 0xff || head[1] !== 0xd8 || head[2] !== 0xff) return text("jpeg only", 415);
       await room.addPhoto(Number(id), Number(searchParams.get("at")) || Date.now(), data);
-      return text("ok");
+      return text(await room.viewers());
     }
     if (method === "POST" && what === "beat") {
       const beat = await request.json().catch(() => ({}));
@@ -91,7 +92,7 @@ export default {
         battery: beat?.battery >= 1 && beat.battery <= 100 ? Math.round(beat.battery) : null,
         trouble: String(beat?.trouble || "").slice(0, 80),
       });
-      return text("ok");
+      return text(await room.viewers());
     }
     if (method === "DELETE" && !what) {
       await room.end();
@@ -206,10 +207,19 @@ export class Room extends DurableObject {
     }
   }
 
+  // 今つながっている画面の数と、上限
+  viewers() {
+    const from = Date.now() - QUIET_MS;
+    const live = this.ctx.getWebSockets().filter((viewer) => viewer.readyState === WebSocket.OPEN
+      && Math.max(viewer.deserializeAttachment() || 0, this.ctx.getWebSocketAutoResponseTimestamp(viewer) || 0) > from);
+    return `${live.length}/${MAX_VIEWERS}`;
+  }
+
   async fetch() {
     if (this.ctx.getWebSockets().length >= MAX_VIEWERS) return text("full", 429);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
+    server.serializeAttachment(Date.now());
     server.send(await this.state());
     return new Response(null, { status: 101, webSocket: client });
   }
