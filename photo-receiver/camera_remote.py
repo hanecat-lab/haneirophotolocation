@@ -16,7 +16,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
   9. 2枚を並べて比べる（拡大は2枚同時に動く）
- 10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる）。押すと、向きの調査用の表示が下に出る
+ 10. カメラの電池残量を出す（/view だけ。残り20%から赤くなる。20%と10%になったら文字でも知らせる）。押すと、向きの調査用の表示が下に出る
      数分使うと、最近の減り方から「あと約何分」も出す
  11. シャッタースピード・絞り・ISO感度を変える（/view だけ。カメラのダイヤルも使える）
  12. テスト記録（電池・接続の途切れ・映像の速さを自動で残し、終わりに結果を文字で出す。/view だけ）
@@ -120,6 +120,7 @@ MODES = {1: "M", 2: "P", 3: "A", 4: "S", 0x8010: "AUTO"}
 FIXED = {"shutter": ("P", "A", "AUTO"), "aperture": ("P", "S", "AUTO"), "iso": ("AUTO",)}   # カメラが決めるモード
 SETTING_SECONDS = 0.4       # 設定を1つ聞き直す間隔（ダイヤルで変えたときに追いかけるため）
 BATTERY_SECONDS = 60        # カメラの電池残量を聞き直す間隔
+BATTERY_LOW = (10, 20)      # 残量がここまで減ったら、1回ずつ文字で知らせる（%）
 LONG_SECONDS = 2            # これ以上の露光は、残り時間を画面に出す
 SHOT_SECONDS = 2 * 900 + 120    # 撮り終わるのを待つ長さ。一番長い露光（15分）と、同じだけかかるノイズ低減の分
 WORKING = (BUSY, 0xA200, 0xA201, 0xA202)    # カメラが撮影中・処理中のときの返事
@@ -174,6 +175,7 @@ class Shared:
         self.settings = {}      # 名前 → {"now": 今の値, "list": 選べる値, "ok": 変えられるか}
         self.wishes = {}        # ブラウザから頼まれた、名前 → 新しい値
         self.battery = None     # カメラの電池残量（%）。分からなければ None
+        self.battery_told = 100     # 残りわずかだと最後に知らせた残量（%）。まだなら 100
         self.battery_left = None    # 電池があと何分もつか。まだ分からなければ None
         self.spot = None        # 今のピント枠の (横, 縦, 全体の幅, 全体の高さ)。映像を止めている間は None
         self.shot_spots = {}    # まだ受け取っていない写真の番号 → 撮ったときの spot
@@ -719,6 +721,16 @@ class BatteryClock:
 battery_clock = BatteryClock()
 
 
+def tell_battery(value):
+    if value is None:
+        return
+    limit = next((limit for limit in BATTERY_LOW if value <= limit), 100)
+    if limit < shared.battery_told:
+        shared.set(notice=f"カメラの電池が残り{value}%です")
+    if limit < shared.battery_told or value > shared.battery_told + 2:      # 電池を替えたら、また知らせる
+        shared.battery_told = limit
+
+
 def read_setting(camera: RemoteCamera, name: str):
     """設定の今の値と、選べる値を読み直す。"""
     if name == "mode":
@@ -921,6 +933,7 @@ def work(camera: RemoteCamera):
                 battery_at = began + BATTERY_SECONDS
                 battery = read_battery(camera)
                 shared.set(battery=battery, battery_left=battery_clock.add(time.time(), battery))
+                tell_battery(battery)
             if began - asked_at > 0.3:
                 asked_at = began
                 camera.poll_events()
@@ -1091,7 +1104,7 @@ PAGE = """<!DOCTYPE html>
   #probe { position:fixed; left:0; right:0; bottom:0; z-index:9; margin:0; padding:4px 8px; background:#ffe11a; color:#000;
     font:700 13px/1.35 ui-monospace,Menlo,monospace; white-space:pre-wrap; pointer-events:none; }
   #battery.low { background:#c3201c; }
-  .showing #battery, .watch #battery { display:none; }
+  .showing:not(.only) #battery, .comparing #battery, .watch #battery { display:none; }     /* 「写真だけ」は写真が出たままなので、残量も出しておく */
   #testBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; }
   #restBtn { position:fixed; z-index:3; left:calc(144px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
