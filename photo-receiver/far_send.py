@@ -22,6 +22,7 @@ ADDRESS_FILE = HERE / "far_view.txt"
 STATE_FILE = HERE / "far_view_state.json"
 TIMEOUT = 20
 BEAT_SECONDS = 15           # つながっていることを、これだけの間隔で知らせる（見る側は45秒で「切れた」と出す）
+IDLE_SECONDS = 3            # 撮り終わってこれだけ写真が来なければ、もう来ないと知らせる（カメラが写真を渡すまで、少し間が空く）
 RETRY_SECONDS = (1, 2, 4, 8, 15)
 RESUME_SECONDS = 3600       # 送っている途中で落ちても、この間に起動し直せば続きから送る
 
@@ -31,10 +32,15 @@ class Denied(Exception):
 
 
 class FarSender:
-    """photos() は新しい順の (番号, 中身)。番号は撮った時刻（ミリ秒）。left() は (残りの回数, 全部の回数)。"""
+    """photos() は新しい順の (番号, 中身)。番号は撮った時刻（ミリ秒）。
 
-    def __init__(self, address: str, photos, left, stop: threading.Event):
-        self.address, self.photos, self.left, self.stop = address, photos, left, stop
+    plan() は (残りの回数, 全部の回数, 撮る時刻か None, カウントダウンの動き, 撮影や受け取りの途中か,
+    カメラの電池（%）か None, 撮れなかった理由など)。
+    撮る時刻は time.monotonic() のもので、1回目のカウントダウンの間だけ入れる。
+    """
+
+    def __init__(self, address: str, photos, plan, stop: threading.Event):
+        self.address, self.photos, self.plan, self.stop = address, photos, plan, stop
         self.url = urlsplit(address)
         self.link = None
         self.wake = threading.Event()
@@ -43,7 +49,10 @@ class FarSender:
         self.sent = 0
         self.fails = 0          # 続けて失敗した回数
         self.denied = False
-        self.beat_at, self.beat_left, self.saved_at = 0.0, None, 0.0
+        self.beat_at, self.saved_at = 0.0, 0.0
+        self.told, self.told_busy = None, False     # 最後に知らせた中身と、途中かどうか
+        self.busy_at = 0.0      # 最後に撮影や受け取りの途中だった時刻
+        self.trip = 0.0         # 知らせ1回の、行って帰るまでの秒数
         try:
             self.state = json.loads(STATE_FILE.read_text("utf-8"))
             self.key, self.room = str(self.state["key"]), str(self.state["room"])
@@ -56,12 +65,12 @@ class FarSender:
             self.on, self.ending = False, True      # 前の撮影の続きではないので、残っている写真を消す
 
     @classmethod
-    def load(cls, photos, left, stop):
+    def load(cls, photos, plan, stop):
         try:
             address = ADDRESS_FILE.read_text("utf-8").strip().rstrip("/")
         except (OSError, ValueError):
             return None
-        return cls(address, photos, left, stop) if urlsplit(address).netloc else None
+        return cls(address, photos, plan, stop) if urlsplit(address).netloc else None
 
     def save(self):
         self.saved_at = time.monotonic()
@@ -74,7 +83,7 @@ class FarSender:
             if self.on or self.ending:
                 return self.on
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
-            self.sent, self.fails, self.denied, self.beat_left = 0, 0, False, None
+            self.sent, self.fails, self.denied, self.told = 0, 0, False, None
             self.on = True
             self.save()
         self.wake.set()
@@ -120,7 +129,7 @@ class FarSender:
         elif waiting:
             note = f"送っています（あと{waiting}枚）"
         else:
-            note = f"{self.sent}枚送りました" if self.sent else "つながっています。撮ると送ります" if self.beat_left else "置き場につないでいます"
+            note = f"{self.sent}枚送りました" if self.sent else "つながっています。撮ると送ります" if self.told else "置き場につないでいます"
         page = f"{self.address}/v/{self.room}"
         return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else ""}
 
@@ -166,8 +175,15 @@ class FarSender:
             self.close()
             print("遠くへ送るのを終え、ネットの写真を消しました", flush=True)
             return
-        waiting, left = self.waiting(), tuple(self.left())
-        if waiting:
+        waiting = self.waiting()
+        left, total, shoot_at, look, busy, battery, trouble = self.plan()
+        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble)
+        if busy:
+            self.busy_at = now
+        busy = now - self.busy_at <= IDLE_SECONDS
+        # カウントダウンの始まりは、たまった写真より先に知らせる
+        counting = shoot_at is not None and shoot_at - now > 1 and (self.told is None or shoot_at != self.told[2])
+        if waiting and not counting:
             number, data = waiting[0]       # たまっているときは、新しい写真から見せる
             began = time.monotonic()
             try:
@@ -181,9 +197,17 @@ class FarSender:
                 print(f"遠くへ送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
             self.done.add(number)
             self.beat_at = time.monotonic()
-        elif left != self.beat_left or time.monotonic() - self.beat_at > BEAT_SECONDS:
-            self.call("POST", "/beat", json.dumps({"left": left[0], "total": left[1]}).encode())
-            self.beat_at, self.beat_left = time.monotonic(), left
+        elif (news != self.told or now - self.beat_at > BEAT_SECONDS
+                or self.told_busy and not busy):
+            kept = self.link is not None
+            # 届くまでの長さ（往復の半分）を引いて、見る側の数字を合わせる
+            wait = None if shoot_at is None else max(0, round((shoot_at - now - self.trip / 2) * 1000))
+            self.call("POST", "/beat", json.dumps({"left": left, "total": total, "in": wait,
+                                                   "look": look, "busy": busy,
+                                                   "battery": battery, "trouble": trouble}).encode())
+            self.beat_at, self.told, self.told_busy = time.monotonic(), news, busy
+            if kept:        # つなぎ直した分の長さは入れない
+                self.trip = min(1.0, self.beat_at - now)
             if time.monotonic() - self.saved_at > 60:
                 with self.lock:
                     if self.on:
