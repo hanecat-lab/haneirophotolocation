@@ -622,9 +622,21 @@ async function ynYunetOrStop(stopped,notify){
  let timer;try{return await Promise.race([ynLoadYunet(),new Promise((_,no)=>{timer=setInterval(()=>{if(stopped())no(Error('中止しました。'))},200)})])}finally{clearInterval(timer)}
 }
 // 画面全体を1回、見つからなければ短い辺に合わせた3つの正方形に分けて調べる。
-async function ynYunetWide(yu,canvas,minScore,accept){
- const w=canvas.width,h=canvas.height,s=Math.min(w,h);let list=(await yu.detect(canvas,{minScore})).filter(accept);if(list.length||Math.max(w,h)<s*1.2)return list;
- for(const k of [0,.5,1])for(const f of (await yu.detect(canvas,{region:{x:(w-s)*k,y:(h-s)*k,w:s,h:s},minScore})).filter(accept))if(!list.some(o=>ynBoxIou(o,f)>.3))list.push(f);
+// seen＝{map,key}: 同じコマを別の対象でも探すとき、画像を見る処理（重い）は1回だけにして結果を使い回す。大きさなどの絞り込み（accept）は対象ごとに行うので、結果は変わらない。
+// 一括追従の間だけ、取り出したコマの画像を取っておく。前からと後ろからの追従や、別の対象が同じコマを使うとき、動画の頭出しをやり直さない。
+// 上限（YN_FRAME_KEEP バイト、360×640 で約3秒分）を超えたら、使っていない古いコマから捨てる。
+// 対象が2つ以上なら（shared）、上限の半分は最初に取り出したコマのまま残す。古い順に全部捨てると、次の対象が同じ場面を追うときに1コマも残っていないため。
+const YN_FRAME_KEEP=80e6;
+function ynFrameKeep(shared){
+ const first=new Map(),recent=new Map(),half=shared?YN_FRAME_KEEP/2:0;let firstBytes=0,bytes=0;
+ return {get(key){const hit=first.get(key)||recent.get(key);if(hit&&recent.delete(key))recent.set(key,hit);return hit},
+  put(key,image,stamp){const size=image.data.length;if(first.has(key)||recent.has(key))return;if(firstBytes+size<=half){first.set(key,{image,stamp});firstBytes+=size;return}
+   if(size>YN_FRAME_KEEP-half)return;while(bytes+size>YN_FRAME_KEEP-half){const [old,item]=recent.entries().next().value;recent.delete(old);bytes-=item.image.data.length}recent.set(key,{image,stamp});bytes+=size}};
+}
+async function ynYunetWide(yu,canvas,minScore,accept,seen){
+ const look=async opt=>{const k=seen&&`${seen.key}|${opt.minScore}|${opt.region?opt.region.x+','+opt.region.y:'all'}`,old=k&&seen.map.get(k);if(old)return old.map(f=>({...f}));const found=await yu.detect(canvas,opt);if(k)seen.map.set(k,found.map(f=>({...f})));return found};
+ const w=canvas.width,h=canvas.height,s=Math.min(w,h);let list=(await look({minScore})).filter(accept);if(list.length||Math.max(w,h)<s*1.2)return list;
+ for(const k of [0,.5,1])for(const f of (await look({region:{x:(w-s)*k,y:(h-s)*k,w:s,h:s},minScore})).filter(accept))if(!list.some(o=>ynBoxIou(o,f)>.3))list.push(f);
  return list;
 }
 // 見失った顔の探し直し。ref は最後の位置（自動検出の候補があればその位置）。別の人へ移らないよう、大きさが 0.5〜2 倍の顔だけを見て、
@@ -1942,7 +1954,7 @@ const ynMotionAnalyse=async(targetId=null,batch=false)=>{
   const vw=video.videoWidth,vh=video.videoHeight,minFace=Math.min(...updated.anchors.flatMap(a=>a.faces.map(f=>Math.min(Math.hypot(f.poly[1].x-f.poly[0].x,f.poly[1].y-f.poly[0].y),Math.hypot(f.poly[3].x-f.poly[0].x,f.poly[3].y-f.poly[0].y))))),long=Math.min(1280,Math.max(640,20*Math.max(vw,vh)/minFace)),scale=Math.min(1,long/Math.max(vw,vh)),width=Math.round(vw*scale),height=Math.round(vh*scale),sx=width/vw,sy=height/vh;
   if(minFace*Math.min(sx,sy)<12)throw Error('顔が小さすぎます。より高解像度の素材か、写真を大きく写した素材を使用してください。');
   const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;const ctx=canvas.getContext('2d',{willReadFrequently:true});
-  const grab=async(time,nudge=false)=>{if(ynCancel.current||session!==ynSession.current)throw Error('中止しました。前回の結果を保持しました。');const stamp=await ynFrameSeek(video,time,nudge);ctx.drawImage(video,0,0,width,height);const rgba=cv.matFromImageData(ctx.getImageData(0,0,width,height)),gray=new cv.Mat();try{cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);gray.ynTimestamp=stamp.time;gray.ynExact=stamp.exact}finally{rgba.delete()}return gray};
+  let sight=null;const grab=async(time,nudge=false)=>{if(ynCancel.current||session!==ynSession.current)throw Error('中止しました。前回の結果を保持しました。');const keep=ynBatch.current?.frames,key=`${width}x${height}|${time.toFixed(4)}|${nudge}`,kept=keep?.get(key),stamp=kept?kept.stamp:await ynFrameSeek(video,time,nudge);let image=kept?.image;if(kept)ctx.putImageData(image,0,0);else{ctx.drawImage(video,0,0,width,height);image=ctx.getImageData(0,0,width,height);if(keep&&(stamp.exact||!video.requestVideoFrameCallback))keep.put(key,image,{time:stamp.time,exact:stamp.exact})}const rgba=cv.matFromImageData(image),gray=new cv.Mat();try{cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);gray.ynTimestamp=stamp.time;gray.ynExact=stamp.exact}finally{rgba.delete()}sight=ynBatch.current?.seen&&(stamp.exact||!video.requestVideoFrameCallback)?{map:ynBatch.current.seen,key:`${width}x${height}|${stamp.time.toFixed(4)}`}:null;return gray};
   const fps=ynMotionFPS,dirty=updated.fps!==fps?{from:updated.start,to:updated.end}:updated.dirty||{from:updated.start,to:updated.end},from=Math.max(updated.start,dirty.from),to=Math.min(updated.end,dirty.to),anchors=updated.anchors.slice().sort((a,b)=>a.time-b.time),records=new Map();
   const times=ynSampleTimes(video.duration,fps).filter(t=>t>=from-.001&&t<=to+.001);times.push(from,to);times.sort((a,b)=>a-b);const unique=times.filter((t,i)=>!i||t-times[i-1]>.001);
   const expected=unique.length+anchors.length*2,ynAutoTr=updated.type==='face'?(Ut||[]).filter(tr=>tr.history&&tr.history.length):[];
@@ -1950,13 +1962,13 @@ const ynMotionAnalyse=async(targetId=null,batch=false)=>{
    const anchor=anchors[ai],left=Math.max(from,ai?anchors[ai-1].time:updated.start),right=Math.min(to,ai<anchors.length-1?anchors[ai+1].time:updated.end);if(right<from||left>to)continue;
    for(const direction of [-1,1]){
     const targets=unique.filter(t=>direction<0?t<anchor.time-.0001&&t>=left-.001:t>anchor.time+.0001&&t<=right+.001);if(direction<0)targets.reverse();if(!targets.length)continue;
-    const plane=anchor.plane.map(p=>({x:p.x*sx,y:p.y*sy})),gray=await grab(anchor.time),tracker=updated.type==='face'?new ynFaceTracker(cv,gray,plane,width,height,updated.type):new ynPlaneTracker(cv,gray,plane,width,height,updated.type),faceSeed=anchor.faces[0].poly.map(p=>({x:p.x*sx,y:p.y*sy})),detectedBase=updated.type==='face'?ynFaceDetection(T.current,canvas,faceSeed):null,baseDetection=detectedBase||ynFaceBoxFromPoly(faceSeed),seedBox=ynFaceBoxFromPoly(faceSeed),seedSize=Math.max(seedBox.w,seedBox.h),yuBase=yu?(await ynYunetWide(yu,canvas,.5,f=>{const q=Math.max(f.w,f.h)/seedSize;return q>=.35&&q<=1.7&&Math.hypot(f.x+f.w/2-seedBox.x-seedBox.w/2,f.y+f.h/2-seedBox.y-seedBox.h/2)<=.5*seedSize}))[0]||null:null;let lastDetection=detectedBase?anchor.time:null,lastReliableTime=anchor.time;records.set(gray.ynTimestamp,{...anchor,time:gray.ynTimestamp,ok:true,quality:1,anchor:true,trackingState:'confirmed',mediaTime:gray.ynTimestamp,exact:gray.ynExact});let lost=false;
+    const plane=anchor.plane.map(p=>({x:p.x*sx,y:p.y*sy})),gray=await grab(anchor.time),tracker=updated.type==='face'?new ynFaceTracker(cv,gray,plane,width,height,updated.type):new ynPlaneTracker(cv,gray,plane,width,height,updated.type),faceSeed=anchor.faces[0].poly.map(p=>({x:p.x*sx,y:p.y*sy})),detectedBase=updated.type==='face'?ynFaceDetection(T.current,canvas,faceSeed):null,baseDetection=detectedBase||ynFaceBoxFromPoly(faceSeed),seedBox=ynFaceBoxFromPoly(faceSeed),seedSize=Math.max(seedBox.w,seedBox.h),yuBase=yu?(await ynYunetWide(yu,canvas,.5,f=>{const q=Math.max(f.w,f.h)/seedSize;return q>=.35&&q<=1.7&&Math.hypot(f.x+f.w/2-seedBox.x-seedBox.w/2,f.y+f.h/2-seedBox.y-seedBox.h/2)<=.5*seedSize},sight))[0]||null:null;let lastDetection=detectedBase?anchor.time:null,lastReliableTime=anchor.time;records.set(gray.ynTimestamp,{...anchor,time:gray.ynTimestamp,ok:true,quality:1,anchor:true,trackingState:'confirmed',mediaTime:gray.ynTimestamp,exact:gray.ynExact});let lost=false;
     // Lost: stop looking once a cut is passed; within the scene, seek only to a frame where the automatic detections saw the face (or every 0.25 s when there are none).
-    let lostSince=null,lostBox=null,linked=null,lastCheck=null,prevT=anchor.time,stopped=false,crowd=false;
-    const onLost=()=>{if(lost)return;lostSince=lastReliableTime;lastCheck=lastReliableTime;stopped=false;const bb=ynFaceBoxFromPoly(faceSeed.map(p=>ynProject(tracker.H,p)));lostBox={x:bb.x/sx,y:bb.y/sy,w:bb.w/sx,h:bb.h/sy};linked=ynAutoTr.length?ynLinkedTrack(ynAutoTr,lostBox,lastReliableTime):null;crowd=ynAutoTr.some(tr=>tr.id!==linked&&ynIdEvidence([tr]).cls==='high'&&!!ynBoxAtSorted(ynSortedHist(tr),lastReliableTime,.3))};
+    let lostSince=null,lostBox=null,linked=null,prevT=anchor.time,stopped=false,crowd=false;
+    const onLost=()=>{if(lost)return;lostSince=lastReliableTime;stopped=false;const bb=ynFaceBoxFromPoly(faceSeed.map(p=>ynProject(tracker.H,p)));lostBox={x:bb.x/sx,y:bb.y/sy,w:bb.w/sx,h:bb.h/sy};linked=ynAutoTr.length?ynLinkedTrack(ynAutoTr,lostBox,lastReliableTime):null;crowd=ynAutoTr.some(tr=>tr.id!==linked&&ynIdEvidence([tr]).cls==='high'&&!!ynBoxAtSorted(ynSortedHist(tr),lastReliableTime,.3))};
     // 見失った顔を YuNet で画面全体から探す。ほかの「自分で囲んだ顔」が今いる位置は除く。
     const relock=async(time,cand)=>{const K=Math.hypot(tracker.H[0],tracker.H[3]),from=ynFaceBoxFromPoly(faceSeed.map(p=>ynProject(tracker.H,p))),want=yuBase?Math.max(yuBase.w,yuBase.h)*K:seedSize*K*.8,taken=ynGroups.current.filter(g=>g.id!==group.id&&g.type==='face').flatMap(g=>{const fr=ynMotionAt(g,time);return fr?.ok?fr.faces.map(f=>ynFaceBoxFromPoly(f.poly)):[]});
-     const list=await ynYunetWide(yu,canvas,.5,f=>{const q=Math.max(f.w,f.h)/want,x=(f.x+f.w/2)/sx,y=(f.y+f.h/2)/sy;return q>=.5&&q<=2&&!taken.some(b=>x>b.x&&x<b.x+b.w&&y>b.y&&y<b.y+b.h)}),hit=ynYunetPick(list,cand?{x:cand.box.x*sx,y:cand.box.y*sy,w:cand.box.w*sx,h:cand.box.h*sy}:from,crowd);if(!hit||Math.min(...await yu.check(canvas,hit))<.55)return null;
+     const list=await ynYunetWide(yu,canvas,.5,f=>{const q=Math.max(f.w,f.h)/want,x=(f.x+f.w/2)/sx,y=(f.y+f.h/2)/sy;return q>=.5&&q<=2&&!taken.some(b=>x>b.x&&x<b.x+b.w&&y>b.y&&y<b.y+b.h)},sight),hit=ynYunetPick(list,cand?{x:cand.box.x*sx,y:cand.box.y*sy,w:cand.box.w*sx,h:cand.box.h*sy}:from,crowd);if(!hit||Math.min(...await yu.check(canvas,hit))<.55)return null;
      const H=yuBase?ynDetectionH(yuBase,hit):[tracker.H[0],tracker.H[1],tracker.H[2]+hit.x+hit.w/2-from.x-from.w/2,tracker.H[3],tracker.H[4],tracker.H[5]+hit.y+hit.h/2-from.y-from.h/2,0,0,1];return ynFaceQuadValid(plane.map(p=>ynProject(H,p)),width,height)?H:null};
     const save=frame=>{frame.observedUntil=frame.requestedTime??frame.time;const old=records.get(frame.time);if(old?.ok&&frame.ok){frame.observedUntil=Math.max(frame.observedUntil,old.observedUntil??old.time);old.observedUntil=frame.observedUntil;}if(old?.ok&&frame.ok){const disagreement=Math.max(...frame.faces.flatMap((f,i)=>f.poly.map((p,j)=>Math.hypot((p.x-old.faces[i].poly[j].x)*sx,(p.y-old.faces[i].poly[j].y)*sy))));const faceSize=Math.max(minFace*Math.min(sx,sy),1e-3);if(old.conflict||disagreement>Math.max(2,faceSize*.1)){// Forward and backward tracking disagree. Cover both positions as a weak frame instead of dropping it: a dropped frame kept coming back as a warning on clearly visible faces.
 const box=(p,q)=>{const xs=[...p,...q].map(v=>v.x),ys=[...p,...q].map(v=>v.y),x0=Math.min(...xs),x1=Math.max(...xs),y0=Math.min(...ys),y1=Math.max(...ys);return [{x:x0,y:y0},{x:x1,y:y0},{x:x1,y:y1},{x:x0,y:y1}]};const both=updated.type==='face'&&frame.plane?.length===4&&old.plane?.length===4&&frame.faces.every((f,i)=>f.poly.length===4&&old.faces[i]?.poly.length===4);records.set(frame.time,both?{...frame,plane:box(frame.plane,old.plane),faces:frame.faces.map((f,i)=>({...f,poly:box(f.poly,old.faces[i].poly),parts:[...(old.faces[i].parts||[old.faces[i].poly]),f.poly].slice(-4)})),quality:Math.min(frame.quality,old.quality),estimated:true,uncertainty:Math.max(frame.uncertainty||0,old.uncertainty||0),trackingState:'estimated',conflict:true,disagree:Math.max(old.disagree||0,disagreement/faceSize),reason:'前後の追従が食い違い（両方を覆う）'}:{time:frame.time,ok:false,conflict:true})}else if(frame.quality>old.quality)records.set(frame.time,frame)}else if(!old?.ok&&!old?.conflict)records.set(frame.time,frame)};
@@ -1968,9 +1980,8 @@ const box=(p,q)=>{const xs=[...p,...q].map(v=>v.x),ys=[...p,...q].map(v=>v.y),x0
      if(lost&&updated.type==='face'){
       const skip=reason=>{if(![...records.keys()].some(k=>Math.abs(k-time)<.002))records.set(time,{time,requestedTime:time,ok:false,trackingState:'lost',reason,skipped:true});prevT=time;completed++;Dl(Math.min(99,Math.round(completed/expected*100)))};
       if(stopped||ynAcrossCut(ynCuts.current||[],lostSince,time)){stopped=true;skip('場面が変わったので探すのをやめました');continue}
-      const due=Math.abs(time-lastCheck)>=.25-1e-6;if(ynAutoTr.length){cand=ynLostCandidate(ynAutoTr,linked,lostBox,prevT,time);if(cand||yu&&due)lastCheck=time;else{skip('顔を探しています（自動検出の結果を確認）');continue}}
+      const due=Math.floor((time+1e-4)/.25)!==Math.floor((time-1/fps+1e-4)/.25);if(ynAutoTr.length){cand=ynLostCandidate(ynAutoTr,linked,lostBox,prevT,time);if(!cand&&!(yu&&due)){skip('顔を探しています（自動検出の結果を確認）');continue}}
       else if(!due){skip('顔を探しています（0.25秒ごとに確認）');continue}
-      else lastCheck=time;
      }
      prevT=time;
      const next=await grab(time,true),mediaTime=next.ynTimestamp,exact=next.ynExact;let result=lost?{ok:false,reason:'顔の再検出待ち'}:tracker.step(next);
@@ -2006,7 +2017,7 @@ const ynMotionAnalyseAll=async()=>{
  const waiting=ynPendingGroups(ynGroups.current,ynMotionFPS,ynPadding,ynFallback),targets=waiting.map(group=>group.id);
  if(!ynPhoto)for(const g of waiting)if(g.dirty&&ynReachOf(g)==='box'){const last=Math.max(...g.anchors.map(a=>a.time));if(g.dirty.to>last+.002)ynReachCut(g,last)}
  if(!targets.length){ynSetMessage(ynGroups.current.length?'追加・修正した対象はありません。追従済みの結果は保持しています。大きく確認してください。':'顔を追加してから一括追従を実行してください。');return}
- ynBatch.current={index:0,total:targets.length};ynBusy.current=true;ynCancel.current=false;ynSetMotionBusy(true);ynSetMotionNotice(true);
+ ynBatch.current={index:0,total:targets.length,seen:new Map(),frames:ynFrameKeep(targets.length>1)};ynBusy.current=true;ynCancel.current=false;ynSetMotionBusy(true);ynSetMotionNotice(true);
  let completed=0;
  try{
   for(const id of targets){
