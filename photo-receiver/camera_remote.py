@@ -32,6 +32,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      （映像が止まっている間にカメラ側で撮った写真は、枠の場所が分からないので押せない）
  16. 「写真だけ」を押すと、映像を止めたまま、撮った写真を次の1枚まで大きく出し続ける（電池の節約。全部の画面に効く）
      この画面のシャッターやタイマーを使う間だけ、映像が動く。起動し直すと切に戻る
+ 17. 「水平」を押すと、カメラの左右の傾きを、映像の中の線と数字で出す（1度未満で緑になる。/view だけ。端末ごとに覚える）
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -102,6 +103,7 @@ LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち
 HELD_AT, HELD = 37, {0: 0, 1: 270, 2: 90}
 # 同じく、傾きの角度の場所。65536で1度。横で0度、左へ傾けると増え、縦でボタンが上なら90度、下なら270度
 ANGLE_AT = 52
+TILT_AT = 56        # 同じ並びの別機種（D600）では、ここが前後の傾き。Z5IIでは未確認なので、調査用の表示にだけ出す
 # 同じく、ピントの情報の場所。12番目から2バイトずつ、全体の幅・高さ、見えている範囲の幅・高さ・中心、枠の幅・高さ・位置
 VIEW_AT, FOCUSED_AT = 12, 48        # 48番目は、ピントが合うと2
 AF_DRIVE, MOVE_FRAME, MOVE_LENS = 0x90C1, 0x9205, 0x9204
@@ -160,6 +162,7 @@ class Shared:
         self.turn = 0           # カメラを縦に構えたときに、映像を回す角度
         self.held = None        # カメラが送ってきた向きの値そのまま（調査用）
         self.angle = None       # カメラを左へ傾けた角度（右は負）。分からなければ None
+        self.tilt = ""          # 前後の傾きらしい値（調査用）
         self.view = ""          # 見えている範囲とピント枠（VIEW_AT の10個と、合っていれば1）
         self.aim = None         # ブラウザから頼まれた、枠を動かす先 (横, 縦, ピントも合わせるか, 合わせた後の拡大か None)
         self.nudge = 0          # 頼まれた、ピントを動かす量（手前は負）
@@ -886,6 +889,12 @@ def read_angle(head: bytes):
     return angle - 360 if angle > 180 else angle
 
 
+def read_tilt(head: bytes) -> str:
+    if len(head) < TILT_AT + 4:
+        return ""
+    return f"{int.from_bytes(head[TILT_AT:TILT_AT + 4], 'big', signed=True) / 65536:.1f}"
+
+
 def work(camera: RemoteCamera):
     """つながっている間、注文・写真・映像を順番にさばく。"""
     live, retry_at, asked_at, frame_at = False, 0.0, 0.0, 0.0
@@ -985,6 +994,7 @@ def work(camera: RemoteCamera):
                         shared.held = data[HELD_AT]
                         shared.turn = HELD.get(shared.held, shared.turn)
                     shared.angle = read_angle(data[:start])
+                    shared.tilt = read_tilt(data[:start])
                     shared.view = read_view(data[:start])
                     watch_frame(shared.view)
                     find_spot(shared.view)
@@ -1064,6 +1074,12 @@ PAGE = """<!DOCTYPE html>
   .spin.flip #ui { transform:translateY(100dvh) rotate(-90deg); }
   body:not(.spin) #flipBtn { display:none; }
   .mirror #live, .mirror #ghost { transform:scaleX(-1) var(--turn,scale(1)); }
+  #level { position:fixed; inset:0; width:100%; height:100%; z-index:1; pointer-events:none; stroke-linecap:round; }
+  #level path { fill:none; stroke:var(--ink); stroke-width:3; }
+  #level .shade { stroke:rgba(0,0,0,.5); stroke-width:6; }
+  #level text { fill:var(--ink); stroke:rgba(0,0,0,.6); stroke-width:4; paint-order:stroke; font-size:20px; font-weight:700;
+    text-anchor:middle; dominant-baseline:central; font-variant-numeric:tabular-nums; }
+  .zoomed #level { display:none; }
   #photo { z-index:2; touch-action:none; -webkit-touch-callout:none; -webkit-user-drag:none; }
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   [hidden] { display:none !important; }
@@ -1097,6 +1113,7 @@ PAGE = """<!DOCTYPE html>
   .showing #mirrorBtn, .showing #turnBtn, .showing #flipBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .showing #zoomBtn, body:not(.showing) #spotBtn, .watch #zoomBtn, .zoomed #ghost,
+  .showing #levelBtn, .only #levelBtn, .watch #levelBtn,
   .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
     height:32px; padding:0 10px; border-radius:16px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600;
@@ -1212,7 +1229,7 @@ PAGE = """<!DOCTYPE html>
     body:not(.watch) #count.near { padding-bottom:calc(188px + env(safe-area-inset-bottom)); }
     #compare { flex-direction:column; }
 </style><style id="flatCss" media="(orientation:landscape) and (max-height:500px)">   /* スマホの横向き */
-    #tools { flex-direction:row; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
+    #tools { flex-direction:row; gap:4px; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
       bottom:calc(30px + env(safe-area-inset-bottom)); }
     #pager, #settings, #focusBar { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
     #focusBar { bottom:calc(94px + env(safe-area-inset-bottom)); }
@@ -1225,6 +1242,7 @@ PAGE = """<!DOCTYPE html>
 </style></head><body><div id="ui">
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
 <img id="ghost" alt="" hidden>
+<svg id="level" aria-hidden="true" hidden><g id="levelAt"><path class="shade"/><path/><g><path class="shade"/><path/></g><text></text></g></svg>
 <img id="photo" alt="撮った写真" hidden>
 <svg id="shutter" aria-hidden="true" hidden></svg>
 <button id="rest" hidden></button>
@@ -1239,6 +1257,7 @@ PAGE = """<!DOCTYPE html>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
 <button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
 <button id="flipBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18V4M3 8l4-4 4 4M15 4v14M11 14l4 4 4-4"/></svg>上下</button>
+<button id="levelBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="9"/><path d="M5.5 11h3M13.5 11h3"/><circle cx="11" cy="11" r="1" fill="currentColor"/></svg>水平</button>
 <button id="zoomBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="9.5" cy="9.5" r="6.5"/><path d="M14.5 14.5L20 20M9.5 6.8v5.4M6.8 9.5h5.4"/></svg><span id="zoomText">拡大</span></button>
 <button id="ghostBtn" aria-pressed="false" hidden><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="13" height="11" rx="2"/><rect x="7" y="8" width="13" height="11" rx="2" fill="currentColor" fill-opacity=".45"/></svg>重ねる</button>
 </div>
@@ -1946,6 +1965,41 @@ function goalTurn() {
   const k = unit((Math.abs(cameraAngle) - 15) / 60);
   return -Math.sign(cameraAngle) * 90 * k * k * (3 - 2 * k);
 }
+// ===== 水平器 =====
+// 線は景色の水平に合わせて傾き、両端の短い印は映像の枠に合わせて動かない。一直線になれば水平
+let levelOn = false, levelOff = 0, levelOk = false;     // levelOff: 水平からのずれ（度）。手の揺れで数字がちらつかないよう、ならした値
+try { levelOn = localStorage.getItem('remoteLevel') === '1'; } catch {}
+function drawLevel() {
+  const level = $('level');
+  level.toggleAttribute('hidden', !levelOn || cameraAngle === null || live.hidden || location.pathname === '/watch');
+  if (level.hasAttribute('hidden')) return;
+  const side = Math.round(cameraAngle / 90), off = cameraAngle - side * 90;    // side: 縦に構えていれば奇数
+  levelOff = Math.abs(off - levelOff) > 5 ? off : levelOff + (off - levelOff) * .3;
+  levelOk = Math.abs(levelOff) < (levelOk ? 1.2 : 1);       // 境目で色がちらつかないように、戻るほうを少し広くする
+  const mirror = document.body.classList.contains('mirror') ? -1 : 1;
+  const base = mirror * (turned + side * 90), upright = Math.abs(Math.sin(base * Math.PI / 180)) > .7;    // 横のままで縦に構えると、線も縦になる
+  const fit = Math.min(viewW() / live.width, viewH() / live.height) * turnSize;
+  const long = Math.round((side % 2 ? live.height : live.width) * fit * .38), gap = Math.min(46, Math.round(long * .4));
+  const [markShade, mark, tilt, text] = $('levelAt').children;
+  $('levelAt').setAttribute('transform', `translate(${viewW() / 2} ${viewH() / 2})`);
+  for (const x of [markShade, mark]) {
+    x.setAttribute('d', `M${-long - 26} 0h18M${long + 8} 0h18`);
+    x.setAttribute('transform', `rotate(${base.toFixed(2)})`);
+  }
+  for (const x of tilt.children) x.setAttribute('d', `M${-long} 0H${-gap}M${gap} 0H${long}`);
+  tilt.setAttribute('transform', `rotate(${(base + mirror * levelOff).toFixed(2)})`);
+  text.setAttribute(upright ? 'y' : 'x', 0);
+  text.setAttribute(upright ? 'x' : 'y', 62);
+  text.textContent = Math.abs(levelOff).toFixed(1) + '°';
+  level.style.setProperty('--ink', levelOk ? '#3ddc5a' : '#fff');
+}
+$('levelBtn').onclick = () => {
+  levelOn = !levelOn;
+  try { localStorage.setItem('remoteLevel', levelOn ? '1' : '0'); } catch {}
+  press('levelBtn', levelOn);
+  drawLevel();
+};
+press('levelBtn', levelOn);
 // ===== ピント枠と、カメラ側の拡大 =====
 let view = null, frameSize = [0, 0];        // view: 見えている範囲と枠（センサーの画素で数える）
 function readView(text) {
@@ -2058,13 +2112,13 @@ $('zoomBtn').onclick = () => {
   ask('/api/zoom?to=' + next, '撮影の間は、拡大できません');
 };
 // ===== 向きの調査用の表示（電池残量を押すと出る） =====
-let cameraHeld = '';
+let cameraHeld = '', cameraTilt = '';
 $('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; drawProbe(); };
 function drawProbe() {
   if ($('probe').hidden) return;
   const server = state ? state.version : '?', page = '__VERSION__';
   $('probe').textContent = `版 ${page}${server === page ? '' : ' ≠ 本体 ' + server}  ${HOLDS[hold]}${spin ? '（全体を回転' + (flip ? '・上下' : '') + '）' : ''}`
-    + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}`
+    + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}  前後 ${cameraTilt || 'なし'}`
     + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）${saving() ? '  映像を節約中' : ''}`;
 }
 function changeSpin(whole) {
@@ -2089,7 +2143,7 @@ $('flipBtn').onclick = () => {
   try { localStorage.setItem('remoteFlip', flip ? '1' : '0'); } catch {}
   document.body.classList.toggle('flip', flip);
 };
-addEventListener('resize', drawTurn);
+addEventListener('resize', () => { drawTurn(); drawLevel(); });
 drawHold();
 drawTurn();
 
@@ -2168,12 +2222,14 @@ async function watchLive() {
         cameraTurn = +res.headers.get('X-Turn');
         cameraAngle = res.headers.get('X-Angle') ? +res.headers.get('X-Angle') : null;
         cameraHeld = res.headers.get('X-Held');
+        cameraTilt = res.headers.get('X-Tilt');
         drawTurn();
         drawProbe();
         live.getContext('2d').drawImage(image, 0, 0);
         readView(res.headers.get('X-View'));
         drawFrame();
         live.hidden = false;
+        drawLevel();
       } catch {}                            // 壊れた1コマは飛ばし、前の絵を残す
       URL.revokeObjectURL(url);
     } catch { await wait(500); }
@@ -2524,7 +2580,7 @@ class Handler(BaseHTTPRequestHandler):
                 frame, number, turn, angle = shared.frame, shared.frame_id, shared.turn, shared.angle
             if fresh:
                 self._send(frame, "image/jpeg", headers=[("X-Frame", str(number)), ("X-Turn", str(turn)), ("X-Held", str(shared.held)),
-                                                         ("X-View", shared.view),
+                                                         ("X-View", shared.view), ("X-Tilt", shared.tilt),
                                                          ("X-Angle", "" if angle is None else f"{angle:.1f}")])
             else:
                 self.send_response(204)
