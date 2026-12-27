@@ -1019,24 +1019,34 @@ def work(camera: RemoteCamera):
             pass
 
 
+REPLY_SECONDS = (3, 6, 10)      # つなぐ時に返事を待つ秒数。返事の遅いカメラでもつながるように、失敗するたびに延ばす
+
+
 def camera_loop(ip, guid: bytes):
     """切れてもつなぎ直し続ける。"""
-    searching = time.monotonic()
+    searching, failed = time.monotonic(), 0
     while not stop.is_set():
         camera = None
         pause = 2
         shared.set(connected=False, message="カメラを探しています"
-                   if time.monotonic() - searching < 30 else
+                   if time.monotonic() - searching < 15 else
                    "カメラが見つかりません。カメラで「PCと接続」を始めてください")
         try:
+            began = time.monotonic()
             sock = try_connect([ip] if ip else candidates())
             if sock is None:
-                pause = 1
+                # 返事を待った時はすぐ探し直す。Wi-Fiが無くてすぐ終わる時だけ、空回りしないように休む
+                stop.wait(max(0, began + 0.3 - time.monotonic()))
                 continue
+            usual = sock.gettimeout()
+            sock.settimeout(REPLY_SECONDS[min(failed, len(REPLY_SECONDS) - 1)])
+            failed, pause = failed + 1, 0.5
             camera = RemoteCamera(sock, guid)
             code, _ = camera.call(OPEN_SESSION, 1)
             if code not in (OK, 0x201E):
                 raise ConnectionError(code_text(code))
+            sock.settimeout(usual)
+            failed, pause = 0, 2
             shared.set(connected=True, message="カメラとつながりました")
             work(camera)
         except InitRefused as err:
