@@ -12,7 +12,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      残り10秒からの動きは、絞りが閉じる・光のふちが減る、の2つから選ぶ（全部の画面に出る）
   6. 撮られる人のための、映像の左右反転。カメラを傾けると映像も一緒に傾き、縦に構えると縦になる
      （端末ごとに「横のまま」「縦のまま」「固定」も選べる。「縦のまま」は、縦画面いっぱいに横の映像を出し、
-     ボタンや文字も回す。端末を横に持って見る。上側が左か右かは「上下」で替える。
+     ボタンや文字も回す。端末を横に持って見る。上側が左か右かは、iPhoneでは
+     持ち方に合わせて自動で替わる。傾きを読めない端末では「上下」で替える。
      「固定」は、カメラをどう傾けても映像の枠を動かさず、いつも画面いっぱいに出す。縦画面での上下は、カメラの構え方に合わせて自動で替わる）
   7. 同じ構図で撮るために、前の写真を映像へ薄く重ねる
   8. 好きな写真に★を付け、★の写真だけを見返す（どの画面で付けても全部の画面に出る）
@@ -1073,7 +1074,7 @@ PAGE = """<!DOCTYPE html>
   /* 縦のまま。画面全体を横長の箱にして、時計回りに回す。小さい画面（dialog）は箱の外に出るので、別に回す */
   .spin #ui { position:fixed; left:0; top:0; width:100dvh; height:100dvw; transform-origin:0 0; transform:translateX(100dvw) rotate(90deg); }
   .spin.flip #ui { transform:translateY(100dvh) rotate(-90deg); }
-  body:not(.spin) #flipBtn { display:none; }
+  body:not(.spin) #flipBtn, .knows #flipBtn { display:none; }     /* knows: 端末の傾きを読めている */
   .mirror #live, .mirror #ghost { transform:scaleX(-1) var(--turn,scale(1)); }
   #level { position:fixed; inset:0; width:100%; height:100%; z-index:1; pointer-events:none; stroke-linecap:round; }
   #level path { fill:none; stroke:var(--ink); stroke-width:3; }
@@ -2165,26 +2166,32 @@ $('zoomBtn').onclick = () => {
 };
 // ===== 向きの調査用の表示（電池残量を押すと出る） =====
 let cameraHeld = '', cameraThird = '';
-$('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; askMotion(); drawProbe(); };
-// この端末の傾きを読めるかの調査。読めれば「縦のまま」の上下を、持ち方に合わせて自動で替えられる
+$('battery').onclick = () => { $('probe').hidden = !$('probe').hidden; askMotion(true); drawProbe(); };
+// 端末の傾き。「縦のまま」の上下を、持ち方に合わせて自動で替える。読めない端末では「上下」のボタンを使う
+// iPhoneでは、押した時にだけ許可を聞ける。許可が済んでいれば、開いた時にそのまま読める
 let motionState = 'まだ', motionCount = 0, motionText = '', motionDrawn = 0;
-async function askMotion() {
+async function askMotion(touched) {
   if (motionState !== 'まだ') return;
-  if (!window.DeviceMotionEvent) { motionState = 'この画面では使えない'; return; }
+  if (!window.DeviceMotionEvent || !DeviceMotionEvent.requestPermission || !isSecureContext) { motionState = 'この画面では使えない'; return; }
   motionState = '確認中';
-  addEventListener('devicemotion', e => {
-    const g = e.accelerationIncludingGravity;
-    motionCount++;
-    motionText = g && g.x !== null ? `  左右 ${g.x.toFixed(1)}  上下 ${g.y.toFixed(1)}  奥 ${g.z.toFixed(1)}` : '  値が空';
-    if (performance.now() - motionDrawn < 200) return;
-    motionDrawn = performance.now();
-    drawProbe();
-  });
-  // iPhoneでは、押した時にだけ許可を聞ける
-  try { motionState = DeviceMotionEvent.requestPermission ? await DeviceMotionEvent.requestPermission() : '許可は不要'; }
-  catch (e) { motionState = '断られた ' + e.name + ' ' + e.message; }
+  try { motionState = await DeviceMotionEvent.requestPermission(); }
+  catch (e) { motionState = touched ? '断られた ' + e.name + ' ' + e.message : 'まだ'; }
+  if (motionState === 'granted') addEventListener('devicemotion', readMotion);
   drawProbe();
 }
+function readMotion(e) {
+  const g = e.accelerationIncludingGravity;
+  if (!g || g.x === null) return;
+  motionCount++;
+  motionText = `  左右 ${g.x.toFixed(1)}  上下 ${g.y.toFixed(1)}  奥 ${g.z.toFixed(1)}`;
+  document.body.classList.add('knows');
+  // 上側を左に倒すと左右が-9.8、右に倒すと+9.8になる。縦に持つ間と平らに置く間は、前の向きのまま
+  if (spin && Math.abs(g.x) > 5 && Math.abs(g.x) > Math.abs(g.y) && g.x > 0 !== flip) setFlip(g.x > 0);
+  if (performance.now() - motionDrawn < 200) return;
+  motionDrawn = performance.now();
+  drawProbe();
+}
+document.addEventListener('click', () => { if (hold === 'tall') askMotion(true); });
 function drawProbe() {
   if ($('probe').hidden) return;
   const server = state ? state.version : '?', page = '__VERSION__';
@@ -2211,14 +2218,16 @@ $('turnBtn').onclick = () => {
   drawTurn(true);
   drawLevel();
 };
-$('flipBtn').onclick = () => {
-  flip = !flip;
+function setFlip(on) {
+  flip = on;
   try { localStorage.setItem('remoteFlip', flip ? '1' : '0'); } catch {}
   document.body.classList.toggle('flip', flip);
-};
+}
+$('flipBtn').onclick = () => setFlip(!flip);
 addEventListener('resize', () => { drawTurn(true); drawLevel(); });
 drawHold();
 drawTurn();
+if (hold === 'tall') askMotion(false);
 
 // ===== 前の写真を映像に重ねる =====
 // 重ねた写真は、次を撮っても替えない（同じ1枚に合わせ続けるため）
