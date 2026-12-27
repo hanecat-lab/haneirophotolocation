@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<title>写真中継</title>
+<style>
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:#000; color:#fff; overflow:hidden;
+    font:16px/1.6 system-ui,-apple-system,"Hiragino Sans",sans-serif; }
+  [hidden] { display:none !important; }
+  #photo { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; }
+  #wait { position:fixed; inset:0; display:grid; place-content:center; padding:24px; text-align:center;
+    white-space:pre-line; font-size:clamp(18px,2.6vw,32px); color:#cfd3da; }
+  #info, #warn, #full { position:fixed; background:rgba(0,0,0,.62); border-radius:10px; padding:6px 14px; }
+  #info { left:max(14px,env(safe-area-inset-left)); bottom:max(14px,env(safe-area-inset-bottom));
+    font-size:clamp(14px,1.6vw,22px); font-variant-numeric:tabular-nums; }
+  #warn { top:max(14px,env(safe-area-inset-top)); left:50%; transform:translateX(-50%); width:max-content;
+    max-width:calc(100% - 28px); background:#ffd84d; color:#221a00; font-weight:700; font-size:clamp(15px,1.8vw,24px); }
+  #full { right:max(14px,env(safe-area-inset-right)); bottom:max(14px,env(safe-area-inset-bottom));
+    min-height:44px; border:1px solid rgba(255,255,255,.5); color:#fff; font:inherit; cursor:pointer; }
+  body.still { cursor:none; }
+  body.still #full { visibility:hidden; }
+</style>
+</head>
+<body>
+<img id="photo" alt="撮った写真" hidden>
+<div id="wait" role="status">つないでいます</div>
+<div id="info" hidden></div>
+<div id="warn" role="status" hidden></div>
+<button id="full" type="button" hidden>全画面にする</button>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const api = '/api/' + location.pathname.split('/')[2];
+const LOST_MS = 45000;          // iPhoneは15秒ごとに知らせてくる。3回続けて来なければ、切れたとみなす
+let socket = null, heardAt = 0, tries = 0, retry = 0;
+let state = null, stateAt = 0;  // 最後に届いた知らせと、届いた時刻
+let shown = null, loading = null, shownUrl = '', photoRetry = 0;
+
+// ===== 知らせを受け取る =====
+function join() {
+  clearTimeout(retry);
+  const mine = socket = new WebSocket(location.origin.replace(/^http/, 'ws') + api + '/watch');
+  heardAt = Date.now();
+  mine.onmessage = (event) => {
+    if (mine !== socket) return;
+    heardAt = Date.now();
+    tries = 0;
+    if (event.data === 'pong') return;
+    state = JSON.parse(event.data);
+    stateAt = Date.now();
+    update();
+  };
+  mine.onclose = () => { if (mine === socket) later(); };
+}
+function later() {
+  const old = socket;
+  socket = null;
+  if (old) old.close();
+  clearTimeout(retry);
+  retry = setTimeout(join, Math.min(15000, 1000 * 2 ** tries++));
+  draw();
+}
+setInterval(() => {
+  if (socket && Date.now() - heardAt > 50000) later();                 // 切れたと知らされずに黙った時
+  else if (socket && socket.readyState === 1) socket.send('ping');
+}, 20000);
+setInterval(draw, 1000);
+addEventListener('online', () => { tries = 0; if (!socket) join(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  stayOn();
+  tries = 0;
+  if (!socket) join();
+  else if (socket.readyState === 1) socket.send('ping');
+});
+
+// ===== 写真を出す。次の写真がそろうまでは、前の写真を出しておく =====
+function update() {
+  clearTimeout(photoRetry);
+  if (!state.photo) {
+    shown = loading = null;
+    $('photo').removeAttribute('src');
+    URL.revokeObjectURL(shownUrl);
+    shownUrl = '';
+  } else if (state.photo.id !== shown?.id && state.photo.id !== loading) {
+    load(state.photo);
+  }
+  draw();
+}
+async function load(photo) {
+  loading = photo.id;
+  let url = '';
+  try {
+    const answer = await fetch(api + '/photo/' + photo.id);
+    if (!answer.ok) throw new Error(answer.status);
+    url = URL.createObjectURL(await answer.blob());
+    const ready = new Image();
+    ready.src = url;
+    await ready.decode();
+  } catch {
+    URL.revokeObjectURL(url);
+    if (loading !== photo.id) return;
+    loading = null;
+    photoRetry = setTimeout(update, 3000);
+    return;
+  }
+  if (loading !== photo.id) return URL.revokeObjectURL(url);           // 待つ間に、次の写真へ進んだ
+  loading = null;
+  $('photo').src = url;
+  URL.revokeObjectURL(shownUrl);
+  shownUrl = url;
+  shown = photo;
+  draw();
+}
+
+// ===== 文字 =====
+function draw() {
+  const lost = !socket || socket.readyState !== 1;
+  const quiet = state && state.ago !== null && state.ago + Date.now() - stateAt > LOST_MS;
+  $('photo').hidden = !shown;
+  $('wait').hidden = !!shown;
+  $('wait').textContent = !state ? 'つないでいます'
+    : state.ended ? '写真中継は終わりました\n写真は消しました'
+    : state.photo ? '写真を受け取っています' : '写真を待っています\n撮ると、ここに大きく出ます';
+  $('info').hidden = !shown;
+  if (shown) $('info').textContent = new Date(shown.at).toLocaleTimeString('ja-JP') + ' 撮影'
+    + (state.left > 0 ? '　残り' + state.left + '回' : '');
+  const warn = lost && state ? 'この画面がネットから切れています。つなぎ直しています'
+    : quiet && !state.ended ? 'iPhoneとの接続が切れています' : '';
+  $('warn').hidden = !warn;
+  if ($('warn').textContent !== warn) $('warn').textContent = warn;
+}
+
+// ===== 画面を消さない・全画面 =====
+async function stayOn() {
+  try { await navigator.wakeLock.request('screen'); } catch { /* 使えない機器では、そのまま */ }
+}
+let stillTimer = 0;
+function moved() {
+  document.body.classList.remove('still');
+  clearTimeout(stillTimer);
+  stillTimer = setTimeout(() => document.body.classList.add('still'), 3000);
+}
+for (const kind of ['pointermove', 'pointerdown', 'keydown']) addEventListener(kind, moved);
+$('full').hidden = !document.fullscreenEnabled;
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+document.addEventListener('fullscreenchange', () => {
+  $('full').textContent = document.fullscreenElement ? '全画面をやめる' : '全画面にする';
+});
+stayOn();
+moved();
+join();
+</script>
+</body>
+</html>

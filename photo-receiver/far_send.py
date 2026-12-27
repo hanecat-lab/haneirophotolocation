@@ -1,0 +1,308 @@
+"""
+撮った写真を、離れた場所の画面で見られるように、ネットの置き場へ送る。camera_remote.py が使う部品。
+
+置き場は far-view/ の中身を Cloudflare に登録したもの。そのアドレスを1行だけ書いた far_view.txt を
+同じ場所に置くと、リモコンに「遠くへ送る」が出る。far_view.txt がなければ何も変わらない。
+
+送るための鍵と、見る人に渡すアドレスは、最初に使うときにここで作り、far_view_state.json に残す。
+このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
+"""
+
+import http.client
+import json
+import secrets
+import ssl
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+HERE = Path(__file__).resolve().parent
+ADDRESS_FILE = HERE / "far_view.txt"
+STATE_FILE = HERE / "far_view_state.json"
+TIMEOUT = 20
+BEAT_SECONDS = 15           # つながっていることを、これだけの間隔で知らせる（見る側は45秒で「切れた」と出す）
+RETRY_SECONDS = (1, 2, 4, 8, 15)
+RESUME_SECONDS = 3600       # 送っている途中で落ちても、この間に起動し直せば続きから送る
+
+
+class Denied(Exception):
+    """置き場が、鍵や中身を理由に断った。送り直しても変わらない。"""
+
+
+class FarSender:
+    """photos() は新しい順の (番号, 中身)。番号は撮った時刻（ミリ秒）。left() は (残りの回数, 全部の回数)。"""
+
+    def __init__(self, address: str, photos, left, stop: threading.Event):
+        self.address, self.photos, self.left, self.stop = address, photos, left, stop
+        self.url = urlsplit(address)
+        self.link = None
+        self.wake = threading.Event()
+        self.lock = threading.Lock()
+        self.done = set()       # 送ったか、送らないと決めた写真の番号
+        self.sent = 0
+        self.fails = 0          # 続けて失敗した回数
+        self.denied = False
+        self.beat_at, self.beat_left, self.saved_at = 0.0, None, 0.0
+        try:
+            self.state = json.loads(STATE_FILE.read_text("utf-8"))
+            self.key, self.room = str(self.state["key"]), str(self.state["room"])
+        except (OSError, ValueError, KeyError, TypeError):
+            self.state = {}
+            self.key, self.room = secrets.token_urlsafe(32), secrets.token_urlsafe(18)
+        self.on = bool(self.state.get("on"))
+        self.ending = bool(self.state.get("ending"))
+        if self.on and not 0 <= time.time() - self.state.get("seen", 0) < RESUME_SECONDS:
+            self.on, self.ending = False, True      # 前の撮影の続きではないので、残っている写真を消す
+
+    @classmethod
+    def load(cls, photos, left, stop):
+        try:
+            address = ADDRESS_FILE.read_text("utf-8").strip().rstrip("/")
+        except (OSError, ValueError):
+            return None
+        return cls(address, photos, left, stop) if urlsplit(address).netloc else None
+
+    def save(self):
+        self.saved_at = time.monotonic()
+        STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "on": self.on,
+                                          "ending": self.ending, "seen": time.time()}), "utf-8")
+
+    # ---- ブラウザから ----
+    def start(self) -> bool:
+        with self.lock:
+            if self.on or self.ending:
+                return self.on
+            self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
+            self.sent, self.fails, self.denied, self.beat_left = 0, 0, False, None
+            self.on = True
+            self.save()
+        self.wake.set()
+        return True
+
+    def finish(self) -> bool:
+        with self.lock:
+            if self.on:
+                self.on, self.ending, self.fails = False, True, 0
+                self.save()
+        self.wake.set()
+        return True
+
+    def renew(self) -> bool:
+        """見る人に渡すアドレスを作り直す。前のアドレスでは見られなくなる。"""
+        with self.lock:
+            if self.on or self.ending:
+                return False
+            self.room = secrets.token_urlsafe(18)
+            self.save()
+        return True
+
+    def waiting(self) -> list:
+        return [photo for photo in self.photos() if photo[0] not in self.done]
+
+    def brief(self) -> dict:
+        """いつも画面に出す分。"""
+        return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1,
+                "waiting": len(self.waiting()) if self.on else 0}
+
+    def info(self) -> dict:
+        """「遠くへ送る」を開いたときに出す分。"""
+        waiting = len(self.waiting()) if self.on else 0
+        if self.denied:
+            note = "置き場に断られました。鍵が合っていないようです"
+        elif self.ending:
+            note = ("まだ消せていません。電波が戻ったら消します（消せなくても24時間で消えます）" if self.fails > 1
+                    else "ネットの写真を消しています")
+        elif not self.on:
+            note = ""
+        elif self.fails > 1:
+            note = f"送れていません（まだの写真 {waiting}枚）。電波が戻ったら送ります"
+        elif waiting:
+            note = f"送っています（あと{waiting}枚）"
+        else:
+            note = f"{self.sent}枚送りました" if self.sent else "つながっています。撮ると送ります" if self.beat_left else "置き場につないでいます"
+        page = f"{self.address}/v/{self.room}"
+        return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else ""}
+
+    # ---- 送る ----
+    def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json"):
+        """1回分のやり取り。しばらく使わない間に切れた接続なら、つなぎ直して1度だけやり直す。"""
+        while True:
+            fresh = self.link is None
+            try:
+                if fresh:
+                    self.link = (http.client.HTTPConnection(self.url.netloc, timeout=TIMEOUT)
+                                 if self.url.scheme == "http" else
+                                 http.client.HTTPSConnection(self.url.netloc, timeout=TIMEOUT,
+                                                             context=ssl.create_default_context()))
+                self.link.request(method, f"/api/{self.room}{path}", body,
+                                  {"Authorization": "Bearer " + self.key, "Content-Type": kind})
+                answer = self.link.getresponse()
+                answer.read()
+            except (OSError, http.client.HTTPException):
+                self.close()
+                if fresh:
+                    raise
+                continue
+            if answer.status in (403, 413, 415):
+                raise Denied(answer.status)
+            if answer.status != 200:
+                self.close()
+                raise ConnectionError(f"HTTP {answer.status}")
+            return
+
+    def close(self):
+        if self.link:
+            self.link.close()
+        self.link = None
+
+    def step(self):
+        """今やることを1つだけする。"""
+        if self.ending:
+            self.call("DELETE", "")
+            with self.lock:
+                self.ending = False
+                self.save()
+            self.close()
+            print("遠くへ送るのを終え、ネットの写真を消しました", flush=True)
+            return
+        waiting, left = self.waiting(), tuple(self.left())
+        if waiting:
+            number, data = waiting[0]       # たまっているときは、新しい写真から見せる
+            began = time.monotonic()
+            try:
+                self.call("PUT", f"/photo/{number}?at={number}", data, "image/jpeg")
+            except Denied as err:
+                if err.args[0] == 403:
+                    raise
+                print(f"この写真は送れません（{len(data) / 1024:.0f}KB）", flush=True)
+            else:
+                self.sent += 1
+                print(f"遠くへ送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
+            self.done.add(number)
+            self.beat_at = time.monotonic()
+        elif left != self.beat_left or time.monotonic() - self.beat_at > BEAT_SECONDS:
+            self.call("POST", "/beat", json.dumps({"left": left[0], "total": left[1]}).encode())
+            self.beat_at, self.beat_left = time.monotonic(), left
+            if time.monotonic() - self.saved_at > 60:
+                with self.lock:
+                    if self.on:
+                        self.save()
+
+    def run(self):
+        if self.on:
+            self.done = {number for number, _ in self.photos()}
+        while not self.stop.is_set():
+            if not (self.on or self.ending) or self.denied:
+                self.wake.wait(1)
+                self.wake.clear()
+                continue
+            try:
+                self.step()
+                self.fails = 0
+                pause = 0.3
+            except Denied:
+                self.denied = True
+                with self.lock:
+                    self.on = self.ending = False
+                    self.save()
+                continue
+            except (OSError, http.client.HTTPException) as err:
+                self.fails += 1
+                if self.fails == 2:
+                    print(f"遠くへ送れません（{type(err).__name__}）。続けて試します", flush=True)
+                pause = RETRY_SECONDS[min(self.fails, len(RETRY_SECONDS)) - 1]
+            self.wake.wait(pause)
+            self.wake.clear()
+        self.close()
+
+
+# ===== アドレスのQRコード（37×37、誤り訂正L。106文字まで） =====
+QR_SIZE, QR_DATA, QR_CHECK = 37, 108, 26
+
+
+def _check_bytes(data: bytes) -> bytes:
+    """誤り訂正の26バイト（リード・ソロモン符号）。"""
+    power, x = [], 1
+    for _ in range(255):
+        power.append(x)
+        x = x << 1 ^ (0x11D if x & 0x80 else 0)
+    log = {value: i for i, value in enumerate(power)}
+
+    def times(a, b):
+        return power[(log[a] + log[b]) % 255] if a and b else 0
+
+    poly = [1]
+    for i in range(QR_CHECK):
+        poly = [a ^ times(b, power[i]) for a, b in zip(poly + [0], [0] + poly)]
+    rest = list(data) + [0] * QR_CHECK
+    for i in range(len(data)):
+        first = rest[i]
+        for j, value in enumerate(poly):
+            rest[i + j] ^= times(value, first)
+    return bytes(rest[-QR_CHECK:])
+
+
+def qr_rows(text: str) -> list:
+    """黒を1とした、37行37列。"""
+    raw = text.encode()
+    if len(raw) > 106:
+        raise ValueError("長すぎます")
+    bits = f"0100{len(raw):08b}" + "".join(f"{b:08b}" for b in raw) + "0000"
+    data = int(bits, 2).to_bytes(len(bits) // 8, "big")
+    data += bytes((0xEC, 0x11) * QR_DATA)[:QR_DATA - len(data)]
+    stream = "".join(f"{b:08b}" for b in data + _check_bytes(data)) + "0" * 7
+    n = QR_SIZE
+    grid = [[None] * n for _ in range(n)]
+
+    def put(row, column, value):
+        if 0 <= row < n and 0 <= column < n:
+            grid[row][column] = int(value)
+
+    for top, start in ((0, 0), (0, n - 7), (n - 7, 0)):       # 3つの角の目印と、まわりの白
+        for r in range(-1, 8):
+            for c in range(-1, 8):
+                ring = max(abs(r - 3), abs(c - 3))
+                put(top + r, start + c, ring in (0, 1, 3))
+    for i in range(8, n - 8):
+        grid[6][i] = grid[i][6] = 1 - i % 2
+    for r in range(-2, 3):
+        for c in range(-2, 3):
+            put(30 + r, 30 + c, max(abs(r), abs(c)) != 1)
+    mask_info = 0b01 << 3       # 誤り訂正L、模様0
+    rest = mask_info << 10
+    for i in range(14, 9, -1):
+        if rest >> i & 1:
+            rest ^= 0b10100110111 << i - 10
+    info = (mask_info << 10 | rest) ^ 0b101010000010010
+    for i in range(15):
+        bit = info >> i & 1
+        row = i if i < 6 else i + 1 if i < 8 else n - 15 + i
+        put(row, 8, bit)
+        column = n - 1 - i if i < 8 else 7 if i == 8 else 14 - i
+        put(8, column, bit)
+    grid[n - 8][8] = 1
+    at, up = 0, True
+    for right in (*range(n - 1, 6, -2), 5, 3, 1):
+        for row in range(n - 1, -1, -1) if up else range(n):
+            for column in (right, right - 1):
+                if grid[row][column] is None:
+                    grid[row][column] = int(stream[at]) ^ ((row + column) % 2 == 0)
+                    at += 1
+        up = not up
+    return grid
+
+
+def qr_path(text: str) -> str:
+    """45×45の枠に置く、SVGの線。黒い所を横につなげる。"""
+    parts = []
+    for y, row in enumerate(qr_rows(text)):
+        x = 0
+        while x < QR_SIZE:
+            width = 0
+            while x + width < QR_SIZE and row[x + width]:
+                width += 1
+            if width:
+                parts.append(f"M{x + 4} {y + 4}h{width}v1h-{width}z")
+            x += width + 1
+    return "".join(parts)

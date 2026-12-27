@@ -1,0 +1,199 @@
+// カメラリモコンが送った写真を短い間だけ預かり、離れた場所の画面へすぐに出す。
+//
+// 送る側（iPhone。鍵が要る）
+//   PUT    /api/<部屋>/photo/<番号>?at=<撮った時刻ms>   写真（JPEG）を1枚置く
+//   POST   /api/<部屋>/beat   {"left": 残り, "total": 全部}   つながっている知らせ
+//   DELETE /api/<部屋>        終わり。写真を全部消す
+// 見る側（アドレスを知っている人）
+//   GET    /v/<部屋>                   見る専用のページ
+//   GET    /api/<部屋>/watch           新しい写真の知らせ（WebSocket）
+//   GET    /api/<部屋>/photo/<番号>    写真
+//
+// 部屋の名前は、iPhoneが作る長いでたらめな文字。鍵は、最初に使った鍵だけを以後も受け付ける。
+import { DurableObject } from "cloudflare:workers";
+import PAGE from "./page.html";
+
+const KEEP_PHOTOS = 20;
+const KEEP_MS = 24 * 60 * 60 * 1000;
+const MAX_BYTES = 8 * 1024 * 1024;      // 写真1枚の上限
+const PIECE = 1024 * 1024;              // 1件に入れられる大きさに限りがあるので、分けてしまう
+const MAX_VIEWERS = 30;
+
+const SAFE = {
+  "Cache-Control": "no-store",          // 終わったあと、見た人の機器に写真を残させない
+  "X-Robots-Tag": "noindex, nofollow",
+  "Referrer-Policy": "no-referrer",
+  "X-Content-Type-Options": "nosniff",
+};
+const PAGE_HEADERS = {
+  ...SAFE,
+  "Content-Type": "text/html; charset=utf-8",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    + "img-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+const text = (body, status = 200) => new Response(body, { status, headers: SAFE });
+
+async function digest(value) {
+  const sum = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return [...new Uint8Array(sum)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function fromOwner(request, env) {
+  const key = (request.headers.get("Authorization") || "").replace(/^Bearer /, "");
+  if (key.length < 32) return false;
+  return env.ROOM.getByName("owner:" + env.OWNER).isOwner(await digest(key));
+}
+
+export default {
+  async fetch(request, env) {
+    const { pathname, searchParams } = new URL(request.url);
+    const found = pathname.match(/^\/(v|api)\/([A-Za-z0-9_-]{20,64})(?:\/(watch|beat|photo)(?:\/(\d{1,16}))?)?$/);
+    if (!found) return text("not found", 404);
+    const [, kind, name, what, id] = found;
+    const { method } = request;
+    if (kind === "v") return what || method !== "GET" ? text("not found", 404) : new Response(PAGE, { headers: PAGE_HEADERS });
+
+    const room = env.ROOM.getByName("room:" + name);
+    if (method === "GET" && what === "watch") {
+      // ほかのサイトのページからは、つながせない
+      const origin = request.headers.get("Origin");
+      if (origin && origin !== new URL(request.url).origin) return text("not allowed", 403);
+      return request.headers.get("Upgrade") === "websocket" ? room.fetch(request) : text("websocket only", 426);
+    }
+    if (method === "GET" && what === "photo" && id) {
+      const photo = await room.photo(Number(id));
+      return photo ? new Response(photo, { headers: { ...SAFE, "Content-Type": "image/jpeg" } }) : text("not found", 404);
+    }
+
+    if (!["PUT", "POST", "DELETE"].includes(method)) return text("not found", 404);
+    if (!(await fromOwner(request, env))) return text("not allowed", 403);
+    if (method === "PUT" && what === "photo" && id) {
+      if (Number(request.headers.get("Content-Length") || 0) > MAX_BYTES) return text("too large", 413);
+      const data = await request.arrayBuffer();
+      const head = new Uint8Array(data, 0, Math.min(3, data.byteLength));
+      if (data.byteLength > MAX_BYTES) return text("too large", 413);
+      if (head[0] !== 0xff || head[1] !== 0xd8 || head[2] !== 0xff) return text("jpeg only", 415);
+      await room.addPhoto(Number(id), Number(searchParams.get("at")) || Date.now(), data);
+      return text("ok");
+    }
+    if (method === "POST" && what === "beat") {
+      const beat = await request.json().catch(() => ({}));
+      await room.beat(Number(beat?.left) || 0, Number(beat?.total) || 0);
+      return text("ok");
+    }
+    if (method === "DELETE" && !what) {
+      await room.end();
+      return text("ok");
+    }
+    return text("not found", 404);
+  },
+};
+
+export class Room extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.store = ctx.storage;
+    // 見る側の生存確認には、ここを起こさずに答える
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+
+  // ---- 鍵の控え（部屋とは別の1件だけで使う） ----
+  async isOwner(hash) {
+    const known = await this.store.get("owner");
+    if (known === undefined) await this.store.put("owner", hash);
+    return known === undefined || known === hash;
+  }
+
+  // ---- 部屋 ----
+  async info() {
+    return (await this.store.get("info")) || { photos: [], left: 0, total: 0, seen: 0 };
+  }
+
+  async save(info) {
+    await this.store.put("info", info);
+    if ((await this.store.getAlarm()) === null) await this.store.setAlarm(Date.now() + KEEP_MS);
+  }
+
+  names(photo) {
+    return Array.from({ length: photo.pieces }, (_, i) => `photo:${photo.id}:${i}`);
+  }
+
+  async addPhoto(id, at, data) {
+    const info = await this.info();
+    const photo = { id, at, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE) };
+    const pieces = Object.fromEntries(this.names(photo).map((name, i) => [name, data.slice(i * PIECE, (i + 1) * PIECE)]));
+    // 同じ番号は置き換える。遅れて届いても、撮った順（番号順）に並べる
+    const all = [...info.photos.filter((p) => p.id !== id), photo].sort((a, b) => a.id - b.id);
+    const gone = all.splice(0, Math.max(0, all.length - KEEP_PHOTOS));
+    await this.store.put(pieces);
+    await this.remove(gone);
+    await this.save({ ...info, photos: all, seen: Date.now() });
+    await this.tell();
+  }
+
+  async photo(id) {
+    const photo = (await this.info()).photos.find((p) => p.id === id);
+    if (!photo) return null;
+    const pieces = await this.store.get(this.names(photo));
+    return new Blob(this.names(photo).map((name) => pieces.get(name))).arrayBuffer();
+  }
+
+  async remove(photos) {
+    const names = photos.flatMap((p) => this.names(p));
+    for (let i = 0; i < names.length; i += 128) await this.store.delete(names.slice(i, i + 128));   // 一度に128件まで
+  }
+
+  async beat(left, total) {
+    await this.save({ ...(await this.info()), left, total, seen: Date.now() });
+    await this.tell();
+  }
+
+  async end() {
+    await this.store.deleteAlarm();
+    await this.store.deleteAll();
+    await this.tell(true);
+  }
+
+  async alarm() {
+    const now = Date.now();
+    const info = await this.info();
+    const old = info.photos.filter((p) => p.put + KEEP_MS <= now);
+    const photos = info.photos.filter((p) => p.put + KEEP_MS > now);
+    if (!photos.length && info.seen + KEEP_MS <= now) return this.end();
+    await this.remove(old);
+    await this.store.put("info", { ...info, photos });
+    await this.store.setAlarm(Math.min(info.seen, ...photos.map((p) => p.put)) + KEEP_MS);
+    await this.tell();
+  }
+
+  // ---- 見る側への知らせ ----
+  async state(ended = false) {
+    const { photos, left, total, seen } = await this.info();
+    const last = photos.at(-1);
+    return JSON.stringify({
+      photo: last ? { id: last.id, at: last.at } : null, left, total, ended,
+      ago: seen ? Date.now() - seen : null,      // iPhoneから最後に届いてからの長さ
+    });
+  }
+
+  async tell(ended = false) {
+    const state = await this.state(ended);
+    for (const viewer of this.ctx.getWebSockets()) {
+      try { viewer.send(state); } catch { /* もう閉じている */ }
+    }
+  }
+
+  async fetch() {
+    if (this.ctx.getWebSockets().length >= MAX_VIEWERS) return text("full", 429);
+    const [client, server] = Object.values(new WebSocketPair());
+    this.ctx.acceptWebSocket(server);
+    server.send(await this.state());
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  webSocketMessage() {}
+
+  webSocketClose(viewer) {
+    try { viewer.close(); } catch { /* もう閉じている */ }
+  }
+}

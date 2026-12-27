@@ -36,6 +36,8 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      この画面のシャッターやタイマーを使う間だけ、映像が動く。起動し直すと切に戻る
  17. 「水平」を押すと、カメラの左右の傾きを、映像の中の線と数字で出す（1度未満で緑になる。/view だけ。端末ごとに覚える）
      横に構えているときは、前後の傾きも右の縦の目盛りに出す（縦に構えると、カメラが前後の傾きを送ってこない）
+ 18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
+     同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -81,6 +83,10 @@ from camera_check import (
     read_packet, send_packet, try_connect, wait_ready)
 from photo_receiver import (
     JUST_STARTED_SECONDS, ListenerBroken, ViewerServer, started_at)
+try:
+    from far_send import FarSender
+except ImportError:         # 離れた場所へ送らないなら、なくてよい
+    FarSender = None
 
 HTTP_PORT = 8765
 VERSION = hashlib.sha1(Path(__file__).read_bytes()).hexdigest()[:4]      # 今動いている版の見分け（中身が変われば変わる）
@@ -230,6 +236,7 @@ class Shared:
 
 
 shared = Shared()
+far = FarSender and FarSender.load(lambda: shared.photos, lambda: (shared.left, shared.total), stop)
 
 
 class TestLog:
@@ -1106,7 +1113,7 @@ PAGE = """<!DOCTYPE html>
   /* カメラとの接続が切れたとき（off）。止まった古い映像を、今の映像と見間違えないように暗くする。ask: つなぎ直しの案内を出している */
   .off #live { opacity:.18; }
   .off #level, .off #ghost, .off #rest, .off.only #live, body:not(.ask) #again, .showing:not(.only) #again, .comparing #again { display:none; }
-  .ask:not(.showing) #tools, .ask:not(.showing) #testBtn, .ask:not(.showing) #restBtn, .ask:not(.showing) #photosBtn, .ask:not(.showing) .quiet, .ask.only .quiet { display:none; }
+  .ask:not(.showing) #tools, .ask:not(.showing) #testBtn, .ask:not(.showing) #restBtn, .ask:not(.showing) #photosBtn, .ask:not(.showing) #farBtn, .ask:not(.showing) .quiet, .ask.only .quiet { display:none; }
   #again { position:fixed; z-index:5; left:0; right:0; margin:0 auto; width:min(420px,calc(100% - 40px)); top:calc(50% - 40px); transform:translateY(-50%);
     max-height:calc(100% - 24px); overflow:auto; touch-action:pan-y; padding:20px 20px 8px; border-radius:22px; background:#1c1f24; }
   #again h2 { margin:0; font-size:20px; }
@@ -1162,23 +1169,29 @@ PAGE = """<!DOCTYPE html>
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
   #photosBtn { position:fixed; z-index:3; left:calc(270px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
     height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
+  #farBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(108px + env(safe-area-inset-top));
+    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
   #restBtn.none { color:rgba(255,255,255,.6); }
-  #photosBtn.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
+  #photosBtn.on, #farBtn.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
   .showing #testBtn, .comparing #testBtn, .watch #testBtn, .showing #restBtn, .comparing #restBtn, .watch #restBtn,
-  .only #restBtn, .only #zoomBtn, .showing:not(.only) #photosBtn, .comparing #photosBtn, .watch #photosBtn { display:none; }
-  #test { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
+  .only #restBtn, .only #zoomBtn, .showing:not(.only) #photosBtn, .comparing #photosBtn, .watch #photosBtn,
+  .showing:not(.only) #farBtn, .comparing #farBtn, .watch #farBtn { display:none; }
+  #test, #far { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
-  #test::backdrop { background:rgba(0,0,0,.5); }
-  #test h2 { margin:0 0 8px; font-size:16px; }
-  #test p { margin:0 0 8px; font-size:14px; }
+  #test::backdrop, #far::backdrop { background:rgba(0,0,0,.5); }
+  #test h2, #far h2 { margin:0 0 8px; font-size:16px; }
+  #test p, #far p { margin:0 0 8px; font-size:14px; }
   #test label, #test .ask p { display:block; margin:12px 0 6px; font-size:14px; font-weight:600; }
   #test select { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#3a3a3c; color:#fff; font:inherit; }
   #test .ask div { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
-  #test button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #test button, #far button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
+  #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
+  #far #farGo { background:#ffe11a; color:#201c00; }
   #test .ask button { margin:0; font-size:13px; }
   #test button.on { background:#ffe11a; color:#201c00; }
-  #test button:disabled { opacity:.4; }
+  #test button:disabled, #far button:disabled { opacity:.4; }
   #testText { display:block; width:100%; height:400px; max-height:55vh; padding:10px; border:0; border-radius:12px; background:#000; color:#fff;
     font:13px/1.5 system-ui,-apple-system,"Hiragino Sans",sans-serif; resize:none; -webkit-user-select:text; user-select:text; }
   #settings { position:fixed; z-index:3; left:50%; transform:translateX(-50%); display:flex; align-items:center; white-space:nowrap;
@@ -1275,10 +1288,10 @@ PAGE = """<!DOCTYPE html>
     #again { padding-bottom:20px; }
     .ask:not(.showing) #last { display:none; }      /* 案内に隠れて半端に見えるので、閉じるまで出さない */
 </style><style>
-  .spin #delays, .spin #test { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
+  .spin #delays, .spin #test, .spin #far { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
     left:calc(50dvw - min(320px,50dvh - 16px)); transform:rotate(90deg); }
   .spin #choose { width:100dvh; max-width:none; margin:0; inset:0 auto auto 0; transform-origin:0 0; transform:rotate(90deg) translateY(-100%); }
-  .spin.flip #delays, .spin.flip #test { transform:rotate(-90deg); }
+  .spin.flip #delays, .spin.flip #test, .spin.flip #far { transform:rotate(-90deg); }
   .spin.flip #choose { transform:translate(100dvw,100dvh) rotate(-90deg) translateY(-100%); }
 </style></head><body><div id="ui">
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
@@ -1326,6 +1339,12 @@ PAGE = """<!DOCTYPE html>
 <button id="testBtn" hidden></button>
 <button id="restBtn" hidden></button>
 <button id="photosBtn" aria-pressed="false" hidden>写真だけ</button>
+<button id="farBtn" aria-pressed="false" hidden></button>
+<dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
+<div id="farOn"><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
+<button id="farCopy">アドレスをコピー</button><button id="farStop">終える（ネットの写真を消す）</button></div>
+<div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
+<button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
 <div id="testForm"><p id="testNote"></p><label for="testIphone">今のiPhoneの電池残量</label><select id="testIphone"></select>
 <div id="testAsks"></div><button id="testGo"></button></div>
@@ -1387,6 +1406,12 @@ function draw() {
   document.body.classList.toggle('only', onlyShown);
   press('photosBtn', onlyShown);
   $('testBtn').hidden = $('restBtn').hidden = $('photosBtn').hidden = lost;
+  $('farBtn').hidden = lost || !state.far;
+  if (!lost && state.far) {
+    press('farBtn', state.far.on);
+    $('farBtn').textContent = state.far.ending ? '遠くの写真を消去中' : state.far.bad ? '遠くへ送れません' + (state.far.waiting ? '（' + state.far.waiting + '枚）' : '')
+      : state.far.on ? '遠くへ送信中' : '遠くへ送る';
+  }
   if (!lost) {
     $('restBtn').textContent = '自動停止 ' + (state.restAfter ? delayText(state.restAfter) : 'なし');
     $('restBtn').classList.toggle('none', !state.restAfter);
@@ -2082,7 +2107,7 @@ function drawLevel() {
   let end = button.x > viewW() / 2 ? button.x - viewW() / 2 - 8 : Infinity;
   const rise = -Math.sin(base * Math.PI / 180);
   if (Math.abs(rise) > .7) {
-    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'battery'] : ['settings', 'shoot', 'tools']).map(id => boxOf($(id)))
+    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'farBtn', 'battery'] : ['settings', 'shoot', 'tools']).map(id => boxOf($(id)))
       .filter(b => b.height && b.x + b.width > viewW() / 2 - PITCH_HALF + 20 && b.x < viewW() / 2 + PITCH_HALF + 24);       // 横にずれているボタンは避けなくてよい
     end = Math.min(...boxes.map(b => rise > 0 ? viewH() / 2 - b.y - b.height : b.y - viewH() / 2)) - 8;
   }
@@ -2640,6 +2665,54 @@ $('testCopy').onclick = async () => {
 };
 $('testNew').onclick = () => showTestForm(false);
 $('testEnd').onclick = () => $('test').close();
+// ===== 遠くへ送る =====
+let farTimer = 0;
+function drawFar(info) {
+  const on = info.on, busy = info.ending;
+  $('farOn').hidden = !on;
+  $('farOff').hidden = on;
+  $('farGo').disabled = $('farNew').disabled = busy;
+  $('farNote').textContent = info.note || '撮った写真をネットの置き場へ送り、離れた場所の画面に出します。アドレスを知っている人は、だれでも見られます。写真は「終える」を押すか、24時間たつと消えます。';
+  $('farCode').setAttribute('d', info.code);
+  $('farText').textContent = info.address;
+}
+async function askFar(act) {
+  clearTimeout(farTimer);
+  try {
+    const res = await fetch('/api/far' + (act ? '?act=' + act : ''), { method: act ? 'POST' : 'GET', cache: 'no-store',
+      headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) throw 0;
+    drawFar(await res.json());
+  } catch { $('farNote').textContent = 'iPhoneに届きませんでした'; }
+  clearTimeout(farTimer);
+  if ($('far').open) farTimer = setTimeout(askFar, 1000);       // 開いている間は、送れたかを追いかける
+}
+$('farBtn').onclick = () => {
+  $('farCopy').textContent = 'アドレスをコピー';
+  $('farNew').textContent = '新しいアドレスにする';
+  $('farOn').hidden = $('farOff').hidden = true;
+  $('farNote').textContent = '';
+  $('far').showModal();
+  askFar();
+};
+$('farGo').onclick = () => askFar('start');
+$('farStop').onclick = () => askFar('end');
+$('farNew').onclick = async () => {
+  await askFar('new');
+  $('farNew').textContent = '新しくしました（前のアドレスでは見られません）';
+};
+$('farCopy').onclick = async () => {
+  let ok = false;
+  try { await navigator.clipboard.writeText($('farText').textContent); ok = true; } catch {
+    getSelection().selectAllChildren($('farText'));     // httpの住所では、新しい方式のコピーが使えない
+    ok = document.execCommand('copy');
+  }
+  $('farCopy').textContent = ok ? 'コピーしました' : 'コピーできません。QRコードを使ってください';
+};
+$('farEnd').onclick = () => $('far').close();
+$('far').onclick = e => { if (e.target === $('far')) $('far').close(); };
+$('far').onclose = () => clearTimeout(farTimer);
+
 $('test').onclick = e => { if (e.target === $('test')) $('test').close(); };   // 外側を押したら閉じる
 
 shootBtn.onclick = async () => {
@@ -2721,6 +2794,7 @@ class Handler(BaseHTTPRequestHandler):
                          max(0, shared.shoot_at - time.monotonic()),
                          "notice": shared.notice, "noticeId": shared.notice_id}
             state["test"] = test_log.minutes()
+            state["far"] = far and far.brief()
             self._send(json.dumps(state).encode(), "application/json")
         elif url.path == "/api/frame":
             query = parse_qs(url.query)
@@ -2748,6 +2822,8 @@ class Handler(BaseHTTPRequestHandler):
                        cache="private, max-age=86400" if data else "no-store")
         elif url.path == "/api/test":
             self._send(test_log.report().encode(), "text/plain; charset=utf-8")
+        elif url.path == "/api/far" and far:
+            self._send(json.dumps(far.info()).encode(), "application/json")
         elif url.path in ("/stop", "/stop-old"):
             # photo_receiver.py と同じ約束。止められるのは動いている機器自身だけで、
             # /stop-old は、起動したばかりなら止めない
@@ -2773,7 +2849,7 @@ class Handler(BaseHTTPRequestHandler):
         count = query.get("count", ["1"])[0]
         look = query.get("look", [LOOKS[0]])[0]
         if (url.path not in ("/api/shoot", "/api/cancel", "/api/like", "/api/set", "/api/test",
-                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest", "/api/only", "/api/hotspot") or self.headers.get("X-Remote") != "1"
+                             "/api/focus", "/api/zoom", "/api/nudge", "/api/unlock", "/api/wake", "/api/rest", "/api/only", "/api/hotspot", "/api/far") or self.headers.get("X-Remote") != "1"
                 or delay not in map(str, TIMER_SECONDS)
                 or count not in map(str, SHOT_COUNTS) or look not in LOOKS):
             self.close_connection = True
@@ -2786,6 +2862,12 @@ class Handler(BaseHTTPRequestHandler):
             if here:
                 threading.Thread(target=os.system, args=[f"openurl '{HOTSPOT_LINK}'"], daemon=True).start()
             self._send(b"", "text/plain", 200 if here else 403)
+            return
+        if url.path == "/api/far":
+            act = {"start": far.start, "end": far.finish, "new": far.renew}.get(query.get("act", [""])[0]) if far else None
+            if act:
+                act()
+            self._send(json.dumps(far.info()).encode() if act else b"", "application/json", 200 if act else 409)
             return
         if url.path == "/api/rest":
             after = query.get("after", [""])[0]
@@ -2931,6 +3013,8 @@ def main():
     worker.start()
     test_log.load()
     threading.Thread(target=test_log.run, daemon=True).start()
+    if far:
+        threading.Thread(target=far.run, daemon=True).start()
     if not args.no_open:        # 待ち受けが始まってから、a-Shellの中のブラウザで開く
         opener = threading.Timer(
             3 if args.resume is None else 1, os.system, [f"internalbrowser http://127.0.0.1:{args.port}/view"])
