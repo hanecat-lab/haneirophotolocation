@@ -625,13 +625,13 @@ async function ynYunetOrStop(stopped,notify){
 // seen＝{map,key}: 同じコマを別の対象でも探すとき、画像を見る処理（重い）は1回だけにして結果を使い回す。大きさなどの絞り込み（accept）は対象ごとに行うので、結果は変わらない。
 // 一括追従の時間の内訳。端末ごとに遅い所が違うので、いつも記録しておき、終わった（中止した）ときに完了の枠から見られるようにする。
 const YN_PERF_KINDS=[['prep','準備（動画・部品）'],['seek','動画の頭出し'],['pixels','画像の読み出し'],['track','動きの計算'],['near','顔検出（顔の近く）'],['wide','顔検出（画面全体）'],['idle','画面の更新']];
-const ynPerfNew=()=>({start:performance.now(),ms:{},n:{},kept:0,slow:0,max:0,hidden:0,frames:0,info:''});
+const ynPerfNew=()=>({start:performance.now(),ms:{},n:{},kept:0,same:0,slow:0,max:0,hidden:0,frames:0,info:''});
 function ynPerfAdd(perf,kind,from){if(!perf)return;const d=performance.now()-from;perf.ms[kind]=(perf.ms[kind]||0)+d;perf.n[kind]=(perf.n[kind]||0)+1;if(kind==='seek'){perf.max=Math.max(perf.max,d);if(d>=500)perf.slow++}}
 function ynPerfReport(perf,targets,stopped){
  const total=performance.now()-perf.start,sec=ms=>(ms/1000).toFixed(1),rows=YN_PERF_KINDS.map(([k,label])=>({label,ms:perf.ms[k]||0,n:perf.n[k]||0})),known=rows.reduce((v,q)=>v+q.ms,0);
  rows.push({label:'その他',ms:Math.max(0,total-known),n:0});for(const q of rows)q.text=`${sec(q.ms)}秒（${Math.round(q.ms/total*100)}%）`;
  const seeks=perf.n.seek||0,os=(navigator.userAgent.match(/(?:iPhone )?OS (\d+[_.]\d+)|Android \d+/)||[''])[0].replace('_','.'),notes=[
-  `頭出し ${seeks}回（平均${seeks?Math.round(perf.ms.seek/seeks):0}ミリ秒・最長${Math.round(perf.max)}ミリ秒・0.5秒以上${perf.slow}回）、使い回し ${perf.kept}回`,
+  `頭出し ${seeks}回（平均${seeks?Math.round(perf.ms.seek/seeks):0}ミリ秒・最長${Math.round(perf.max)}ミリ秒・0.5秒以上${perf.slow}回）、使い回し ${perf.kept}回、同じコマで待たず ${perf.same}回`,
   `対象${targets}つ・調べたコマ ${perf.frames}・${perf.info}${os?`・${os}`:''}`,
   ...(perf.hidden>=500?[`ほかの画面を見ていた時間 ${sec(perf.hidden)}秒を含みます`]:[]),...(stopped?['途中で止めた分までの記録です']:[])];
  return {total:sec(total),rows,notes,text:[`一括追従 ${sec(total)}秒`,...rows.map(q=>`${q.label} ${q.text}${q.n?` ${q.n}回`:''}`),...notes].join('\n')};
@@ -671,13 +671,20 @@ async function ynAnalysisVideo(preview){
  });return video}catch(error){video.removeAttribute('src');video.load();video.remove();throw error}
 }
 const ynFrameTimes=new WeakMap();
+// Safari は、頭出しの先がいま出ているコマと同じだと requestVideoFrameCallback を呼ばず、上限の 0.8 秒まで待つことになる（24コマ/秒の動画を1秒30回見ると5回に1回。iPhone の実測で追従時間の約6割）。
+// 今までに見た一番短いコマ間隔（gap）より近ければ同じコマとみなし、待たない（skip）。初めての長さと4回に1回は、頭出しの後 0.1 秒だけ待って確かめる（check）。間隔が途中で変わる動画でも、違うコマが出れば gap が短くなって直る。
+const ynFrameShown=new WeakMap();let ynFrameSpan={src:'',gap:Infinity,same:0,used:0};
+function ynFrameSpanOf(video){const src=video.currentSrc||video.src;if(ynFrameSpan.src!==src)ynFrameSpan={src,gap:Infinity,same:0,used:0};return ynFrameSpan}
+function ynFrameSame(video,time){const span=ynFrameSpanOf(video),shown=ynFrameShown.get(video),d=time-shown;return shown===undefined||!Number.isFinite(span.gap)||d<0||d>=span.gap-.002?null:{shown,d,skip:d<=span.same+.0002&&span.used++%4!==3}}
+function ynFrameNew(video,time){const span=ynFrameSpanOf(video),d=Math.abs(time-ynFrameShown.get(video));if(d>.004&&d<span.gap){span.gap=d;span.same=Math.min(span.same,d)}ynFrameShown.set(video,time)}
 async function ynFrameSeek(video,time,nudge=false){
  if(nudge){const d=Number.isFinite(video.duration)?video.duration:0;time=Math.min(d-.001,time+.0005);}
  if(!video.requestVideoFrameCallback){await ynSeek(video,time);return {time:video.currentTime,exact:false}}
  const previous=ynFrameTimes.get(video);if(previous&&Math.abs(previous.requested-video.currentTime)<.0001&&Math.abs(time-video.currentTime)<.0001)return previous;
+ const same=ynFrameSame(video,time);if(same?.skip)return {time,exact:false,frame:same.shown,skipped:true};
  let id,timer,finish;const pts=new Promise(resolve=>{finish=resolve;timer=setTimeout(()=>{video.cancelVideoFrameCallback(id);resolve({time:video.currentTime,exact:false})},800);id=video.requestVideoFrameCallback((_,meta)=>{clearTimeout(timer);resolve({time:meta.mediaTime,exact:true})})});
  let target=time;if(Math.abs(target-video.currentTime)<.0001)target=target+.0003<video.duration?target+.0003:Math.max(0,target-.0003);
- try{await ynSeek(video,target);const frame=await pts;frame.requested=video.currentTime;ynFrameTimes.set(video,frame);return frame}finally{clearTimeout(timer);video.cancelVideoFrameCallback(id)}
+ try{await ynSeek(video,target);if(same){clearTimeout(timer);timer=setTimeout(()=>finish({time:video.currentTime,exact:false}),100)}const frame=await pts;if(frame.exact)ynFrameNew(video,frame.time);else if(same){ynFrameSpan.same=Math.max(ynFrameSpan.same,same.d);frame.frame=same.shown}else ynFrameShown.delete(video);frame.requested=video.currentTime;ynFrameTimes.set(video,frame);return frame}finally{clearTimeout(timer);video.cancelVideoFrameCallback(id)}
 }
 // A plain seek can resolve while the element still presents the previous frame (seen when analysis starts with the playhead at the end).
 // Confirm with the presented frame's own timestamp and come back once if it is far from the requested time.
@@ -1968,7 +1975,7 @@ const ynMotionAnalyse=async(targetId=null,batch=false)=>{
   if(minFace*Math.min(sx,sy)<12)throw Error('顔が小さすぎます。より高解像度の素材か、写真を大きく写した素材を使用してください。');
   const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;const ctx=canvas.getContext('2d',{willReadFrequently:true});
   if(perf)perf.info=`動画 ${vw}×${vh} → ${width}×${height}`;const near=(...a)=>{const at=performance.now();try{return ynFaceDetection(...a)}finally{ynPerfAdd(perf,'near',at)}},wide=async(fn,...a)=>{const at=performance.now();try{return await fn(...a)}finally{ynPerfAdd(perf,'wide',at)}};
-  let sight=null;const grab=async(time,nudge=false)=>{if(ynCancel.current||session!==ynSession.current)throw Error('中止しました。前回の結果を保持しました。');const keep=ynBatch.current?.frames,key=`${width}x${height}|${time.toFixed(4)}|${nudge}`,kept=keep?.get(key),seekAt=performance.now(),stamp=kept?kept.stamp:await ynFrameSeek(video,time,nudge);if(!kept)ynPerfAdd(perf,'seek',seekAt);else if(perf)perf.kept++;const pixelsAt=performance.now();let image=kept?.image;if(kept)ctx.putImageData(image,0,0);else{ctx.drawImage(video,0,0,width,height);image=ctx.getImageData(0,0,width,height);if(keep&&(stamp.exact||!video.requestVideoFrameCallback))keep.put(key,image,{time:stamp.time,exact:stamp.exact})}const rgba=cv.matFromImageData(image),gray=new cv.Mat();try{cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);gray.ynTimestamp=stamp.time;gray.ynExact=stamp.exact}finally{rgba.delete()}ynPerfAdd(perf,'pixels',pixelsAt);sight=ynBatch.current?.seen&&(stamp.exact||!video.requestVideoFrameCallback)?{map:ynBatch.current.seen,key:`${width}x${height}|${stamp.time.toFixed(4)}`}:null;return gray};
+  let sight=null;const grab=async(time,nudge=false)=>{if(ynCancel.current||session!==ynSession.current)throw Error('中止しました。前回の結果を保持しました。');const keep=ynBatch.current?.frames,key=`${width}x${height}|${time.toFixed(4)}|${nudge}`,kept=keep?.get(key),seekAt=performance.now(),stamp=kept?kept.stamp:await ynFrameSeek(video,time,nudge);if(kept){if(perf)perf.kept++}else if(stamp.skipped){if(perf)perf.same++}else ynPerfAdd(perf,'seek',seekAt);const sure=stamp.exact||stamp.frame!==undefined||!video.requestVideoFrameCallback;const pixelsAt=performance.now();let image=kept?.image;if(kept)ctx.putImageData(image,0,0);else{ctx.drawImage(video,0,0,width,height);image=ctx.getImageData(0,0,width,height);if(keep&&sure)keep.put(key,image,{time:stamp.time,exact:stamp.exact,frame:stamp.frame})}const rgba=cv.matFromImageData(image),gray=new cv.Mat();try{cv.cvtColor(rgba,gray,cv.COLOR_RGBA2GRAY);gray.ynTimestamp=stamp.time;gray.ynExact=stamp.exact}finally{rgba.delete()}ynPerfAdd(perf,'pixels',pixelsAt);sight=ynBatch.current?.seen&&sure?{map:ynBatch.current.seen,key:`${width}x${height}|${(stamp.frame??stamp.time).toFixed(4)}`}:null;return gray};
   const fps=ynMotionFPS,dirty=updated.fps!==fps?{from:updated.start,to:updated.end}:updated.dirty||{from:updated.start,to:updated.end},from=Math.max(updated.start,dirty.from),to=Math.min(updated.end,dirty.to),anchors=updated.anchors.slice().sort((a,b)=>a.time-b.time),records=new Map();
   const times=ynSampleTimes(video.duration,fps).filter(t=>t>=from-.001&&t<=to+.001);times.push(from,to);times.sort((a,b)=>a-b);const unique=times.filter((t,i)=>!i||t-times[i-1]>.001);
   const expected=unique.length+anchors.length*2,ynAutoTr=updated.type==='face'?(Ut||[]).filter(tr=>tr.history&&tr.history.length):[];
