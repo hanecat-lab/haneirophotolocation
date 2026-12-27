@@ -2358,12 +2358,18 @@ let cameraTurn = 0, cameraAngle = null, turned = 0, hold = 'auto';     // turned
 let fillTo = -90;       // 固定で、縦画面に出す映像を回す角度。シャッターボタンが上の縦構えなら-90、下なら90
 try { if (HOLDS[localStorage.getItem('remoteHold')]) hold = localStorage.getItem('remoteHold'); flip = localStorage.getItem('remoteFlip') === '1'; } catch {}
 document.body.classList.toggle('flip', flip);
+const LEVEL_LEAN = 3;     // 横からこの角度までは、枠を回さない（手持ちの揺れで、映像ごと揺れないように）
+const LEAN_PLAY = 1;      // 傾けて構えている間も、これより小さい揺れでは枠を回さない（度）
+const TURN_EASE = 80;     // 枠が目標の角度へ近づく速さ（ミリ秒。小さいほど速い）
+let calmAngle = null, turnedAt = 0;     // calmAngle: 細かい揺れを除いた、カメラの傾き
 const TURN_STEP = 20;     // 1コマで回す角度の上限。カメラの傾きが届かなくなった時などに、映像が飛ばないように
 function drawTurn(atOnce) {
   const whole = hold === 'tall' && innerHeight > innerWidth;
   if (whole !== spin) changeSpin(whole);
   const goal = goalTurn();
-  turned = atOnce || live.hidden || hold === 'fill' ? goal : turned + Math.max(-TURN_STEP, Math.min(TURN_STEP, goal - turned));
+  const now = performance.now(), near = Math.abs(goal - turned) < .05 ? 1 : 1 - Math.exp((turnedAt - now) / TURN_EASE);
+  turnedAt = now;
+  turned = atOnce || live.hidden || hold === 'fill' ? goal : turned + Math.max(-TURN_STEP, Math.min(TURN_STEP, (goal - turned) * near));
   // 回した四角が画面に収まる大きさにする
   const fit = Math.min(viewW() / live.width, viewH() / live.height), w = live.width * fit, h = live.height * fit;
   const c = Math.abs(Math.cos(turned * Math.PI / 180)), n = Math.abs(Math.sin(turned * Math.PI / 180));
@@ -2371,19 +2377,23 @@ function drawTurn(atOnce) {
   document.body.style.setProperty('--turn', turned ? `rotate(${turned.toFixed(2)}deg) scale(${size.toFixed(4)})` : 'scale(1)');
 }
 // 映像の中の景色は、カメラを傾けた向きと逆に傾いて写る。枠をカメラの2倍回すと、差し引きで景色もカメラと同じ向きに同じだけ傾く
-// 35度から先はゆるめて、55度で縦いっぱいにする
-const lead = lean => lean <= 35 ? 2 * lean : lean < 55 ? 2 * lean - (lean - 35) ** 2 / 20 : 90;
+// 横に近い間は回さず、15度で2倍に追いつく。35度から先はゆるめて、55度で縦いっぱいにする
+const lead = lean => lean <= 35 ? Math.max(0, Math.min(2 * lean, 2.5 * (lean - LEVEL_LEAN))) : lean < 55 ? 2 * lean - (lean - 35) ** 2 / 20 : 90;
 let pose = 0;           // カメラの構え方。横なら0、縦なら90か-90（映像を縦に見せるために、時計回りに回す角度）
 let leanTo = 0;         // 傾けた側。左なら-1、右なら1（映像を回す向き）
 function goalTurn() {
   const lean = Math.abs(cameraAngle);
   let goal;
-  if (cameraAngle === null) goal = pose = cameraTurn > 180 ? cameraTurn - 360 : cameraTurn;     // 真上や真下に向けている間は、カメラの判断に合わせる
-  else {
+  if (cameraAngle === null) {
+    calmAngle = null;
+    goal = pose = cameraTurn > 180 ? cameraTurn - 360 : cameraTurn;     // 真上や真下に向けている間は、カメラの判断に合わせる
+  } else {
     if (!leanTo || lean < 150) leanTo = cameraAngle > 0 ? -1 : 1;       // 逆さに近いときは、縦の上下を替えない
     if (lean > 50) pose = leanTo * 90;
     else if (lean < 40) pose = 0;
-    goal = leanTo * lead(lean);
+    const off = calmAngle === null ? 0 : (cameraAngle - calmAngle + 540) % 360 - 180;
+    calmAngle = calmAngle === null ? cameraAngle : calmAngle + Math.sign(off) * Math.max(0, Math.abs(off) - LEAN_PLAY);
+    goal = leanTo * lead(Math.abs((calmAngle + 540) % 360 - 180));
   }
   // 固定の上下は、反対側へ30度を超えて傾けたら替える。横に構えている間は、前の上下のまま
   if (cameraAngle === null ? pose : lean > 30) fillTo = cameraAngle === null ? pose : leanTo * 90;
