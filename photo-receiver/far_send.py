@@ -10,6 +10,7 @@
 
 import http.client
 import json
+import re
 import secrets
 import ssl
 import threading
@@ -47,6 +48,7 @@ class FarSender:
         self.lock = threading.Lock()
         self.done = set()       # 送ったか、送らないと決めた写真の番号
         self.sent = 0
+        self.viewers = None     # 見ている画面の (数, 上限)。まだ分からなければ None
         self.fails = 0          # 続けて失敗した回数
         self.denied = False
         self.beat_at, self.saved_at = 0.0, 0.0
@@ -83,7 +85,7 @@ class FarSender:
             if self.on or self.ending:
                 return self.on
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
-            self.sent, self.fails, self.denied, self.told = 0, 0, False, None
+            self.sent, self.fails, self.denied, self.told, self.viewers = 0, 0, False, None, None
             self.on = True
             self.save()
         self.wake.set()
@@ -112,7 +114,8 @@ class FarSender:
     def brief(self) -> dict:
         """いつも画面に出す分。"""
         return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1,
-                "waiting": len(self.waiting()) if self.on else 0}
+                "waiting": len(self.waiting()) if self.on else 0,
+                "viewers": self.viewers[0] if self.on and self.viewers else None}
 
     def info(self) -> dict:
         """「遠くへ送る」を開いたときに出す分。"""
@@ -131,7 +134,8 @@ class FarSender:
         else:
             note = f"{self.sent}枚送りました" if self.sent else "つながっています。撮ると送ります" if self.told else "置き場につないでいます"
         page = f"{self.address}/v/{self.room}"
-        return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else ""}
+        return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else "",
+                "limit": self.viewers[1] if self.viewers else None}
 
     # ---- 送る ----
     def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json"):
@@ -147,7 +151,7 @@ class FarSender:
                 self.link.request(method, f"/api/{self.room}{path}", body,
                                   {"Authorization": "Bearer " + self.key, "Content-Type": kind})
                 answer = self.link.getresponse()
-                answer.read()
+                text = answer.read()
             except (OSError, http.client.HTTPException):
                 self.close()
                 if fresh:
@@ -158,6 +162,9 @@ class FarSender:
             if answer.status != 200:
                 self.close()
                 raise ConnectionError(f"HTTP {answer.status}")
+            found = re.fullmatch(rb"(\d+)/(\d+)", text)     # 写真や知らせへの返事には、見ている画面の数が入る
+            if found:
+                self.viewers = int(found[1]), int(found[2])
             return
 
     def close(self):
