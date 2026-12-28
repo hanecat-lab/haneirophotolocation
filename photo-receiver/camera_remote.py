@@ -3526,7 +3526,7 @@ $('farStop').onclick = () => {              // 消した写真は送り直せな
     return askFar('end');
   }
   $('farStop').dataset.sure = 1;
-  $('farStop').textContent = 'もう一度押すと終える（全部の組の写真が消えます）';
+  $('farStop').textContent = 'もう一度押すと、写真を全部消します';
   stopTimer = setTimeout(resetStop, 6000);
 };
 $('farOnly').onclick = () => askFar('only');
