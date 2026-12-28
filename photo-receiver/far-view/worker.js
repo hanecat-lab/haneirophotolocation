@@ -23,7 +23,7 @@
 // 確認用: 撮る人が自分で見るための1画面。合言葉はアドレスの # の後ろに入っていて、iPhoneの知らせにあるものと照らし合わせる。
 //       次の撮影が始まると自動で戻り、上限とは別枠なので満員でも入れる。別の端末で開くと、後から開いた方に替わる
 // 前のアドレス: iPhoneでアドレスを新しくすると、前の部屋には印だけを残し、開いている画面と後から開いた画面に、使わなくなったと知らせる。
-//       新しいアドレスは知らせない（前の人に見せないために、新しくすることがある）
+//       新しいアドレスは知らせない（前の人に見せないために、新しくすることがある）。印は90日で消す
 // 満員: つないですぐ {"full": true} を知らせ、番号1013で切る。ページは、少し待ってつなぎ直す
 //
 // 部屋の名前は、iPhoneが作る長いでたらめな文字。鍵は、最初に使った鍵だけを以後も受け付ける。
@@ -37,6 +37,7 @@ const PIECE = 1024 * 1024;              // 1件に入れられる大きさに限
 const MAX_VIEWERS = 30;
 const QUIET_MS = 75 * 1000;            // これだけ合図のない画面は、電波が切れたとみなして数えない（隠れたタブの合図は1分に1回ほど）
 const REST_MS = 60 * 60 * 1000;         // iPhoneからこれだけ連絡がなければ、撮影は終わったとみなす（far_send.py の RESUME_SECONDS に合わせる）
+const MOVED_MS = 90 * 24 * 60 * 60 * 1000;     // 使わなくなったアドレスの印を残す長さ
 const MAX_CLAIMS = 3;                   // 合言葉をまだ確かめられない間（撮影と撮影の間）に、別枠で待てる画面の数
 const OWN = /^[A-Za-z0-9_-]{16,40}$/;
 const mark = (viewer) => viewer.deserializeAttachment() || {};     // 画面ごとの控え {at, who, rest: 待機のわけ, own: 確認用の合言葉, since}
@@ -227,6 +228,7 @@ export class Room extends DurableObject {
     await this.store.deleteAll();
     if (moved) {
       await this.store.put("info", { photos: [], left: 0, total: 0, seen: 0, moved: true });
+      await this.store.setAlarm(Date.now() + MOVED_MS);
       for (const viewer of this.ctx.getWebSockets()) viewer.serializeAttachment({ ...mark(viewer), own: "", rest: "moved" });
     } else this.rest("ended");
     await this.tell();
@@ -235,6 +237,7 @@ export class Room extends DurableObject {
   async alarm() {
     const now = Date.now();
     const info = await this.info();
+    if (info.moved) return this.store.deleteAll();
     const old = info.photos.filter((p) => p.put + KEEP_MS <= now);
     const photos = info.photos.filter((p) => p.put + KEEP_MS > now);
     if (!photos.length && info.seen + KEEP_MS <= now) return this.end();
