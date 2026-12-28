@@ -10,10 +10,14 @@
 //   DELETE /api/<部屋>        終わり。写真を全部消す
 // 見る側（アドレスを知っている人）
 //   GET    /v/<部屋>                   見る専用のページ
-//   GET    /api/<部屋>/watch           新しい写真の知らせ（WebSocket）。★はここから届く
+//   GET    /api/<部屋>/watch?was=<前に見ていた撮影の番号>    新しい写真の知らせ（WebSocket）。★はここから届く
+//          was が今の撮影と違えば「待機」になる（下の「待機」）。初めて開いた時と「接続し直す」を押した時は付けない
 //          {"who": ブラウザごとの長いでたらめな文字, "name": 名前, "photo": 番号, "on": 付けるか}
 //          返事は {"mine": 自分が★を付けた番号}。ほかの人の★は、だれにも送らない
 //   GET    /api/<部屋>/photo/<番号>    写真
+//
+// 待機: 撮影を終えるか、iPhoneから1時間連絡がないと、その時に開いていた画面は全部「待機」になる。見ている画面の数には入れず、
+//       写真も知らせない。次の撮影が始まったことだけを知らせ、「接続し直す」を押すと戻る。いっぱいの時は、待機の画面から先に外す
 //
 // 部屋の名前は、iPhoneが作る長いでたらめな文字。鍵は、最初に使った鍵だけを以後も受け付ける。
 import { DurableObject } from "cloudflare:workers";
@@ -25,6 +29,7 @@ const MAX_BYTES = 8 * 1024 * 1024;      // 写真1枚の上限
 const PIECE = 1024 * 1024;              // 1件に入れられる大きさに限りがあるので、分けてしまう
 const MAX_VIEWERS = 30;
 const QUIET_MS = 75 * 1000;            // これだけ合図のない画面は、電波が切れたとみなして数えない（隠れたタブの合図は1分に1回ほど）
+const REST_MS = 60 * 60 * 1000;         // iPhoneからこれだけ連絡がなければ、撮影は終わったとみなす（far_send.py の RESUME_SECONDS に合わせる）
 const MAX_PEOPLE = 100, MAX_MARKS = 1000;      // ★を付けられる人数と、1人が付けられる枚数
 const LOOKS = ["iris", "edge"];         // カウントダウンの動き（絞り・光のふち）
 const MAX_WAIT = 10 * 60 * 1000;        // 撮るまでの長さの上限
@@ -132,7 +137,30 @@ export class Room extends DurableObject {
 
   async save(info) {
     await this.store.put("info", info);
-    if ((await this.store.getAlarm()) === null) await this.store.setAlarm(Date.now() + KEEP_MS);
+    if (this.started || (await this.store.getAlarm()) === null) await this.store.setAlarm(Date.now() + REST_MS);
+    this.started = false;
+  }
+
+  // 今の撮影の番号。終わっていれば空
+  session(info) {
+    return info.session && info.seen + REST_MS > Date.now() ? info.session : "";
+  }
+
+  // iPhoneから連絡が来た時の、今の様子。前の撮影が終わっていれば、新しい撮影として始める
+  async contact() {
+    const info = await this.info();
+    if (this.session(info)) return info;
+    if (info.session) this.rest("quiet");       // 時間が来ても、まだ待機にしていなかった
+    this.started = true;
+    return { ...info, session: crypto.randomUUID() };
+  }
+
+  // 今開いている画面を、全部待機にする
+  rest(why) {
+    for (const viewer of this.ctx.getWebSockets()) {
+      const mark = viewer.deserializeAttachment();
+      if (!mark?.rest) viewer.serializeAttachment({ ...mark, rest: why });
+    }
   }
 
   names(photo) {
@@ -146,7 +174,7 @@ export class Room extends DurableObject {
 
   async addPhoto(id, at, data, file) {
     this.incomingAt = 0;
-    const info = await this.info();
+    const info = await this.contact();
     const photo = { id, at, file, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE) };
     const pieces = Object.fromEntries(this.names(photo).map((name, i) => [name, data.slice(i * PIECE, (i + 1) * PIECE)]));
     // 同じ番号は置き換える。遅れて届いても、撮った順（番号順）に並べる
@@ -172,7 +200,7 @@ export class Room extends DurableObject {
 
   async beat(news) {
     this.incomingAt = 0;        // iPhoneは1つずつ送るので、知らせが来たなら写真は途中ではない
-    await this.save({ ...(await this.info()), ...news, seen: Date.now() });
+    await this.save({ ...(await this.contact()), ...news, seen: Date.now() });
     await this.tell();
   }
 
@@ -180,7 +208,8 @@ export class Room extends DurableObject {
     this.incomingAt = 0;
     await this.store.deleteAlarm();
     await this.store.deleteAll();
-    await this.tell(true);
+    this.rest("ended");
+    await this.tell();
   }
 
   async alarm() {
@@ -189,9 +218,11 @@ export class Room extends DurableObject {
     const old = info.photos.filter((p) => p.put + KEEP_MS <= now);
     const photos = info.photos.filter((p) => p.put + KEEP_MS > now);
     if (!photos.length && info.seen + KEEP_MS <= now) return this.end();
+    const session = this.session(info);
+    if (info.session && !session) this.rest("quiet");
     await this.remove(old);
-    await this.store.put("info", { ...info, photos });
-    await this.store.setAlarm(Math.min(info.seen, ...photos.map((p) => p.put)) + KEEP_MS);
+    await this.store.put("info", { ...info, photos, session });
+    await this.store.setAlarm(Math.min(session ? info.seen + REST_MS : Infinity, ...[info.seen, ...photos.map((p) => p.put)].map((at) => at + KEEP_MS)));
     await this.tell();
   }
 
@@ -211,6 +242,7 @@ export class Room extends DurableObject {
   }
 
   async webSocketMessage(viewer, message) {
+    if (viewer.deserializeAttachment()?.rest) return;
     let ask;
     try { ask = message.length <= 500 && JSON.parse(message); } catch { return; }
     if (!/^[A-Za-z0-9_-]{16,40}$/.test(ask?.who)) return;
@@ -239,39 +271,60 @@ export class Room extends DurableObject {
   }
 
   // ---- 見る側への知らせ ----
-  async state(ended = false) {
-    const { photos, left, total, seen, shootAt, look, busy, battery, trouble } = await this.info();
+  // 待機の画面へは、写真のことは何も知らせず、次の撮影が始まったか（live）だけを伝える
+  restState(info, why) {
+    return JSON.stringify({ rest: why, live: !!this.session(info), ended: true, photo: null, photos: [], sending: false, battery: null, trouble: "",
+      left: 0, total: 0, count: null, busy: false, ago: null });
+  }
+
+  state(info) {
+    const { photos, left, total, seen, shootAt, look, busy, battery, trouble } = info;
     const last = photos.at(-1), now = Date.now();
     return JSON.stringify({
       photo: last ? { id: last.id, at: last.at } : null,
       photos: photos.map(({ id, at }) => ({ id, at })).reverse(),       // 新しい順
-      sending: !!this.incomingAt, battery: battery || null, trouble: trouble || "", left, total, ended,
+      sending: !!this.incomingAt, battery: battery || null, trouble: trouble || "", left, total, session: this.session(info),
       count: shootAt > now ? { in: shootAt - now, look } : null, busy: !!busy,
       ago: seen ? now - seen : null,      // iPhoneから最後に届いてからの長さ
     });
   }
 
-  async tell(ended = false) {
-    const state = await this.state(ended);
+  async tell() {
+    const info = await this.info(), state = this.state(info);
     for (const viewer of this.ctx.getWebSockets()) {
-      try { viewer.send(state); } catch { /* もう閉じている */ }
+      const why = viewer.deserializeAttachment()?.rest;
+      try { viewer.send(why ? this.restState(info, why) : state); } catch { /* もう閉じている */ }
     }
   }
 
-  // 今つながっている画面の数と、上限
-  viewers() {
-    const from = Date.now() - QUIET_MS;
-    const live = this.ctx.getWebSockets().filter((viewer) => viewer.readyState === WebSocket.OPEN
-      && Math.max(viewer.deserializeAttachment()?.at || 0, this.ctx.getWebSocketAutoResponseTimestamp(viewer) || 0) > from);
-    return `${live.length}/${MAX_VIEWERS}`;
+  open() {
+    return this.ctx.getWebSockets().filter((viewer) => viewer.readyState === WebSocket.OPEN);
   }
 
-  async fetch() {
-    if (this.ctx.getWebSockets().length >= MAX_VIEWERS) return text("full", 429);
+  heardAt(viewer) {
+    return Math.max(viewer.deserializeAttachment()?.at || 0, Number(this.ctx.getWebSocketAutoResponseTimestamp(viewer)) || 0);
+  }
+
+  // 今見ている画面の数と、上限。待機の画面は数えない
+  viewers() {
+    const from = Date.now() - QUIET_MS;
+    return `${this.open().filter((viewer) => !viewer.deserializeAttachment()?.rest && this.heardAt(viewer) > from).length}/${MAX_VIEWERS}`;
+  }
+
+  async fetch(request) {
+    const info = await this.info(), was = new URL(request.url).searchParams.get("was") || "";
+    const rest = was && was !== this.session(info) ? "ended" : "";      // 切れている間に、見ていた撮影が終わっていた
+    const open = this.open();
+    if (open.length >= MAX_VIEWERS) {       // 見る人のために、待機の画面、合図の途絶えた画面の順に、1つ外す
+      const from = Date.now() - QUIET_MS, spare = open.sort((a, b) => this.heardAt(a) - this.heardAt(b));
+      const out = !rest && (spare.find((viewer) => viewer.deserializeAttachment()?.rest) || spare.find((viewer) => this.heardAt(viewer) <= from));
+      if (!out) return text("full", 429);
+      out.close(1013, "full");
+    }
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ at: Date.now() });
-    server.send(await this.state());
+    server.serializeAttachment({ at: Date.now(), rest });
+    server.send(rest ? this.restState(info, rest) : this.state(info));
     return new Response(null, { status: 101, webSocket: client });
   }
 

@@ -58,6 +58,8 @@
     #latest { left:max(14px,env(safe-area-inset-left)); transform:none; }
     #news { bottom:calc(124px + env(safe-area-inset-bottom)); }
   }
+  #again { position:fixed; left:50%; top:calc(50% + 56px); transform:translateX(-50%); min-width:200px; min-height:60px; border-radius:16px;
+    background:#ffe11a; color:#201c00; border-color:transparent; font-size:clamp(18px,2vw,26px); font-weight:700; }
   body.still { cursor:none; }
   body.still #tools, body.still #star:not(.on), body.still #older, body.still #newer { visibility:hidden; }
 </style>
@@ -65,6 +67,7 @@
 <body>
 <img id="photo" alt="撮った写真" draggable="false" hidden>
 <div id="wait" role="status">つないでいます</div>
+<button id="again" type="button" hidden>接続し直す</button>
 <svg id="shutter" aria-hidden="true" hidden></svg>
 <canvas id="edge" aria-hidden="true" hidden></canvas>
 <div id="count" role="timer" hidden></div>
@@ -90,12 +93,14 @@ let state = null, stateAt = 0;  // 最後に届いた知らせと、届いた時
 let shown = null, loading = null, photoRetry = 0;       // 出している写真と、受け取っている写真の番号
 let shootAt = 0, countIn = 0, countAt = 0;     // 撮る時刻（この画面の時計。数えていなければ0）と、その元の知らせ
 let order = 0, orderAt = 0;     // 何回目のカウントダウンか（同じ合図を2回鳴らさないため）と、その撮る時刻
+let was = '';                   // 見ている撮影の番号。つなぎ直す時に渡し、もう終わっていれば「待機」になる
+const resting = () => !!state && !!state.rest;          // 待機。撮影が終わったので、見ている画面に数えられていない
 let pingAt = 0, trip = 0;       // 置き場から届くまでの長さ（往復の半分）
 
 // ===== 知らせを受け取る =====
 function join() {
   clearTimeout(retry);
-  const mine = socket = new WebSocket(location.origin.replace(/^http/, 'ws') + api + '/watch');
+  const mine = socket = new WebSocket(location.origin.replace(/^http/, 'ws') + api + '/watch' + (was ? '?was=' + was : ''));
   heardAt = Date.now();
   mine.onmessage = (event) => {
     if (mine !== socket) return;
@@ -111,7 +116,10 @@ function join() {
       picked = new Set(news.mine);
       return drawNews();
     }
+    const before = resting();
     state = news;
+    if (state.session) was = state.session;
+    if (resting() !== before) resting() ? letSleep() : stayOn();
     stateAt = Date.now();
     countAt = performance.now();
     countIn = state.count ? state.count.in : 0;
@@ -144,6 +152,16 @@ setInterval(() => {
   else if (socket && socket.readyState === 1) ping();
 }, 20000);
 setInterval(draw, 1000);
+$('again').onclick = () => {     // 待機をやめて、初めて開いた時と同じようにつなぐ
+  was = '';
+  state = null;
+  tries = 0;
+  const old = socket;
+  join();
+  if (old) old.close();
+  stayOn();
+  draw();
+};
 addEventListener('online', () => { tries = 0; if (!socket) join(); });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
@@ -475,8 +493,10 @@ function draw() {
   $('photo').hidden = !shown;
   $('wait').hidden = !!shown;
   $('wait').textContent = !state ? 'つないでいます'
-    : state.ended ? '写真中継は終わりました\n写真は消しました'
+    : state.rest ? state.live ? '撮影が始まりました\n'
+      : (state.rest === 'quiet' ? '撮影は終わったようです\niPhoneから1時間連絡がありません' : '撮影は終わりました\n写真は消しました') + '\n\n次の撮影が始まると、\nここでお知らせします'
     : state.photo || state.sending ? '写真を受け取っています' : '写真を待っています\n撮ると、ここに大きく出ます';
+  $('again').hidden = !resting() || !state.live;
   $('info').hidden = !shown;
   if (shown) $('info').textContent = new Date(shown.at).toLocaleTimeString('ja-JP') + ' 撮影'
     + (place() > 0 ? '　' + (place() + 1) + ' / ' + photos().length + '枚目' : '')
@@ -605,8 +625,19 @@ for (const kind of ['pointerup', 'click', 'keydown']) addEventListener(kind, wak
 drawSound();
 
 // ===== 画面を消さない・全画面 =====
+let awake = null;
 async function stayOn() {
-  try { await navigator.wakeLock.request('screen'); } catch { /* 使えない機器では、そのまま */ }
+  if (resting()) return;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    letSleep();         // 前の分が残っていれば放し、新しい方だけにする
+    awake = lock;
+    if (resting()) letSleep();      // 頼んでいる間に待機になった
+  } catch { /* 使えない機器では、そのまま */ }
+}
+function letSleep() {           // 待機の間は、画面が自動で消えてよい
+  if (awake) awake.release().catch(() => {});
+  awake = null;
 }
 let stillTimer = 0;
 function moved() {
