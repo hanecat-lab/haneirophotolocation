@@ -6,9 +6,11 @@
 //   POST   /api/<部屋>/beat   つながっている知らせ。中身は次のとおり（なくてもよい）
 //          {"left": 残り, "total": 全部, "in": 撮るまでのms（数えていなければ null）, "look": 動き, "busy": 撮影中か,
 //           "battery": カメラの電池（%。分からなければ null）, "trouble": 撮れなかった理由など（なければ空）,
-//           "set": 何組目か（下の「組」）, "own": 確認用の画面の合言葉, "stars": 前に受け取った★の版（まだなら空）, "drop": ★を全部消すなら true}
+//           "set": 何組目か（下の「組」）, "own": 確認用の画面の合言葉, "stars": 前に受け取った★の版（まだなら空）, "drop": ★を全部消すなら true,
+//           "titles": {何組目か: その組の名前}, "closing": もうすぐ選べなくなると知らせる組（"old" 前の組、"all" 全部、空なら知らせない）}
 //          stars があれば、返事は {"viewers": "数/上限", "big": そのうちモニター用の画面の数, "own": 確認用の画面がつながっているか, "stars": 前の版の後に★かベストを変えた人の分だけ}
 //   DELETE /api/<部屋>        終わり。写真を全部消す。?moved=1 を付けると、アドレスを使わなくなった印を残す（下の「前のアドレス」）
+//          &own=<合言葉>&next=<新しい部屋> も付けると、確認用の画面だけは新しい部屋へ移す
 // 見る側（アドレスを知っている人）
 //   GET    /v/<部屋>                   見る専用のページ。元の大きさの写真を出す（モニター用と、撮る人の確認用）
 //   GET    /b/<部屋>                   同じページの「軽い画面」。縮めた写真だけを受け取る
@@ -34,7 +36,8 @@
 // 確認用: 撮る人が自分で見るための1画面。合言葉はアドレスの # の後ろに入っていて、iPhoneの知らせにあるものと照らし合わせる。
 //       次の撮影が始まると自動で戻り、上限とは別枠なので満員でも入れる。別の端末で開くと、後から開いた方に替わる
 // 前のアドレス: iPhoneでアドレスを新しくすると、前の部屋には印だけを残し、開いている画面と後から開いた画面に、使わなくなったと知らせる。
-//       新しいアドレスは知らせない（前の人に見せないために、新しくすることがある）。印は90日で消す
+//       新しいアドレスは知らせない（前の人に見せないために、新しくすることがある）。ただし、合言葉の合う確認用の画面には知らせ、
+//       ページが自分で新しい部屋へ移る。印は90日で消す
 // 満員: つないですぐ {"full": true} を知らせ、番号1013で切る。ページは、少し待ってつなぎ直す
 //
 // 部屋の名前は、iPhoneが作る長いでたらめな文字。鍵は、最初に使った鍵だけを以後も受け付ける。
@@ -73,6 +76,10 @@ const PAGE_HEADERS = {
 };
 const text = (body, status = 200) => new Response(body, { status, headers: SAFE });
 
+// 組の名前。知らせに入っているのは、今の組と直前の組の分
+const oneLine = (value) => [...String(value || "").replace(/[\p{C}\p{Z}]+/gu, " ").trim()].slice(0, 20).join("");
+const titlesOf = (value) => Object.fromEntries(Object.entries(value && typeof value === "object" ? value : {}).slice(0, 4)
+  .filter(([set]) => setNumber(set)).map(([set, name]) => [set, oneLine(name)]));
 const setNumber = (value) => Number.isInteger(Number(value)) && value > 0 && value < 10000 ? Number(value) : 0;      // 組を知らない前の版は0
 
 // JPEGの見出しを順に読む。start: SOIの場所。[印, 中身の始まり, 中身の終わり] を、画像の中身が始まる所まで返す
@@ -176,13 +183,15 @@ export default {
         battery: beat?.battery >= 1 && beat.battery <= 100 ? Math.round(beat.battery) : null,
         trouble: String(beat?.trouble || "").slice(0, 80),
         own: OWN.test(beat?.own) ? beat.own : "",
+        titles: titlesOf(beat?.titles), closing: ["old", "all"].includes(beat?.closing) ? beat.closing : "",
       }, setNumber(beat?.set));
       const viewers = await room.viewers();
       if (typeof beat?.stars !== "string") return text(viewers);
       return text(JSON.stringify({ viewers, big: await room.bigOpen(), own: await room.ownOpen(), stars: await room.stars(beat.stars, beat.drop === true) }));
     }
     if (method === "DELETE" && !what) {
-      await room.end(searchParams.get("moved") === "1");
+      const own = searchParams.get("own") || "", next = searchParams.get("next") || "";
+      await room.end(searchParams.get("moved") === "1", OWN.test(own) && /^[A-Za-z0-9_-]{20,64}$/.test(next) && next !== name ? { own, next } : {});
       return text("ok");
     }
     return text("not found", 404);
@@ -226,7 +235,7 @@ export class Room extends DurableObject {
     if (this.session(info)) return info;
     if (info.session) this.rest("quiet");       // 時間が来ても、まだ待機にしていなかった
     this.started = true;
-    return { ...info, moved: false, session: crypto.randomUUID() };
+    return { ...info, moved: false, next: "", session: crypto.randomUUID() };
   }
 
   // 今開いている画面を、全部待機にする
@@ -338,14 +347,14 @@ export class Room extends DurableObject {
     await this.tell(resting || info.set !== before.set);
   }
 
-  async end(moved = false) {
+  async end(moved = false, to = {}) {
     this.incomingAt = 0;
     await this.store.deleteAlarm();
     await this.store.deleteAll();
     if (moved) {
-      await this.store.put("info", { photos: [], left: 0, total: 0, seen: 0, set: 1, moved: true });
+      await this.store.put("info", { photos: [], left: 0, total: 0, seen: 0, set: 1, moved: true, ...to });
       await this.store.setAlarm(Date.now() + MOVED_MS);
-      for (const viewer of this.ctx.getWebSockets()) viewer.serializeAttachment({ ...mark(viewer), own: "", rest: "moved" });
+      for (const viewer of this.ctx.getWebSockets()) viewer.serializeAttachment({ ...mark(viewer), own: "", rest: "moved", go: !!to.own && mark(viewer).own === to.own });
     } else this.rest("ended");
     await this.tell();
   }
@@ -386,7 +395,20 @@ export class Room extends DurableObject {
     return { rev, people: (await this.people()).filter((person) => person.rev > from).map(({ key, name, no, marks }) => ({
       key, name: name || `画面${no}`, marks: Object.entries(marks).map(([id, { file, on }]) => [Number(id), file, on]),
       best: Object.entries(marks).filter(([, { best }]) => best).map(([id, { set }]) => [Number(id), set]),
+      sets: this.counts(marks),
     })) };
+  }
+
+  // 1人が、どの組で何枚選んだか。[何組目か, ★の数, ベストの数, 最後に変えてからの秒数] を並べる
+  counts(marks) {
+    const sets = {};
+    for (const { set, on, best, at } of Object.values(marks)) {
+      const now = sets[set] ||= [set, 0, 0, 0];
+      now[1] += !!on;
+      now[2] += !!best;
+      now[3] = Math.max(now[3], at || 0);
+    }
+    return Object.values(sets).map(([set, on, best, at]) => [set, on, best, at ? Math.round((Date.now() - at) / 1000) : null]);
   }
 
   async webSocketMessage(viewer, message) {
@@ -395,7 +417,7 @@ export class Room extends DurableObject {
     try { ask = message.length <= 500 && JSON.parse(message); } catch { return; }
     if (!/^[A-Za-z0-9_-]{16,40}$/.test(ask?.who)) return;
     const { who } = ask, key = (await digest(who)).slice(0, 12);
-    const name = [...String(ask.name || "").replace(/[\p{C}\p{Z}]+/gu, " ").trim()].slice(0, 20).join("");
+    const name = oneLine(ask.name);
     viewer.serializeAttachment({ ...mark(viewer), at: Date.now(), who });
     const all = (await this.store.get("stars")) || { key: crypto.randomUUID(), rev: 0, count: 0 };
     const { photos } = await this.info(), photo = photos.find((p) => p.id === ask.photo);
@@ -414,7 +436,7 @@ export class Room extends DurableObject {
 
   // ★かベストを1枚分変える。変わらなければ false。ベストは★の中から選ぶものなので、★を外すとベストからも外れる
   choose(marks, photo, { on, best, swap }) {
-    const old = marks[photo.id], next = { file: photo.file || "", set: photo.set || 1, on: best === true || (on === undefined ? !!old?.on : on === true) };
+    const old = marks[photo.id], next = { file: photo.file || "", set: photo.set || 1, at: Date.now(), on: best === true || (on === undefined ? !!old?.on : on === true) };
     next.best = next.on && (best === undefined ? !!old?.best : best === true);
     if (!!old?.on === next.on && !!old?.best === next.best) return false;
     if (!old && Object.keys(marks).length >= MAX_MARKS) return false;
@@ -423,6 +445,7 @@ export class Room extends DurableObject {
       if (now.length >= MAX_BEST) {
         if (!now.includes(out)) return false;
         out.best = false;
+        out.at = Date.now();
       }
     }
     marks[photo.id] = next;
@@ -435,8 +458,8 @@ export class Room extends DurableObject {
 
   // ---- 見る側への知らせ ----
   // 待機の画面へは、写真のことは何も知らせず、次の撮影が始まったか（live）だけを伝える
-  restState(info, why, own) {
-    return this.blank({ rest: why, live: !!this.session(info), own: !!own });
+  restState(info, why, own, go) {
+    return this.blank({ rest: why, live: !!this.session(info), own: !!own, ...(go && info.next && { next: info.next }) });
   }
 
   blank(more) {
@@ -446,13 +469,14 @@ export class Room extends DurableObject {
 
   // news: true なら写真の一覧も、写真なら増えたその1枚も入れる。前の組の写真には old を付け、★だけの画面には入れない
   state(info, { own, light }, news) {
-    const { set, left, total, seen, shootAt, look, busy, battery, trouble } = info;
+    const { set, left, total, seen, shootAt, look, busy, battery, trouble, titles, closing } = info;
     const old = (p) => (p.set || 1) < (set || 1), row = (p) => ({ id: p.id, at: p.at, ...(old(p) && { old: true }) });
     const fits = (p) => this.ready(p, light) && !(light === "star" && old(p)), photos = info.photos.filter(fits), last = photos.findLast((p) => (p.set || 1) === (set || 1)), now = Date.now();
     return JSON.stringify({
       photo: last ? { id: last.id, at: last.at } : null,
       ...(news === true ? { photos: photos.map(row).reverse() } : news && fits(news) && { add: row(news) }),       // 新しい順
-      set: set || 1,
+      set: set || 1, title: titles?.[set || 1] || "", oldTitle: titles?.[set - 1] || "",
+      closing: light && closing && !(light === "star" && closing === "old") ? closing : "",       // モニター用と確認用には出さない
       sending: !!this.incomingAt && !(light && this.late), battery: battery || null, trouble: trouble || "", left, total, session: this.session(info), own: !!own,
       count: shootAt > now ? { in: shootAt - now, look } : null, busy: !!busy,
       ago: seen ? now - seen : null,      // iPhoneから最後に届いてからの長さ
@@ -463,9 +487,9 @@ export class Room extends DurableObject {
   async tell(news = false, to = "all") {
     const info = await this.info(), made = {};
     for (const viewer of this.ctx.getWebSockets()) {
-      const { rest, own, light } = mark(viewer), kind = `${!!own} ${light}`;
+      const { rest, own, light, go } = mark(viewer), kind = `${!!own} ${light}`;
       if (!rest) made[kind] ||= this.state(info, { own, light }, news === true || !(light && to === "big") ? news : false);
-      try { viewer.send(rest ? this.restState(info, rest, own) : made[kind]); } catch { /* もう閉じている */ }
+      try { viewer.send(rest ? this.restState(info, rest, own, go) : made[kind]); } catch { /* もう閉じている */ }
     }
   }
 
@@ -499,6 +523,7 @@ export class Room extends DurableObject {
     const info = await this.info(), session = this.session(info);
     const ask = new URL(request.url).searchParams, was = ask.get("was") || "", since = Number(ask.get("since")) || 0, light = ["1", "star"].includes(ask.get("light")) ? ask.get("light") : "";
     let own = !info.moved && OWN.test(ask.get("own")) && (!info.own || ask.get("own") === info.own) ? ask.get("own") : "";
+    const go = !!info.moved && !!info.next && !!info.own && ask.get("own") === info.own;         // 確認用の画面は、新しい部屋へ移す
     let rest = info.moved ? "moved" : was && was !== session && !(own && info.own && session) ? "ended" : "";      // 切れている間に、見ていた撮影が終わっていた
     if (own) {
       const claims = this.open().filter((viewer) => mark(viewer).own), same = claims.filter((viewer) => mark(viewer).own === own);
@@ -519,15 +544,15 @@ export class Room extends DurableObject {
       const spare = [...old.filter((viewer) => mark(viewer).rest), ...old.filter((viewer) => !mark(viewer).rest && this.heardAt(viewer) <= from)];
       if (rest || spare.length < over) {
         server.accept();
-        server.send(rest ? this.restState(info, rest) : this.blank({ full: true }));
+        server.send(rest ? this.restState(info, rest, "", go) : this.blank({ full: true }));
         server.close(1013, "full");
         return answer;
       }
       for (const viewer of spare.slice(0, over)) viewer.close(1013, "full");
     }
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ at: Date.now(), rest, own, since, light });
-    server.send(rest ? this.restState(info, rest, own) : this.state(info, { own, light }, true));
+    server.serializeAttachment({ at: Date.now(), rest, own, since, light, go });
+    server.send(rest ? this.restState(info, rest, own, go) : this.state(info, { own, light }, true));
     return answer;
   }
 

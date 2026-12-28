@@ -40,6 +40,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
      同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
      「自分の確認用」のQRコードで開いた1画面は、次の撮影も自動でつながり、満員でも入れる。ほかの画面とは分けて数える
+     組に名前を付けると、見る人の画面と★一覧に出る。選んだ人の数を見て、もうすぐ選べなくなると軽い画面に知らせることもできる
  19. ★を付けた写真のファイル番号を「★一覧」に残す（/view だけ。起動し直しても残る。コピーできる）
      「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
  20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
@@ -285,7 +286,7 @@ def far_plan() -> tuple:
 
 far = FarSender and FarSender.load(lambda: shared.photos, far_plan, stop,
                                    lambda number: "-".join(f"{part:0{size}d}" for part, size in zip(shared.names.get(number, ()), (3, 4))),
-                                   lambda people: stars.take(people))
+                                   lambda people: stars.take(people, getattr(far, "began", 0)))
 
 
 class TestLog:
@@ -488,7 +489,8 @@ class Stars:
     def __init__(self):
         self.lock = threading.Lock()
         self.rows = []          # 手元で付けた★
-        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★, "best": そのうちベストに選んだ [★, 何組目か]}
+        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★, "best": そのうちベストに選んだ [★, 何組目か, どの撮影か]}
+        self.titles = {}        # (どの撮影か, 何組目か) → 組の名前。どの撮影かは、送り始めた時刻（ミリ秒）
         self.lost = set()       # 番号が分からず一覧に入れられないと、もう知らせた (人の見分け, 写真の番号)
 
     def load(self):
@@ -498,27 +500,44 @@ class Stars:
                 data = {"mine": data, "far": {}}
             rows = self._rows(data["mine"])
             people = {str(key): {"name": str(person["name"]), "rows": self._rows(person["rows"]),
-                                 "best": [[self._rows([row])[0], int(group)] for row, group in person.get("best", [])]}
+                                 "best": [[self._rows([row])[0], int(group), int(shoot)] for (row, group), shoot in
+                                          zip(person.get("best", []), person.get("shoots") or [0] * len(person.get("best", [])))]}
                       for key, person in data["far"].items()}
+            titles = {(int(shoot), int(group)): str(name) for shoot, group, name in data.get("titles") or []}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return
         with self.lock:
-            self.rows, self.far = rows, people
+            self.rows, self.far, self.titles = rows, people, titles
 
     @staticmethod
     def _rows(rows) -> list:
         return [[str(day), int(folder), int(file)] for day, folder, file in rows]
 
     def _save(self, rows: list, people: dict) -> bool:
+        used = {(shoot, group) for person in people.values() for _, group, shoot in person["best"]}
+        latest = max((shoot for shoot, _ in self.titles), default=0)
+        titles = {key: name for key, name in self.titles.items() if key in used or key[0] == latest}
+        # best は、組の名前を知らない前の版でも読める形のままにする
+        saved = {key: {**person, "best": [best[:2] for best in person["best"]], "shoots": [best[2] for best in person["best"]]}
+                 for key, person in people.items()}
         try:            # 書いている途中で落ちても、前の一覧を壊さない
             draft = STARS_FILE.with_name("remote_stars.new.json")
-            draft.write_text(json.dumps({"mine": rows, "far": people}, ensure_ascii=False), "utf-8")
+            draft.write_text(json.dumps({"mine": rows, "far": saved, "titles": [[*key, name] for key, name in titles.items()]},
+                                        ensure_ascii=False), "utf-8")
             os.replace(draft, STARS_FILE)
         except OSError as err:
             print(f"★一覧を保存できません（{err}）", flush=True)
             return False
-        self.rows, self.far = rows, people
+        self.rows, self.far, self.titles = rows, people, titles
         return True
+
+    def title(self, shoot: int, group: int, name: str):
+        """組の名前を覚える。空なら忘れる。"""
+        with self.lock:
+            self.titles[shoot, group] = name
+            if not name:
+                del self.titles[shoot, group]
+            self._save(self.rows, self.far)
 
     @staticmethod
     def row(number: int, folder: int, file: int) -> list:
@@ -530,7 +549,7 @@ class Stars:
             return on == (row in self.rows) or self._save(
                 sorted(self.rows + [row]) if on else [old for old in self.rows if old != row], self.far)
 
-    def take(self, people: list):
+    def take(self, people: list, shoot: int = 0):
         """遠くの画面の★を受け取る。届くのは今回送った写真の分だけなので、前の撮影の分は残す。"""
         lost = {(key, number): name for key, name, marks, _ in people for number, file, on in marks if on and not file}
         fresh = [name for mark, name in lost.items() if mark not in self.lost]
@@ -548,7 +567,7 @@ class Stars:
                     row = self.row(number, *map(int, file.split("-")))
                     if on != (row in rows):
                         rows = rows + [row] if on else [old for old in rows if old != row]
-                    best = [old for old in best if old[0] != row] + ([[row, tops[number]]] if on and number in tops else [])
+                    best = [old for old in best if old[0] != row] + ([[row, tops[number], shoot]] if on and number in tops else [])
                 after[key] = {"name": name, "rows": sorted(rows), "best": sorted(best)}
             if after != self.far:
                 self._save(self.rows, after)
@@ -595,11 +614,14 @@ class Stars:
         def plain(rows):
             return self._list(rows, lambda row: f"{row[2]:04d}", " ")
 
-        many = any(group > 1 for _, _, best in people for _, group in best)
+        many = any(group > 1 or (shoot, group) in self.titles for _, _, best in people for _, group, shoot in best)
         parts = []
         for name, rows, best in people:
-            for group in sorted({group for _, group in best}):
-                parts.append((f"{name}のベスト" + (f"（{group}組目）" if many else ""), plain([row for row, of in best if of == group])))
+            groups = {}         # 見出し → 写真。古い撮影の、早い組から
+            for row, group, shoot in sorted(best, key=lambda one: (one[2], one[1], one[0])):
+                groups.setdefault(self.titles.get((shoot, group)) or f"{group}組目", []).append(row)
+            for title, chosen in groups.items():
+                parts.append((f"{name}のベスト" + (f"（{title}）" if many else ""), plain(chosen)))
             parts.append((name, plain(rows)))
         if len(people) == 1 and people[0][0] == "自分":
             return parts[0][1]
@@ -1580,6 +1602,13 @@ PAGE = """<!DOCTYPE html>
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
   #farKind { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   #far #farKind button { margin:0; padding:0 4px; font-size:13px; }
+  #farSets label { display:block; margin:12px 0 4px; font-size:14px; font-weight:600; }
+  #farSets input { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#000; color:#fff; font:inherit; font-size:16px;
+    -webkit-user-select:text; user-select:text; }
+  #farSets p { margin:6px 0 0; font-size:13px; }
+  #farOld { margin-top:16px; padding-top:4px; border-top:1px solid #3a3a3c; }
+  #far #farSets button { font-size:14px; }
+  #farSets button.on { background:#ffe11a; color:#201c00; }
   #farOnly.on { background:#ffe11a !important; color:#201c00; }
   #farKind button.on { background:#ffe11a; color:#201c00; }
   #farHint { margin-top:10px !important; }
@@ -1779,8 +1808,13 @@ PAGE = """<!DOCTYPE html>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
 <div id="farOn"><div id="farKind"><button id="farLight">軽い画面（★だけ）</button><button id="farBest">軽い画面（ベストも）</button><button id="farGive">モニター用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
-<button id="farCopy">アドレスをコピー</button><button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
-<div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
+<button id="farCopy">アドレスをコピー</button>
+<div id="farSets" hidden><label for="farTitle1">今の組の名前（見る人の画面にも出ます）</label><input id="farTitle1" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks1"></p>
+<div id="farOld"><label for="farTitle0">前の組の名前</label><input id="farTitle0" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks0"></p>
+<button id="farSoonOld" aria-pressed="false">前の組はもうすぐ締め切ると知らせる</button></div>
+<button id="farSoonAll" aria-pressed="false">全部もうすぐ締め切ると知らせる</button></div>
+<button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
+<div id="farOff"><button id="farGo">送り始める</button><button id="farNew">人に渡すアドレスを新しくする</button><button id="farNewAll">確認用のアドレスも新しくする</button></div>
 <button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
 <div id="testForm"><p id="testNote"></p><label for="testIphone">今のiPhoneの電池残量</label><select id="testIphone"></select>
@@ -3458,7 +3492,7 @@ function drawFar(info) {
   const on = info.on, busy = info.ending;
   $('farOn').hidden = !on;
   $('farOff').hidden = on;
-  $('farGo').disabled = $('farNew').disabled = busy;
+  $('farGo').disabled = $('farNew').disabled = $('farNewAll').disabled = busy;
   $('farNote').textContent = info.note || '撮った写真をネットの置き場へ送り、離れた場所の画面に出します。アドレスを知っている人は、だれでも見られます。写真は「終える」を2回押すか、24時間たつと消えます。';
   const count = $('farCount');
   count.hidden = !on || info.bad || info.viewers == null;
@@ -3478,8 +3512,39 @@ function drawFar(info) {
   $('farCode').setAttribute('d', { Mine: info.ownCode, Light: info.lightCode, Best: info.bestCode, Give: info.code }[kind]);
   $('farText').textContent = { Mine: info.ownAddress, Light: info.lightAddress, Best: info.bestAddress, Give: info.address }[kind];
   $('farTurn').hidden = !info.set;          // 前の版の far_send.py には、組がない
-  if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目　' + info.note;
+  if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目' + (info.title ? '「' + info.title + '」' : '') + '　' + info.note;
+  $('farSets').hidden = info.title == null;         // 前の版の far_send.py には、組の名前がない
+  $('farNewAll').hidden = info.title == null;
+  if (info.title == null) return;
+  $('farOld').hidden = info.set < 2;
+  for (const [back, title, picks] of [[1, info.title, info.picks], [0, info.oldTitle, info.oldPicks]]) {
+    const box = $('farTitle' + back);
+    if (document.activeElement !== box) { box.value = title; box.dataset.set = info.set - 1 + back; box.dataset.was = title; }
+    box.placeholder = info.set - 1 + back + '組目';
+    $('farPicks' + back).textContent = picksText(picks);
+  }
+  press('farSoonOld', info.closing === 'old');
+  press('farSoonAll', info.closing === 'all');
+  $('farSoonOld').textContent = info.closing === 'old' ? '前の組の締め切りを知らせています' : '前の組はもうすぐ締め切ると知らせる';
+  $('farSoonAll').textContent = info.closing === 'all' ? '締め切りを知らせています' : '全部もうすぐ締め切ると知らせる';
 }
+function picksText(picks) {
+  if (!picks || !picks.best && !picks.star) return '選んだ人はまだいません';
+  const min = picks.ago == null ? null : Math.floor(picks.ago / 60);
+  return ['ベストを選んだ人 ' + picks.best + '人', '★だけの人 ' + picks.star + '人'].join('、')
+    + (min == null ? '' : '。最後に選んだのは' + (min < 1 ? '1分以内' : min < 60 ? min + '分前' : '1時間以上前'));
+}
+for (const id of ['farTitle1', 'farTitle0']) {
+  const box = $(id), keep = () => {
+    if (box.value.trim() === box.dataset.was) return;
+    box.dataset.was = box.value.trim();
+    return box.saving = askFar('name&set=' + box.dataset.set + '&name=' + encodeURIComponent(box.value));
+  };
+  box.onblur = box.keep = keep;
+  box.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); box.blur(); } };     // 漢字の変換を決めるEnterは除く
+}
+$('farSoonOld').onclick = () => askFar('soon&what=old');
+$('farSoonAll').onclick = () => askFar('soon&what=all');
 let turnTimer = 0;
 function resetTurn() {
   clearTimeout(turnTimer);
@@ -3511,7 +3576,8 @@ for (const kind of ['Light', 'Best', 'Give', 'Mine']) $('far' + kind).onclick = 
 $('farBtn').onclick = () => {
   farKind = 'Light';        // 間違えて確認用を渡さないように、いつも人に渡す用から始める
   $('farCopy').textContent = 'アドレスをコピー';
-  $('farNew').textContent = '新しいアドレスにする';
+  $('farNew').textContent = '人に渡すアドレスを新しくする';
+  $('farNewAll').textContent = '確認用のアドレスも新しくする';
   resetTurn();
   resetStop();
   $('farOn').hidden = $('farOff').hidden = $('farCount').hidden = true;
@@ -3533,17 +3599,23 @@ $('farOnly').onclick = () => askFar('only');
 $('farTurn').onclick = async () => {        // 前の前の組は消えるので、2回押してもらう
   if (!$('farTurn').dataset.sure) {
     $('farTurn').dataset.sure = 1;
-    $('farTurn').textContent = farInfo && farInfo.set > 1 ? 'もう一度押すと次の組へ（' + (farInfo.set - 1) + '組目の写真は消えます）' : 'もう一度押すと次の組へ';
+    $('farTurn').textContent = farInfo && farInfo.set > 1 ? 'もう一度押すと次の組へ（' + (farInfo.oldTitle ? '「' + farInfo.oldTitle + '」' : farInfo.set - 1 + '組目') + 'の写真は消えます）' : 'もう一度押すと次の組へ';
     clearTimeout(turnTimer);
     turnTimer = setTimeout(resetTurn, 6000);
     return;
   }
   resetTurn();
+  if (document.activeElement.blur) document.activeElement.blur();      // 名前の欄に入力したままなら、先に今の組の名前として残す
+  await $('farTitle1').saving;
   await askFar('turn');
 };
 $('farNew').onclick = async () => {
   await askFar('new');
-  $('farNew').textContent = '新しくしました（確認用も開き直します）';
+  $('farNew').textContent = '新しくしました' + (farInfo && farInfo.title == null ? '（確認用も開き直します）' : '（確認用はそのまま使えます）');
+};
+$('farNewAll').onclick = async () => {
+  await askFar('all');
+  $('farNewAll').textContent = '新しくしました（確認用も開き直します）';
 };
 $('farCopy').onclick = async () => {
   let ok = false;
@@ -3555,7 +3627,10 @@ $('farCopy').onclick = async () => {
 };
 $('farEnd').onclick = () => $('far').close();
 $('far').onclick = e => { if (e.target === $('far')) $('far').close(); };
-$('far').onclose = () => clearTimeout(farTimer);
+$('far').onclose = () => {
+  if (farInfo && farInfo.title != null) for (const back of [1, 0]) $('farTitle' + back).keep();        // 入力したまま閉じても、名前を残す
+  clearTimeout(farTimer);
+};
 
 $('test').onclick = e => { if (e.target === $('test')) $('test').close(); };   // 外側を押したら閉じる
 
@@ -3729,7 +3804,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"", "text/plain", 200 if here else 403)
             return
         if url.path == "/api/far":
-            act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn, "only": far.light_only}.get(query.get("act", [""])[0]) if far else None
+            given = {key: query.get(key, [""])[0] for key in ("act", "set", "name", "what")}
+            if far and given["act"] == "name" and given["set"].isdigit() and hasattr(far, "title"):
+                done = far.title(int(given["set"]), given["name"])
+                if done:
+                    stars.title(far.began, int(given["set"]), far.titles[int(given["set"])])
+                self._send(json.dumps(far.info()).encode(), "application/json", 200 if done else 409)
+                return
+            act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn, "only": far.light_only,
+                   **({"soon": lambda: far.close_soon(given["what"]), "all": lambda: far.renew(True)} if hasattr(far, "title") else {})}.get(query.get("act", [""])[0]) if far else None
             if act:
                 act()
             self._send(json.dumps(far.info()).encode() if act else b"", "application/json", 200 if act else 409)
