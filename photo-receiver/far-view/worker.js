@@ -23,7 +23,7 @@
 //          写真の一覧（photos）は、つないだ時と、減った時だけ入れる。1枚増えた時は、その1枚だけを add に入れる
 //   GET    /api/<部屋>/photo/<番号>    写真。?light=1 なら縮めた写真（なければ元の写真）
 //   GET    /api/<部屋>/thumbs?ids=<番号,番号,…>    一覧に並べる小さい写真を、まとめて60枚まで。
-//          1行目が [[番号, 大きさ（ないものは0）, 写真の向き], …]、その後ろに中身が続く
+//          1行目が [[番号, 大きさ（ないものは0）, 写真の向き, 向きを直す前の横÷縦], …]、その後ろに中身が続く
 //
 // 組: iPhoneの「次の組へ」で1つ進む。見る側の画面は、つないだまま次の組へ替わる。直前の組の写真だけは、次に進むまで選べるように残し、
 //     その前の組は消す。写真は1組300枚まで残し、あふれたら★のない古い写真から消す。ベストは1人が1組に10枚まで
@@ -85,11 +85,15 @@ function* segments(bytes, start) {
     at = end;
   }
 }
-// カメラが写真の見出しに入れた、小さい写真（いくつかあれば大きい方）と、写真の向き（Exifの1〜8）
+// カメラが写真の見出しに入れた、小さい写真（いくつかあれば大きい方）と、写真の向き（Exifの1〜8）と、横÷縦
 function smallPhoto(data) {
   const bytes = new Uint8Array(data);
-  let small = null, turn = 1;
+  let small = null, turn = 1, shape = 1.5;
   for (const [kind, from, to] of segments(bytes, 0)) {
+    if (kind >= 0xc0 && kind <= 0xc2 && to - from > 5) {        // 高さと幅が2バイトずつ
+      const [high, wide] = [bytes[from + 1] << 8 | bytes[from + 2], bytes[from + 3] << 8 | bytes[from + 4]];
+      if (high && wide) shape = Math.round(wide / high * 1000) / 1000;
+    }
     if (kind !== 0xe1 || String.fromCharCode(...bytes.subarray(from, from + 4)) !== "Exif") continue;
     const view = new DataView(data, from + 6, to - from - 6), little = view.getUint16(0) === 0x4949;
     try {
@@ -109,7 +113,7 @@ function smallPhoto(data) {
       if (end + 1 < to && end + 2 - at > (small?.byteLength || 0)) small = data.slice(at, end + 2);
     }
   }
-  return { small, turn: turn >= 1 && turn <= 8 ? turn : 1 };
+  return { small, turn: turn >= 1 && turn <= 8 ? turn : 1, shape };
 }
 
 async function digest(value) {
@@ -288,8 +292,8 @@ export class Room extends DurableObject {
       await this.store.put(`light:${id}`, data);
       return this.keep(info, photo, "all");
     }
-    const { small, turn } = smallPhoto(data);
-    const photo = { ...old, id, at, file, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE), size: data.byteLength, set: set || info.set, turn };
+    const { small, turn, shape } = smallPhoto(data);
+    const photo = { ...old, id, at, file, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE), size: data.byteLength, set: set || info.set, turn, shape };
     const pieces = Object.fromEntries(this.names(photo).map((name, i) => [name, data.slice(i * PIECE, (i + 1) * PIECE)]));
     await this.store.put(small ? { ...pieces, [`small:${id}`]: small } : pieces);
     await this.keep(info, photo, late && old?.light ? "big" : "all");
@@ -317,7 +321,7 @@ export class Room extends DurableObject {
     const { photos } = await this.info(), wanted = photos.filter((p) => ids.includes(p.id));
     const found = wanted.length ? await this.store.get(wanted.map((p) => `small:${p.id}`)) : new Map();
     const parts = wanted.map((p) => found.get(`small:${p.id}`) || new ArrayBuffer(0));
-    return new Blob([JSON.stringify(wanted.map((p, i) => [p.id, parts[i].byteLength, p.turn || 1])) + "\n", ...parts]).arrayBuffer();
+    return new Blob([JSON.stringify(wanted.map((p, i) => [p.id, parts[i].byteLength, p.turn || 1, p.shape || 1.5])) + "\n", ...parts]).arrayBuffer();
   }
 
   async remove(photos) {
