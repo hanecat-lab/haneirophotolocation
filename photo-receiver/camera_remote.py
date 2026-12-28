@@ -154,6 +154,7 @@ CARD_LOW = (0, 50, 200)     # カードの残りがここまで減ったら、1�
 LONG_SECONDS = 2            # これ以上の露光は、残り時間を画面に出す
 SHOT_SECONDS = 2 * 900 + 120    # 撮り終わるのを待つ長さ。一番長い露光（15分）と、同じだけかかるノイズ低減の分
 WORKING = (BUSY, 0xA200, 0xA201, 0xA202)    # カメラが撮影中・処理中のときの返事
+TWIN_SECONDS = 120          # RAW+JPEGの2つ目のファイルが、これより早く届いたら、同じ写真とみなす
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト記録。始めるたびに新しくなる
 STARS_FILE = Path(__file__).resolve().parent / "remote_stars.json"   # ★を付けた写真のファイル番号
@@ -1033,7 +1034,7 @@ def fetch_photo(camera: RemoteCamera, handle: int, number: int):
         if name:
             shared.names[number] = name
         shared.add_photo(data, number)
-        print(f"写真を受け取りました（{len(data) / 1024:.0f}KB、"
+        print(f"写真を受け取りました（番号 {handle:08X}、{len(data) / 1024:.0f}KB、"
               f"{time.monotonic() - began:.1f}秒）", flush=True)
     except Refused as err:
         shared.set(notice=f"撮れましたが、写真を取り出せません（{err}）", failed="撮れましたが、写真を取り出せませんでした")
@@ -1048,6 +1049,17 @@ class Burst:
     def __init__(self):
         self.waiting, self.todo = [], []    # 選ぶ前の写真と、受け取ると決めた写真
         self.last_at = None
+        self.names = {}                     # 届いた写真の名前と、届いた時刻
+
+    def is_twin(self, handle: int, at: float) -> bool:
+        """RAW+JPEGで、同じ写真のもう1つのファイルなら True。先に届いた方（ふつうはJPEG）だけを出す。"""
+        name = photo_name(handle)
+        self.names = {old: when for old, when in self.names.items() if at - when < TWIN_SECONDS}
+        if name in self.names:
+            return True
+        if name:
+            self.names[name] = at
+        return False
 
     def is_first(self, photo: tuple, at: float) -> bool:
         """連写の1枚目（1枚だけの撮影も）なら、待たずに見せるために True。"""
@@ -1375,6 +1387,9 @@ def work(camera: RemoteCamera):
                 camera.poll_events()
             while not camera.added.empty():
                 handle, number, at = camera.added.get()
+                if burst.is_twin(handle, at):
+                    print(f"同じ写真のもう1つのファイルは受け取りません（番号 {handle:08X}。カードにはあります）", flush=True)
+                    continue
                 if not (shared.left and shared.gap >= REST_GAP):
                     shared.touch()
                 shared.failed = ""
