@@ -898,6 +898,28 @@ def raw_preview_place(read) -> tuple:
     return best
 
 
+def raw_turn(read) -> int:
+    """RAW（NEF）に書かれた、写真の回し方（1・3・6・8）。なければ 1。"""
+    head = read(0, 8)
+    order = "<" if head[:2] == b"II" else ">"
+    place = struct.unpack_from(order + "I", head, 4)[0]
+    count = struct.unpack(order + "H", read(place, 2))[0]
+    table = read(place + 2, count * 12)
+    for i in range(count):
+        tag, _, _, value = struct.unpack_from(order + "HHIH", table, i * 12)
+        if tag == 0x112:
+            return value if value in (3, 6, 8) else 1
+    return 1
+
+
+def with_turn(jpeg: bytes, turn: int) -> bytes:
+    """RAWの中のJPEGには向きが書かれておらず、縦の写真が横に寝てしまうので、向きを書き足す。"""
+    if turn == 1 or jpeg[:2] != b"\xff\xd8" or photo_turn(jpeg) != 1:
+        return jpeg
+    exif = b"Exif\0\0II*\0" + struct.pack("<IHHHIHHI", 8, 1, 0x112, 3, 1, turn, 0, 0)
+    return jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + jpeg[2:]
+
+
 def photo_facts(read) -> tuple:
     """写真に書き込まれた (露光の秒数, 絞り, ISO感度)。分からない値は None。read は、EXIF（RAWなら先頭）からの位置で読む。"""
     try:
@@ -950,7 +972,7 @@ def read_photo(camera: RemoteCamera, handle: int) -> tuple:
     if head[:4] in (b"II*\0", b"MM\0*"):
         place, length = raw_preview_place(read)
         if length:
-            return read(place, length), photo_facts(read)
+            return with_turn(read(place, length), raw_turn(read)), photo_facts(read)
     raise Refused(f"表示できない種類のファイル（先頭 {head.hex(' ')}）")
 
 
