@@ -10,6 +10,7 @@
 見る画面には、元の大きさで出す「モニター用」と、縮めた写真だけを受け取る「軽い画面」（★だけのものと、ベストも選べるもの）がある。写真を縮めるのは、iPhoneに出ているリモコンの画面で、
 縮めた写真を先に送る。画面が閉じていて縮められない時は、元の写真を軽い画面にも出す。
 続けて何組も撮る時は「次の組へ」で区切る。見る画面はつないだまま替わり、直前の組だけは、次に区切るまで選べる。
+組には名前を付けられる。消す前に、選んだ人の数と最後に選ばれた時刻を見たり、もうすぐ選べなくなると軽い画面に知らせたりできる。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
 
@@ -89,6 +90,10 @@ class FarSender:
         self.set = int(self.state.get("set") or 1)          # 何組目か
         self.set_at = int(self.state.get("set_at") or 0)    # この組を始めた時刻（ミリ秒）。これより前の写真は、前の組に入れる
         self.told_set = 0       # 置き場に知らせた組
+        self.began = int(self.state.get("began") or 0)      # この撮影を始めた時刻（ミリ秒）。組の名前を、前の撮影の分と混ぜないため
+        self.titles = {int(number): str(name) for number, name in (self.state.get("titles") or {}).items()}     # 何組目か → 名前
+        self.closing = str(self.state.get("closing") or "")     # もうすぐ選べなくなると知らせている組（"old" 前の組、"all" 全部）
+        self.picks = {}         # 人の見分け → {何組目か: (★の数, ベストの数, 最後に選んだ時刻か None)}
         self.only = bool(self.state.get("only"))    # 縮めた写真だけを送るか（モニター用を使わない）
         self.old = [str(room) for room in self.state.get("old") or []]      # 使わなくなったと、まだ知らせていない前のアドレス
         if self.on and not 0 <= time.time() - self.state.get("seen", 0) < RESUME_SECONDS:
@@ -105,6 +110,7 @@ class FarSender:
     def save(self):
         self.saved_at = time.monotonic()
         STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on, "only": self.only, "set": self.set, "set_at": self.set_at,
+                                          "began": self.began, "titles": self.titles, "closing": self.closing,
                                           "ending": self.ending, "old": self.old, "seen": time.time()}), "utf-8")
 
     # ---- ブラウザから ----
@@ -116,6 +122,7 @@ class FarSender:
             self.sent, self.fails, self.denied, self.told, self.viewers = 0, 0, False, None, None
             self.stars_rev, self.drop_stars, self.own_open = "", False, False
             self.queue, self.set, self.set_at, self.told_set, self.plain, self.big = {}, 1, 0, 0, 0, None
+            self.began, self.titles, self.closing, self.picks = int(time.time() * 1000), {}, "", {}
             self.on = True
             self.save()
         self.wake.set()
@@ -128,9 +135,37 @@ class FarSender:
                 return False
             self.waiting()
             self.set, self.set_at, self.sent = self.set + 1, int(time.time() * 1000), 0
+            self.closing = ""
             self.save()
         self.wake.set()
         return True
+
+    def title(self, group: int, name: str) -> bool:
+        """組に名前を付ける。空なら、名前をなくす。見る人の画面に出ている、今の組と前の組だけ。"""
+        with self.lock:
+            if not self.on or group not in (self.set, self.set - 1) or group < 1:
+                return False
+            self.titles[group] = " ".join(name.split())[:20]
+            self.save()
+        self.wake.set()
+        return True
+
+    def close_soon(self, what: str) -> bool:
+        """もうすぐ選べなくなると、軽い画面に知らせる。what は "old"（前の組）か "all"（全部）。同じものをもう一度頼むと、やめる。"""
+        with self.lock:
+            if not self.on or what not in ("old", "all") or what == "old" and self.set < 2:
+                return False
+            self.closing = "" if self.closing == what else what
+            self.save()
+        self.wake.set()
+        return True
+
+    def picked(self, group: int):
+        """その組を選んだ人のまとめ。best はベストまで選んだ人、star は★だけの人の数、ago は最後に選ばれてからの秒数。"""
+        found = [sets[group] for sets in list(self.picks.values()) if sets.get(group) and sets[group][0]]
+        times = [sets[group][2] for sets in list(self.picks.values()) if sets.get(group) and sets[group][2]]
+        return {"best": sum(best > 0 for _, best, _ in found), "star": sum(not best for _, best, _ in found),
+                "ago": max(0, round(time.time() - max(times))) if times else None}
 
     def light_only(self) -> bool:
         """縮めた写真だけを送るかを替える。"""
@@ -174,14 +209,18 @@ class FarSender:
         self.wake.set()
         return True
 
-    def renew(self) -> bool:
-        """見る人に渡すアドレスを作り直す。前のアドレスでは見られなくなり、開くとその案内が出る。"""
+    def renew(self, own: bool = False) -> bool:
+        """人に渡すアドレスを作り直す。前のアドレスでは見られなくなり、開くとその案内が出る。確認用の画面だけは、新しい方へ自動で移る。
+
+        own なら確認用の合言葉も替え、確認用の画面も移らないようにする（確認用を人に渡してしまった時のため）。"""
         with self.lock:
             if self.on or self.ending:
                 return False
             self.old = [*self.old, self.room][-20:]
             self.fails = 0
-            self.room, self.own = secrets.token_urlsafe(18), secrets.token_urlsafe(12)
+            self.room = secrets.token_urlsafe(18)
+            if own:
+                self.own = secrets.token_urlsafe(12)
             self.save()
         self.wake.set()
         return True
@@ -237,6 +276,8 @@ class FarSender:
                 "lightAddress": light if self.on else "", "lightCode": qr_path(light) if self.on else "",
                 "bestAddress": best if self.on else "", "bestCode": qr_path(best) if self.on else "",
                 "big": self.big if self.on else None,
+                "title": self.titles.get(self.set, ""), "oldTitle": self.titles.get(self.set - 1, ""), "closing": self.closing,
+                "picks": self.picked(self.set), "oldPicks": self.picked(self.set - 1) if self.set > 1 else None,
                 "ownAddress": own if self.on else "", "ownCode": qr_path(own) if self.on else "",
                 "limit": self.viewers[1] if self.viewers else None}
 
@@ -276,7 +317,9 @@ class FarSender:
     def beat(self, **news):
         """つながっていることと今の様子を知らせ、見ている画面の数と、新しい★を受け取る。"""
         drop = self.drop_stars
-        answer = self.call("POST", "/beat", json.dumps({**news, "set": self.set, "own": self.own, "stars": self.stars_rev, "drop": drop}).encode())
+        titles = {group: self.titles[group] for group in (self.set - 1, self.set) if self.titles.get(group)}
+        answer = self.call("POST", "/beat", json.dumps({**news, "set": self.set, "own": self.own, "stars": self.stars_rev, "drop": drop,
+                                                              "titles": titles, "closing": self.closing}).encode())
         try:
             answer = json.loads(answer)
             self.read_viewers(answer["viewers"])
@@ -287,7 +330,13 @@ class FarSender:
             if self.drop_stars and not drop:        # 待つ間に、消すよう頼まれた。古い★は受け取らない
                 return
             self.drop_stars = False
+            if drop:
+                self.picks = {}
             if stars:
+                for person in stars["people"]:
+                    self.picks[str(person["key"])] = {
+                        int(group): (int(on), int(best), None if ago is None else time.time() - ago)
+                        for group, on, best, ago in person.get("sets") or []}
                 self.on_stars([(str(person["key"]), " ".join(str(person["name"]).split())[:20],
                                 [(int(number), str(file), bool(on)) for number, file, on in person["marks"]],
                                 {int(number): int(group) for number, group in person.get("best") or []})
@@ -304,7 +353,7 @@ class FarSender:
     def leave_old(self):
         """前のアドレスを1つ、使わなくなったことにする。残っている写真も消える。"""
         room = self.old[0]
-        self.call("DELETE", "?moved=1", room=room)
+        self.call("DELETE", f"?moved=1&own={self.own}&next={self.room}", room=room)
         with self.lock:
             self.old = [other for other in self.old if other != room]
             self.save()
@@ -329,7 +378,8 @@ class FarSender:
         waiting = self.next_photo()
         left, total, shoot_at, look, busy, battery, trouble = self.plan()
         group = self.set
-        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble, group)
+        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble, group, self.closing,
+                                       self.titles.get(group, ""), self.titles.get(group - 1, ""))
         if busy:
             self.busy_at = now
         busy = now - self.busy_at <= IDLE_SECONDS
