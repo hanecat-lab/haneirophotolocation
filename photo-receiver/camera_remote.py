@@ -46,7 +46,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  21. 「構図」を押すと、三分割線と、9:16・4:5・1:1の枠を映像に重ねる（端末ごとに覚える。撮った写真は切り抜かない）
  22. 写真を見ているとき、撮ったときのシャッタースピード・絞り・ISO感度を出す。2枚を比べるときは、違う値を黄色にする（/view だけ）
  23. 「白とび」を押すと、写真の白く飛んだ所を赤いしま模様で示す（/view だけ。端末ごとに覚える。写真そのものは変えない）
- 24. ★を付けた写真は、リモコンを止めても残す（新しい50枚まで。次に起動したときも見返せる）
+ 24. ★を付けた写真は、リモコンを止めても残す（新しい100枚まで。次に起動したときも見返せる）
  25. いつもは使わないボタン（遠くへ送る・自動停止・テスト・反転・映像の向き）は「その他」にまとめる
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
@@ -156,8 +156,8 @@ QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1�
 TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト記録。始めるたびに新しくなる
 STARS_FILE = Path(__file__).resolve().parent / "remote_stars.json"   # ★を付けた写真のファイル番号
 SHELF_DIR = Path(__file__).resolve().parent / "remote_photos"      # ★を付けた写真の控え
-SHELF_PHOTOS = 50           # 控えを残す枚数。あふれたら古い写真から消す（番号は★一覧に残る）
-SHELF_BYTES = 200 * 1024 * 1024
+SHELF_PHOTOS = 100          # 控えを残す枚数。あふれたら古い写真から消す（番号は★一覧に残る）
+SHELF_BYTES = 400 * 1024 * 1024
 TEST_ROW_SECONDS = 60       # 電池と映像の速さを残す間隔（細かく書くと、それ自体が電池を使う）
 TEST_PAUSE_SECONDS = 10     # 1秒ごとの見回りがこれ以上空いたら、リモコンが止まっていたとみなす
 TEST_RESUME_SECONDS = 3600  # 途中で落ちても、この間に起動し直せばテストを続ける
@@ -1557,8 +1557,8 @@ PAGE = """<!DOCTYPE html>
   #test .ask div { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
   #save #saveGrid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; max-height:44vh; overflow:auto; }
   #save #saveGrid button { position:relative; min-height:0; margin:0; padding:0; aspect-ratio:1; border-radius:10px; overflow:hidden; background:#000; }
-  #saveGrid img { width:100%; height:100%; object-fit:cover; opacity:.45; }
-  #saveGrid .on img { opacity:1; }
+  #saveGrid canvas { width:100%; height:100%; object-fit:cover; opacity:.45; }
+  #saveGrid .on canvas { opacity:1; }
   #saveGrid .on { outline:3px solid #ffe11a; outline-offset:-3px; }
   #saveGrid span { position:absolute; left:4px; bottom:4px; padding:1px 6px; border-radius:8px; background:rgba(0,0,0,.7); font-size:11px; }
   #save #saveGo { background:#ffe11a; color:#201c00; }
@@ -2338,7 +2338,7 @@ async function askStars(act) {
     $('starsText').value = await res.text();
     $('starsCopy').disabled = $('starsClear').disabled = !$('starsText').value;
     $('starsSave').hidden = !saveIds().length;
-    $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。手元で★を付けた写真も、新しい50枚まで見返せます。';
+    $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。手元で★を付けた写真も、新しい100枚まで見返せます。';
   } catch { $('starsNote').textContent = act ? '消せませんでした' : 'iPhoneに届きませんでした'; }
 }
 function resetStars() {
@@ -2377,20 +2377,26 @@ $('stars').onclick = e => { if (e.target === $('stars')) $('stars').close(); }; 
 
 // ===== ★の写真を、iPhoneの「写真」などへ渡す =====
 // 共有の画面は、押した直後にしか開けない。中身は、選んだ時に読んでおく
+const SAVE_ONCE = 30;               // 一度に渡す枚数。多すぎると、iPhoneのメモリが足りなくなる
 const saveFiles = new Map();        // 写真の番号 → 渡すファイル
 let savePicked = new Set(), saved = [], saveTurn = 0;
 try { saved = JSON.parse(localStorage.getItem('remoteSaved')) || []; } catch {}
 const saveIds = () => state ? state.photos.filter(id => liked().includes(id)) : [];
 const canShare = files => !!navigator.canShare && navigator.canShare({ files });
+function nextSave() {               // まだ渡していない写真。なければ、新しい方から
+  const ids = saveIds(), fresh = ids.filter(id => !saved.includes(id));
+  return (fresh.length ? fresh : ids).slice(0, SAVE_ONCE);
+}
 function drawSave() {
-  const ids = saveIds(), ready = [...savePicked].every(id => saveFiles.has(id));
+  const ready = [...savePicked].every(id => saveFiles.has(id));
   $('saveGrid').querySelectorAll('button').forEach(box => {
     const on = savePicked.has(+box.dataset.id);
     box.classList.toggle('on', on);
     box.setAttribute('aria-pressed', on);
     box.querySelector('span').hidden = !saved.includes(+box.dataset.id);
   });
-  $('saveAll').textContent = savePicked.size === ids.length ? '全部外す' : '全部選ぶ（' + ids.length + '枚）';
+  const next = nextSave();
+  $('saveAll').textContent = savePicked.size ? '選ぶのをやめる' : (next.some(id => saved.includes(id)) ? '新しい' : 'まだの') + next.length + '枚を選ぶ';
   $('saveGo').disabled = !savePicked.size || !ready;
   $('saveGo').textContent = !savePicked.size ? '写真を選んでください' : ready ? '選んだ' + savePicked.size + '枚を保存・共有' : '写真を用意しています';
 }
@@ -2422,23 +2428,41 @@ function markSaved(ids) {
   try { localStorage.setItem('remoteSaved', JSON.stringify(saved)); } catch {}
   drawSave();
 }
+async function drawThumbs() {        // 原寸のまま並べると重いので、1枚ずつ小さくする
+  for (const box of [...$('saveGrid').querySelectorAll('button')]) {
+    try {
+      const res = await fetch('/photo?id=' + box.dataset.id, { signal: AbortSignal.timeout(15000) });
+      if (!box.isConnected) return;
+      const small = await createImageBitmap(await res.blob(), { resizeWidth: 240, resizeQuality: 'medium' }), canvas = box.querySelector('canvas');
+      canvas.width = small.width;
+      canvas.height = small.height;
+      canvas.getContext('2d').drawImage(small, 0, 0);
+      small.close();
+    } catch {}
+    if (!box.isConnected) return;       // 閉じた
+  }
+}
 $('starsSave').onclick = () => {
-  const ids = saveIds(), fresh = ids.filter(id => !saved.includes(id));
+  const ids = saveIds();
   $('stars').close();
   $('saveNote').textContent = '写真を押して選びます。渡し終えた写真には「済」が付きます。';
   $('saveGrid').replaceChildren(...ids.map(id => {
-    const box = document.createElement('button'), img = new Image();
+    const box = document.createElement('button');
     box.dataset.id = id;
-    img.src = '/photo?id=' + id;
-    img.alt = (state.names[id] || '') + ' の写真';
-    box.append(img, Object.assign(document.createElement('span'), { textContent: '済' }));
-    box.onclick = () => pickSave(savePicked.has(id) ? [...savePicked].filter(x => x !== id) : [...savePicked, id]);
+    box.setAttribute('aria-label', (state.names[id] || '') + ' の写真');
+    box.append(document.createElement('canvas'), Object.assign(document.createElement('span'), { textContent: '済' }));
+    box.onclick = () => {
+      if (savePicked.has(id)) return pickSave([...savePicked].filter(x => x !== id));
+      if (savePicked.size >= SAVE_ONCE) return $('saveNote').textContent = '一度に渡せるのは' + SAVE_ONCE + '枚までです。渡し終えてから、次の写真を選んでください。';
+      pickSave([...savePicked, id]);
+    };
     return box;
   }));
   $('save').showModal();
-  pickSave(fresh.length ? fresh : []);
+  pickSave(ids.every(id => saved.includes(id)) ? [] : nextSave());
+  drawThumbs();
 };
-$('saveAll').onclick = () => pickSave(savePicked.size === saveIds().length ? [] : saveIds());
+$('saveAll').onclick = () => pickSave(savePicked.size ? [] : nextSave());
 $('saveGo').onclick = () => {
   const ids = [...savePicked].sort((a, b) => a - b), files = ids.map(id => saveFiles.get(id));
   const here = ['127.0.0.1', 'localhost'].includes(location.hostname);
