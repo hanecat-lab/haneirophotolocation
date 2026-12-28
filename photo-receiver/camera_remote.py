@@ -39,6 +39,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      横に構えているときは、前後の傾きも右の縦の目盛りに出す（縦に構えると、カメラが前後の傾きを送ってこない）
  18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
      同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
+     「自分の確認用」のQRコードで開いた1画面は、次の撮影も自動でつながり、満員でも入れる。ほかの画面とは分けて数える
  19. ★を付けた写真のファイル番号を「★一覧」に残す（/view だけ。起動し直しても残る。コピーできる）
      「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
  20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
@@ -1557,6 +1558,10 @@ PAGE = """<!DOCTYPE html>
   #test button, #far button, #stars button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
+  #farKind { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  #farKind button.on { background:#ffe11a; color:#201c00; }
+  #farHint { margin-top:10px !important; }
+  #farBtn { word-break:keep-all; }       /* 「1画面」の途中で折らない */
   #farCount b { font-size:26px; font-variant-numeric:tabular-nums; }
   #farCount small { display:block; font-size:12px; opacity:.75; }
   #far #farGo { background:#ffe11a; color:#201c00; }
@@ -1749,7 +1754,7 @@ PAGE = """<!DOCTYPE html>
 <button id="starsCopy">番号をコピー</button><button id="starsClear">一覧を消す</button><button id="starsEnd">閉じる</button></dialog>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
-<div id="farOn"><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
+<div id="farOn"><div id="farKind"><button id="farGive">人に渡す用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
 <button id="farCopy">アドレスをコピー</button><button id="farStop">終える（ネットの写真を消す）</button></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
 <button id="farEnd">閉じる</button></dialog>
@@ -1828,7 +1833,7 @@ function draw() {
   if (!lost && state.far) {
     press('farBtn', state.far.on);
     $('farBtn').textContent = state.far.ending ? '遠くの写真を消去中' : state.far.bad ? '遠くへ送れません' + (state.far.waiting ? '（' + state.far.waiting + '枚）' : '')
-      : state.far.on ? '遠くへ送信中' + (state.far.viewers == null ? '' : '　' + state.far.viewers + '画面') : '遠くへ送る';
+      : state.far.on ? '遠くへ送信中' + (state.far.viewers == null ? '' : '　' + state.far.viewers + '画面' + (state.far.own ? '＋確認用' : '')) : '遠くへ送る';
   }
   if (!lost) {
     $('restBtn').textContent = '自動停止 ' + (state.restAfter ? delayText(state.restAfter) : 'なし');
@@ -3279,8 +3284,9 @@ $('testCopy').onclick = async () => {
 $('testNew').onclick = () => showTestForm(false);
 $('testEnd').onclick = () => $('test').close();
 // ===== 遠くへ送る =====
-let farTimer = 0;
+let farTimer = 0, farInfo = null, farMine = false;      // farMine: 確認用のQRコードを出しているか
 function drawFar(info) {
+  farInfo = info;
   const on = info.on, busy = info.ending;
   $('farOn').hidden = !on;
   $('farOff').hidden = on;
@@ -3289,9 +3295,15 @@ function drawFar(info) {
   const count = $('farCount');
   count.hidden = !on || info.bad || info.viewers == null;
   count.querySelector('b').textContent = info.viewers;
-  count.querySelector('small').textContent = info.limit + '画面まで';
-  $('farCode').setAttribute('d', info.code);
-  $('farText').textContent = info.address;
+  count.querySelector('small').textContent = info.limit + '画面まで' + (info.own ? '。ほかに、確認用の画面がつながっています' : '');
+  const mine = farMine && !!info.ownCode;
+  $('farKind').hidden = $('farHint').hidden = !info.ownCode;        // 前の版の far_send.py には、確認用がない
+  press('farGive', !mine);
+  press('farMine', mine);
+  $('farHint').textContent = mine ? '次の撮影も自動で写真が出る、自分用の1画面です。人には渡さないでください。'
+    : '見る人に読み取ってもらいます。';
+  $('farCode').setAttribute('d', mine ? info.ownCode : info.code);
+  $('farText').textContent = mine ? info.ownAddress : info.address;
 }
 async function askFar(act) {
   clearTimeout(farTimer);
@@ -3304,7 +3316,13 @@ async function askFar(act) {
   clearTimeout(farTimer);
   if ($('far').open) farTimer = setTimeout(askFar, 1000);       // 開いている間は、送れたかを追いかける
 }
+for (const id of ['farGive', 'farMine']) $(id).onclick = () => {
+  farMine = id === 'farMine';
+  $('farCopy').textContent = 'アドレスをコピー';
+  if (farInfo) drawFar(farInfo);
+};
 $('farBtn').onclick = () => {
+  farMine = false;          // 間違えて確認用を渡さないように、いつも人に渡す用から始める
   $('farCopy').textContent = 'アドレスをコピー';
   $('farNew').textContent = '新しいアドレスにする';
   $('farOn').hidden = $('farOff').hidden = $('farCount').hidden = true;
@@ -3316,7 +3334,7 @@ $('farGo').onclick = () => askFar('start');
 $('farStop').onclick = () => askFar('end');
 $('farNew').onclick = async () => {
   await askFar('new');
-  $('farNew').textContent = '新しくしました（前のアドレスでは見られません）';
+  $('farNew').textContent = '新しくしました（確認用も開き直します）';
 };
 $('farCopy').onclick = async () => {
   let ok = false;

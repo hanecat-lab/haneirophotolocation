@@ -5,6 +5,7 @@
 同じ場所に置くと、リモコンに「遠くへ送る」が出る。far_view.txt がなければ何も変わらない。
 
 送るための鍵と、見る人に渡すアドレスは、最初に使うときにここで作り、far_view_state.json に残す。
+撮る人が自分で見る「確認用」の画面には、同じアドレスの後ろに合言葉を付けたものを使う（1画面だけ。次の撮影も自動で出て、満員でも入れる）。
 見る人が付けた★は、つながっている知らせの返事で受け取る（だれが、どの写真に付けたか）。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
@@ -55,6 +56,7 @@ class FarSender:
         self.done = set()       # 送ったか、送らないと決めた写真の番号
         self.sent = 0
         self.viewers = None     # 見ている画面の (数, 上限)。まだ分からなければ None
+        self.own_open = False   # 確認用の画面がつながっているか
         self.fails = 0          # 続けて失敗した回数
         self.denied = False
         self.beat_at, self.saved_at = 0.0, 0.0
@@ -67,6 +69,7 @@ class FarSender:
         except (OSError, ValueError, KeyError, TypeError):
             self.state = {}
             self.key, self.room = secrets.token_urlsafe(32), secrets.token_urlsafe(18)
+        self.own = str(self.state.get("own") or secrets.token_urlsafe(12))      # 確認用の画面の合言葉
         self.on = bool(self.state.get("on"))
         self.ending = bool(self.state.get("ending"))
         if self.on and not 0 <= time.time() - self.state.get("seen", 0) < RESUME_SECONDS:
@@ -82,7 +85,7 @@ class FarSender:
 
     def save(self):
         self.saved_at = time.monotonic()
-        STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "on": self.on,
+        STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on,
                                           "ending": self.ending, "seen": time.time()}), "utf-8")
 
     # ---- ブラウザから ----
@@ -92,7 +95,7 @@ class FarSender:
                 return self.on
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
             self.sent, self.fails, self.denied, self.told, self.viewers = 0, 0, False, None, None
-            self.stars_rev, self.drop_stars = "", False
+            self.stars_rev, self.drop_stars, self.own_open = "", False, False
             self.on = True
             self.save()
         self.wake.set()
@@ -111,7 +114,7 @@ class FarSender:
         with self.lock:
             if self.on or self.ending:
                 return False
-            self.room = secrets.token_urlsafe(18)
+            self.room, self.own = secrets.token_urlsafe(18), secrets.token_urlsafe(12)
             self.save()
         return True
 
@@ -122,7 +125,7 @@ class FarSender:
         """いつも画面に出す分。"""
         return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1,
                 "waiting": len(self.waiting()) if self.on else 0,
-                "viewers": self.viewers[0] if self.on and self.viewers else None}
+                "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open}
 
     def info(self) -> dict:
         """「遠くへ送る」を開いたときに出す分。"""
@@ -141,7 +144,9 @@ class FarSender:
         else:
             note = f"{self.sent}枚送りました" if self.sent else "つながっています。撮ると送ります" if self.told else "置き場につないでいます"
         page = f"{self.address}/v/{self.room}"
+        own = f"{page}#{self.own}"
         return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else "",
+                "ownAddress": own if self.on else "", "ownCode": qr_path(own) if self.on else "",
                 "limit": self.viewers[1] if self.viewers else None}
 
     # ---- 送る ----
@@ -180,10 +185,11 @@ class FarSender:
     def beat(self, **news):
         """つながっていることと今の様子を知らせ、見ている画面の数と、新しい★を受け取る。"""
         drop = self.drop_stars
-        answer = self.call("POST", "/beat", json.dumps({**news, "stars": self.stars_rev, "drop": drop}).encode())
+        answer = self.call("POST", "/beat", json.dumps({**news, "own": self.own, "stars": self.stars_rev, "drop": drop}).encode())
         try:
             answer = json.loads(answer)
             self.read_viewers(answer["viewers"])
+            self.own_open = answer.get("own") is True
             stars = answer["stars"]
             if self.drop_stars and not drop:        # 待つ間に、消すよう頼まれた。古い★は受け取らない
                 return
