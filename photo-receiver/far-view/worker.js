@@ -2,22 +2,25 @@
 //
 // 送る側（iPhone。鍵が要る）
 //   PUT    /api/<部屋>/photo/<番号>?at=<撮った時刻ms>&file=<107-9027>&set=<何組目か>   写真（JPEG）を1枚置く。file はカードの中の番号（なくてもよい）
+//          &light=1 は、軽い画面のために縮めた写真。&last=1 は、もう片方の大きさを送らない印、&late=1 は、縮めた写真を先に送った印
 //   POST   /api/<部屋>/beat   つながっている知らせ。中身は次のとおり（なくてもよい）
 //          {"left": 残り, "total": 全部, "in": 撮るまでのms（数えていなければ null）, "look": 動き, "busy": 撮影中か,
 //           "battery": カメラの電池（%。分からなければ null）, "trouble": 撮れなかった理由など（なければ空）,
 //           "set": 何組目か（下の「組」）, "own": 確認用の画面の合言葉, "stars": 前に受け取った★の版（まだなら空）, "drop": ★を全部消すなら true}
-//          stars があれば、返事は {"viewers": "数/上限", "own": 確認用の画面がつながっているか, "stars": 前の版の後に★かベストを変えた人の分だけ}
+//          stars があれば、返事は {"viewers": "数/上限", "big": そのうち大きい画面の数, "own": 確認用の画面がつながっているか, "stars": 前の版の後に★かベストを変えた人の分だけ}
 //   DELETE /api/<部屋>        終わり。写真を全部消す。?moved=1 を付けると、アドレスを使わなくなった印を残す（下の「前のアドレス」）
 // 見る側（アドレスを知っている人）
 //   GET    /v/<部屋>                   見る専用のページ
+//   GET    /s/<部屋>                   同じページの「軽い画面」。縮めた写真だけを受け取り、★だけを付けられる（一覧とベストはない）
 //   GET    /api/<部屋>/watch?was=<前に見ていた撮影の番号>    新しい写真の知らせ（WebSocket）。★はここから届く
 //          was が今の撮影と違えば「待機」になる（下の「待機」）。初めて開いた時と「接続し直す」を押した時は付けない
+//          &light=1 を付けると、軽い画面になる
 //          &own=<合言葉>&since=<そのページを開いた時刻ms> を付けると、確認用の画面になる（下の「確認用」）
 //          {"who": ブラウザごとの長いでたらめな文字, "name": 名前, "photo": 番号, "on": ★を付けるか}
 //          "on" の代わりに "best": true / false で、ベストに選ぶ・外す。"swap": 番号 を付けると、その写真と入れ替える
 //          返事は {"mine": 自分が★を付けた番号, "best": そのうちベストに選んだ番号}。ほかの人の★は、だれにも送らない
-//          写真の一覧（photos）は、変わった時だけ入れる
-//   GET    /api/<部屋>/photo/<番号>    写真
+//          写真の一覧（photos）は、つないだ時と、減った時だけ入れる。1枚増えた時は、その1枚だけを add に入れる
+//   GET    /api/<部屋>/photo/<番号>    写真。?light=1 なら縮めた写真（なければ元の写真）
 //   GET    /api/<部屋>/thumbs?ids=<番号,番号,…>    一覧に並べる小さい写真を、まとめて60枚まで。
 //          1行目が [[番号, 大きさ（ないものは0）, 写真の向き], …]、その後ろに中身が続く
 //
@@ -122,11 +125,11 @@ async function fromOwner(request, env) {
 export default {
   async fetch(request, env) {
     const { pathname, searchParams } = new URL(request.url);
-    const found = pathname.match(/^\/(v|api)\/([A-Za-z0-9_-]{20,64})(?:\/(watch|beat|photo|thumbs)(?:\/(\d{1,16}))?)?$/);
+    const found = pathname.match(/^\/(v|s|api)\/([A-Za-z0-9_-]{20,64})(?:\/(watch|beat|photo|thumbs)(?:\/(\d{1,16}))?)?$/);
     if (!found) return text("not found", 404);
     const [, kind, name, what, id] = found;
     const { method } = request;
-    if (kind === "v") return what || method !== "GET" ? text("not found", 404) : new Response(PAGE, { headers: PAGE_HEADERS });
+    if (kind !== "api") return what || method !== "GET" ? text("not found", 404) : new Response(PAGE, { headers: PAGE_HEADERS });
 
     const room = env.ROOM.getByName("room:" + name);
     if (method === "GET" && what === "watch") {
@@ -136,7 +139,7 @@ export default {
       return request.headers.get("Upgrade") === "websocket" ? room.fetch(request) : text("websocket only", 426);
     }
     if (method === "GET" && what === "photo" && id) {
-      const photo = await room.photo(Number(id));
+      const photo = await room.photo(Number(id), searchParams.get("light") === "1");
       return photo ? new Response(photo, { headers: { ...SAFE, "Content-Type": "image/jpeg" } }) : text("not found", 404);
     }
     if (method === "GET" && what === "thumbs") {
@@ -148,13 +151,14 @@ export default {
     if (!(await fromOwner(request, env))) return text("not allowed", 403);
     if (method === "PUT" && what === "photo" && id) {
       if (Number(request.headers.get("Content-Length") || 0) > MAX_BYTES) return text("too large", 413);
-      await room.incoming();        // 中身が届き終わる前に、写真が来ることを知らせる
+      const kind = { light: searchParams.get("light") === "1", last: searchParams.get("last") === "1", late: searchParams.get("late") === "1" };
+      await room.incoming(kind);        // 中身が届き終わる前に、写真が来ることを知らせる
       const data = await request.arrayBuffer();
       const head = new Uint8Array(data, 0, Math.min(3, data.byteLength));
-      if (data.byteLength > MAX_BYTES) return text("too large", 413);
+      if (data.byteLength > (kind.light ? PIECE : MAX_BYTES)) return text("too large", 413);
       if (head[0] !== 0xff || head[1] !== 0xd8 || head[2] !== 0xff) return text("jpeg only", 415);
       await room.addPhoto(Number(id), Number(searchParams.get("at")) || Date.now(), data,
-        /^\d{3}-\d{4}$/.test(searchParams.get("file")) ? searchParams.get("file") : "", setNumber(searchParams.get("set")));
+        /^\d{3}-\d{4}$/.test(searchParams.get("file")) ? searchParams.get("file") : "", setNumber(searchParams.get("set")), kind);
       return text(await room.viewers());
     }
     if (method === "POST" && what === "beat") {
@@ -170,7 +174,7 @@ export default {
       }, setNumber(beat?.set));
       const viewers = await room.viewers();
       if (typeof beat?.stars !== "string") return text(viewers);
-      return text(JSON.stringify({ viewers, own: await room.ownOpen(), stars: await room.stars(beat.stars, beat.drop === true) }));
+      return text(JSON.stringify({ viewers, big: await room.bigOpen(), own: await room.ownOpen(), stars: await room.stars(beat.stars, beat.drop === true) }));
     }
     if (method === "DELETE" && !what) {
       await room.end(searchParams.get("moved") === "1");
@@ -237,6 +241,11 @@ export class Room extends DurableObject {
     return Array.from({ length: photo.pieces }, (_, i) => `photo:${photo.id}:${i}`);
   }
 
+  // その画面に出してよい写真か。大きい画面には、元の写真が届くまで出さない（元の写真を送らない時は、縮めた写真を出す）
+  ready(photo, light) {
+    return light || photo.pieces > 0 || !!photo.last;
+  }
+
   // 次の組へ進む。直前の組より前の写真は消す
   async turn(info, set) {
     const now = info.set || 1;
@@ -248,7 +257,7 @@ export class Room extends DurableObject {
   // あふれた分。★のない写真を先に、同じなら前の組、古い写真の順に選ぶ
   async extra(all, set) {
     const now = all.filter((p) => (p.set || 1) === set).length;
-    let many = now - KEEP_PHOTOS, bytes = all.reduce((sum, p) => sum + (p.size || PIECE), 0) - KEEP_BYTES;
+    let many = now - KEEP_PHOTOS, bytes = all.reduce((sum, p) => sum + p.size + (p.light || 0), 0) - KEEP_BYTES;
     if (many <= 0 && bytes <= 0) return [];
     const liked = new Set((await this.people()).flatMap((person) => Object.keys(person.marks).filter((id) => person.marks[id].on).map(Number)));
     const gone = [], order = all.slice(0, -1).sort((a, b) => liked.has(a.id) - liked.has(b.id) || (a.set || 1) - (b.set || 1) || a.id - b.id);
@@ -256,36 +265,49 @@ export class Room extends DurableObject {
       const here = (photo.set || 1) === set;
       if (bytes <= 0 && !(here && many > 0)) continue;
       gone.push(photo);
-      bytes -= photo.size || PIECE;
+      bytes -= photo.size + (photo.light || 0);
       if (here) many--;
     }
     return gone;
   }
 
-  async incoming() {
+  async incoming({ late }) {
     this.incomingAt = Date.now();
+    this.late = late;           // 軽い画面には、もう縮めた写真が出ている
     await this.tell();
   }
 
-  async addPhoto(id, at, data, file, set) {
+  async addPhoto(id, at, data, file, set, { light, last, late }) {
     this.incomingAt = 0;
     const info = await this.turn(await this.contact(), set);
     if (set && set < info.set - 1) return this.tell();         // もう消した組の写真が、遅れて届いた
+    const old = info.photos.find((p) => p.id === id);
+    if (light) {
+      const photo = { pieces: 0, size: 0, turn: 1, ...old, id, at, file, put: Date.now(), set: set || info.set, light: data.byteLength, last };
+      await this.store.put(`light:${id}`, data);
+      return this.keep(info, photo, "all");
+    }
     const { small, turn } = smallPhoto(data);
-    const photo = { id, at, file, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE), size: data.byteLength, set: set || info.set, turn };
+    const photo = { ...old, id, at, file, put: Date.now(), pieces: Math.ceil(data.byteLength / PIECE), size: data.byteLength, set: set || info.set, turn };
     const pieces = Object.fromEntries(this.names(photo).map((name, i) => [name, data.slice(i * PIECE, (i + 1) * PIECE)]));
-    // 同じ番号は置き換える。遅れて届いても、撮った順（番号順）に並べる
-    const all = [...info.photos.filter((p) => p.id !== id), photo].sort((a, b) => a.id - b.id);
-    const gone = await this.extra(all, info.set);
     await this.store.put(small ? { ...pieces, [`small:${id}`]: small } : pieces);
-    await this.remove(gone);
-    await this.save({ ...info, photos: all.filter((p) => !gone.includes(p)), seen: Date.now() });
-    await this.tell(true);
+    await this.keep(info, photo, late && old?.light ? "big" : "all");
   }
 
-  async photo(id) {
+  // 写真を一覧に入れて知らせる。同じ番号は置き換える。遅れて届いても、撮った順（番号順）に並べる
+  async keep(info, photo, to) {
+    const { id } = photo;
+    const all = [...info.photos.filter((p) => p.id !== id), photo].sort((a, b) => a.id - b.id);
+    const gone = await this.extra(all, info.set);
+    await this.remove(gone);
+    await this.save({ ...info, photos: all.filter((p) => !gone.includes(p)), seen: Date.now() });
+    await this.tell(gone.length > 0 || photo, to);
+  }
+
+  async photo(id, light) {
     const photo = (await this.info()).photos.find((p) => p.id === id);
     if (!photo) return null;
+    if (photo.light && (light || !photo.pieces)) return this.store.get(`light:${id}`);
     const pieces = await this.store.get(this.names(photo));
     return new Blob(this.names(photo).map((name) => pieces.get(name))).arrayBuffer();
   }
@@ -298,7 +320,7 @@ export class Room extends DurableObject {
   }
 
   async remove(photos) {
-    const names = photos.flatMap((p) => [...this.names(p), `small:${p.id}`]);
+    const names = photos.flatMap((p) => [...this.names(p), `small:${p.id}`, `light:${p.id}`]);
     for (let i = 0; i < names.length; i += 128) await this.store.delete(names.slice(i, i + 128));   // 一度に128件まで
   }
 
@@ -417,25 +439,28 @@ export class Room extends DurableObject {
       left: 0, total: 0, count: null, busy: false, ago: null });
   }
 
-  // list: 写真の一覧も入れるか。前の組の写真には old を付ける
-  state(info, own, list) {
-    const { photos, set, left, total, seen, shootAt, look, busy, battery, trouble } = info;
-    const last = photos.findLast((p) => (p.set || 1) === (set || 1)), now = Date.now();
+  // news: true なら写真の一覧も、写真なら増えたその1枚も入れる。前の組の写真には old を付け、軽い画面には入れない
+  state(info, { own, light }, news) {
+    const { set, left, total, seen, shootAt, look, busy, battery, trouble } = info;
+    const old = (p) => (p.set || 1) < (set || 1), row = (p) => ({ id: p.id, at: p.at, ...(old(p) && { old: true }) });
+    const fits = (p) => this.ready(p, light) && !(light && old(p)), photos = info.photos.filter(fits), last = photos.findLast((p) => (p.set || 1) === (set || 1)), now = Date.now();
     return JSON.stringify({
       photo: last ? { id: last.id, at: last.at } : null,
-      ...(list && { photos: photos.map((p) => ({ id: p.id, at: p.at, ...((p.set || 1) < (set || 1) && { old: true }) })).reverse() }),       // 新しい順
+      ...(news === true ? { photos: photos.map(row).reverse() } : news && fits(news) && { add: row(news) }),       // 新しい順
       set: set || 1,
-      sending: !!this.incomingAt, battery: battery || null, trouble: trouble || "", left, total, session: this.session(info), own: !!own,
+      sending: !!this.incomingAt && !(light && this.late), battery: battery || null, trouble: trouble || "", left, total, session: this.session(info), own: !!own,
       count: shootAt > now ? { in: shootAt - now, look } : null, busy: !!busy,
       ago: seen ? now - seen : null,      // iPhoneから最後に届いてからの長さ
     });
   }
 
-  async tell(list = false) {
-    const info = await this.info(), state = this.state(info, false, list);
+  // to: "big" なら、増えた写真は大きい画面だけに知らせる
+  async tell(news = false, to = "all") {
+    const info = await this.info(), made = {};
     for (const viewer of this.ctx.getWebSockets()) {
-      const { rest, own } = mark(viewer);
-      try { viewer.send(rest ? this.restState(info, rest, own) : own ? this.state(info, own, list) : state); } catch { /* もう閉じている */ }
+      const { rest, own, light } = mark(viewer), kind = `${!!own} ${!!light}`;
+      if (!rest) made[kind] ||= this.state(info, { own, light }, news === true || !(light && to === "big") ? news : false);
+      try { viewer.send(rest ? this.restState(info, rest, own) : made[kind]); } catch { /* もう閉じている */ }
     }
   }
 
@@ -453,6 +478,12 @@ export class Room extends DurableObject {
     return `${this.open().filter((viewer) => !mark(viewer).rest && !mark(viewer).own && this.heardAt(viewer) > from).length}/${MAX_VIEWERS}`;
   }
 
+  // そのうち、大きい画面の数
+  bigOpen() {
+    const from = Date.now() - QUIET_MS;
+    return this.open().filter((viewer) => !mark(viewer).rest && !mark(viewer).own && !mark(viewer).light && this.heardAt(viewer) > from).length;
+  }
+
   // 確認用の画面がつながっているか
   ownOpen() {
     const from = Date.now() - QUIET_MS;
@@ -461,7 +492,7 @@ export class Room extends DurableObject {
 
   async fetch(request) {
     const info = await this.info(), session = this.session(info);
-    const ask = new URL(request.url).searchParams, was = ask.get("was") || "", since = Number(ask.get("since")) || 0;
+    const ask = new URL(request.url).searchParams, was = ask.get("was") || "", since = Number(ask.get("since")) || 0, light = ask.get("light") === "1";
     let own = !info.moved && OWN.test(ask.get("own")) && (!info.own || ask.get("own") === info.own) ? ask.get("own") : "";
     let rest = info.moved ? "moved" : was && was !== session && !(own && info.own && session) ? "ended" : "";      // 切れている間に、見ていた撮影が終わっていた
     if (own) {
@@ -490,8 +521,8 @@ export class Room extends DurableObject {
       for (const viewer of spare.slice(0, over)) viewer.close(1013, "full");
     }
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({ at: Date.now(), rest, own, since });
-    server.send(rest ? this.restState(info, rest, own) : this.state(info, own, true));
+    server.serializeAttachment({ at: Date.now(), rest, own, since, light });
+    server.send(rest ? this.restState(info, rest, own) : this.state(info, { own, light }, true));
     return answer;
   }
 

@@ -117,6 +117,7 @@ SLOW_SECONDS = 0.2          # なめらかな映像が要らない間（長い�
 IDLE_SECONDS = 10           # 誰も見ていなければライブビューを止める
 REST_SECONDS = (60, 30, 0)  # 見ていても、これだけ触らなければライブビューを止める。最初の値で始まる。0は止めない
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
+MAX_SMALL = 1024 * 1024     # 軽い画面のために縮めた写真の上限
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
@@ -1577,7 +1578,9 @@ PAGE = """<!DOCTYPE html>
   #test button, #far button, #stars button, #save button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
-  #farKind { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  #farKind { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:8px; }
+  #farKind button { padding:0 4px; font-size:13px; }
+  #farOnly.on { background:#ffe11a !important; color:#201c00; }
   #farKind button.on { background:#ffe11a; color:#201c00; }
   #farHint { margin-top:10px !important; }
   #farBtn { word-break:keep-all; }       /* 「1画面」の途中で折らない */
@@ -1775,8 +1778,8 @@ PAGE = """<!DOCTYPE html>
 <div id="saveGrid"></div><button id="saveAll"></button><button id="saveGo"></button><button id="saveEnd">閉じる</button></dialog>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
-<div id="farOn"><div id="farKind"><button id="farGive">人に渡す用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
-<button id="farCopy">アドレスをコピー</button><button id="farTurn">次の組へ</button><button id="farStop">終える（ネットの写真を消す）</button></div>
+<div id="farOn"><div id="farKind"><button id="farLight">軽い画面</button><button id="farGive">大きい画面</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
+<button id="farCopy">アドレスをコピー</button><button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">大きい画面を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
 <button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
@@ -3088,10 +3091,39 @@ function loadPhoto(id, first) {
   image.src = '/photo?id=' + id;
 }
 
+// 「遠くへ送る」の軽い画面のために、写真を縮めてiPhoneへ返す。Pythonだけでは縮められないので、この画面がする
+const SHRINK_SIZE = 1080, SHRINK_QUALITY = .65;
+let shrinking = false;
+async function shrink(id) {
+  if (shrinking) return;
+  shrinking = true;
+  let small = null;
+  try {
+    const url = URL.createObjectURL(await (await fetch('/photo?id=' + id, { signal: AbortSignal.timeout(10000) })).blob());
+    try {
+      const image = new Image(), box = document.createElement('canvas');
+      image.src = url;
+      await image.decode();         // 縦の写真は、向きを直した幅と高さになる
+      const k = Math.min(1, SHRINK_SIZE / Math.max(image.naturalWidth, image.naturalHeight));
+      box.width = Math.round(image.naturalWidth * k);
+      box.height = Math.round(image.naturalHeight * k);
+      const x = box.getContext('2d');
+      x.imageSmoothingQuality = 'high';
+      x.drawImage(image, 0, 0, box.width, box.height);
+      small = await new Promise(done => box.toBlob(done, 'image/jpeg', SHRINK_QUALITY));
+      box.width = box.height = 0;       // すぐにメモリを空ける
+    } finally { URL.revokeObjectURL(url); }
+  } catch { /* 縮められなかったことを、空で知らせる */ }
+  try {
+    await fetch('/api/small?id=' + id, { method: 'POST', body: small || '', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(10000) });
+  } catch { /* 次の確認で、もう一度頼まれる */ }
+  shrinking = false;
+}
+
 async function watchState() {
   for (;;) {
     try {
-      const next = await (await fetch('/api/state',
+      const next = await (await fetch('/api/state' + (onPhone && location.pathname !== '/watch' ? '?shrink=1' : ''),
         { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
       const first = photoId === null;
       state = next;
@@ -3107,6 +3139,7 @@ async function watchState() {
       noticeId = next.noticeId;
       noticeLikes();
       followOnly();
+      if (next.shrink && next.shrink.length) shrink(next.shrink[0]);
     } catch { state = null; }
     draw();
     await wait(400);
@@ -3419,7 +3452,7 @@ $('testCopy').onclick = async () => {
 $('testNew').onclick = () => showTestForm(false);
 $('testEnd').onclick = () => $('test').close();
 // ===== 遠くへ送る =====
-let farTimer = 0, farInfo = null, farMine = false;      // farMine: 確認用のQRコードを出しているか
+let farTimer = 0, farInfo = null, farKind = 'Light';       // farKind: どの画面のQRコードを出しているか（Light・Give・Mine）
 function drawFar(info) {
   farInfo = info;
   const on = info.on, busy = info.ending;
@@ -3430,15 +3463,18 @@ function drawFar(info) {
   const count = $('farCount');
   count.hidden = !on || info.bad || info.viewers == null;
   count.querySelector('b').textContent = info.viewers;
-  count.querySelector('small').textContent = info.limit + '画面まで' + (info.own ? '。ほかに、確認用の画面がつながっています' : '');
-  const mine = farMine && !!info.ownCode;
+  count.querySelector('small').textContent = info.limit + '画面まで' + (info.big && !info.only ? '。うち大きい画面 ' + info.big : '') + (info.own ? '。ほかに、確認用の画面がつながっています' : '');
+  const kind = farKind === 'Mine' && info.ownCode ? 'Mine' : info.lightCode && (farKind !== 'Give' || info.only) ? 'Light' : 'Give';
   $('farKind').hidden = $('farHint').hidden = !info.ownCode;        // 前の版の far_send.py には、確認用がない
-  press('farGive', !mine);
-  press('farMine', mine);
-  $('farHint').textContent = mine ? '次の撮影も自動で写真が出る、自分用の1画面です。人には渡さないでください。'
-    : '見る人に読み取ってもらいます。';
-  $('farCode').setAttribute('d', mine ? info.ownCode : info.code);
-  $('farText').textContent = mine ? info.ownAddress : info.address;
+  $('farLight').hidden = $('farOnly').hidden = !info.lightCode;     // 前の版の far_send.py には、軽い画面がない
+  $('farGive').hidden = !!info.only;
+  for (const name of ['Light', 'Give', 'Mine']) press('far' + name, name === kind);
+  press('farOnly', !!info.only);
+  $('farHint').textContent = { Mine: '次の撮影も自動で写真が出る、自分用の1画面です。人には渡さないでください。',
+    Light: 'スマホで見る人に読み取ってもらいます。写真を縮めて出すので、通信量が少なく済みます。★を付けられます。',
+    Give: 'モニターや、Wi-Fiのある人用です。写真は元の大きさで、★のほかに一覧とベスト10枚も使えます。' }[kind];
+  $('farCode').setAttribute('d', { Mine: info.ownCode, Light: info.lightCode, Give: info.code }[kind]);
+  $('farText').textContent = { Mine: info.ownAddress, Light: info.lightAddress, Give: info.address }[kind];
   $('farTurn').hidden = !info.set;          // 前の版の far_send.py には、組がない
   if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目　' + info.note;
 }
@@ -3459,13 +3495,13 @@ async function askFar(act) {
   clearTimeout(farTimer);
   if ($('far').open) farTimer = setTimeout(askFar, 1000);       // 開いている間は、送れたかを追いかける
 }
-for (const id of ['farGive', 'farMine']) $(id).onclick = () => {
-  farMine = id === 'farMine';
+for (const kind of ['Light', 'Give', 'Mine']) $('far' + kind).onclick = () => {
+  farKind = kind;
   $('farCopy').textContent = 'アドレスをコピー';
   if (farInfo) drawFar(farInfo);
 };
 $('farBtn').onclick = () => {
-  farMine = false;          // 間違えて確認用を渡さないように、いつも人に渡す用から始める
+  farKind = 'Light';        // 間違えて確認用を渡さないように、いつも人に渡す用から始める
   $('farCopy').textContent = 'アドレスをコピー';
   $('farNew').textContent = '新しいアドレスにする';
   resetTurn();
@@ -3476,6 +3512,7 @@ $('farBtn').onclick = () => {
 };
 $('farGo').onclick = () => askFar('start');
 $('farStop').onclick = () => askFar('end');
+$('farOnly').onclick = () => askFar('only');
 $('farTurn').onclick = async () => {        // 前の前の組は消えるので、2回押してもらう
   if (!$('farTurn').dataset.sure) {
     $('farTurn').dataset.sure = 1;
@@ -3590,6 +3627,8 @@ class Handler(BaseHTTPRequestHandler):
             state["names"] = {number: f"{names[number][0]}-{names[number][1]:04d}" for number in state["liked"] if names.get(number)}
             state["test"] = test_log.minutes()
             state["far"] = far and far.brief()
+            if far and url.query == "shrink=1" and self.client_address[0] == "127.0.0.1":
+                state["shrink"] = far.to_shrink()
             self._send(json.dumps(state).encode(), "application/json")
         elif url.path == "/api/frame":
             query = parse_qs(url.query)
@@ -3643,6 +3682,16 @@ class Handler(BaseHTTPRequestHandler):
         # この見出しは、よそのページからは付けられない（勝手に撮られないため）
         url = urlsplit(self.path)
         query = parse_qs(url.query)
+        if url.path == "/api/small":        # 画面を触った数には入れない（自動停止が効かなくなるため）
+            number, size = query.get("id", [""])[0], int(self.headers.get("Content-Length") or 0)
+            good = (far and self.headers.get("X-Remote") == "1" and self.client_address[0] == "127.0.0.1"
+                    and number.isdigit() and 0 <= size <= MAX_SMALL)
+            if good:
+                far.shrunk(int(number), self.rfile.read(size))
+            else:
+                self.close_connection = True
+            self._send(b"", "text/plain", 200 if good else 403)
+            return
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
         gap = query.get("gap", [str(BURST_GAP)])[0]
@@ -3663,7 +3712,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"", "text/plain", 200 if here else 403)
             return
         if url.path == "/api/far":
-            act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn}.get(query.get("act", [""])[0]) if far else None
+            act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn, "only": far.light_only}.get(query.get("act", [""])[0]) if far else None
             if act:
                 act()
             self._send(json.dumps(far.info()).encode() if act else b"", "application/json", 200 if act else 409)

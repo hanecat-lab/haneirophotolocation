@@ -7,6 +7,8 @@
 送るための鍵と、見る人に渡すアドレスは、最初に使うときにここで作り、far_view_state.json に残す。
 撮る人が自分で見る「確認用」の画面には、同じアドレスの後ろに合言葉を付けたものを使う（1画面だけ。次の撮影も自動で出て、満員でも入れる）。
 見る人が付けた★とベストは、つながっている知らせの返事で受け取る（だれが、どの写真に付けたか）。
+見る画面には「大きい画面」と、縮めた写真だけを受け取る「軽い画面」がある。写真を縮めるのは、iPhoneに出ているリモコンの画面で、
+縮めた写真を先に送る。画面が閉じていて縮められない時は、元の写真を軽い画面にも出す。
 続けて何組も撮る時は「次の組へ」で区切る。見る画面はつないだまま替わり、直前の組だけは、次に区切るまで選べる。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
@@ -27,6 +29,8 @@ STATE_FILE = HERE / "far_view_state.json"
 TIMEOUT = 20
 BEAT_SECONDS = 15           # つながっていることを、これだけの間隔で知らせる（見る側は45秒で「切れた」と出す）
 IDLE_SECONDS = 3            # 撮り終わってこれだけ写真が来なければ、もう来ないと知らせる（カメラが写真を渡すまで、少し間が空く）
+SMALL_SECONDS = 8           # 縮めた写真ができるのを待つ長さ
+PAGE_SECONDS = 3            # リモコンの画面からこれだけ何も来なければ、閉じているとみなす
 RETRY_SECONDS = (1, 2, 4, 8, 15)
 QUEUE_BYTES = 100 * 1024 * 1024     # 電波の弱い間、まだ送れていない写真を覚えておく大きさ。あふれたら古い写真からあきらめる
 RESUME_SECONDS = 3600       # 送っている途中で落ちても、この間に起動し直せば続きから送る
@@ -57,7 +61,12 @@ class FarSender:
         self.wake = threading.Event()
         self.lock = threading.Lock()
         self.done = set()       # 送ったか、送らないと決めた写真の番号
-        self.queue = {}         # まだ送っていない写真。番号 → (中身, 何組目か)
+        self.queue = {}         # まだ送り終えていない写真。番号 → {"data": 中身, "set": 何組目か, "at": 覚えた時刻,
+                                #   "small": 縮めた写真, "sent": 縮めた写真を送ったか, "plain": 縮められなかったか}
+        self.page_at = 0.0      # 写真を縮めるリモコンの画面から、最後に連絡が来た時刻
+        self.plain = 0          # 縮められず、元の写真だけを送った枚数
+        self.big = None         # 見ている画面のうち、大きい画面の数
+        self.big_of = None      # それを聞いた時の viewers。変わっていたら聞き直す
         self.queue_lock = threading.Lock()
         self.sent = 0
         self.viewers = None     # 見ている画面の (数, 上限)。まだ分からなければ None
@@ -80,6 +89,7 @@ class FarSender:
         self.set = int(self.state.get("set") or 1)          # 何組目か
         self.set_at = int(self.state.get("set_at") or 0)    # この組を始めた時刻（ミリ秒）。これより前の写真は、前の組に入れる
         self.told_set = 0       # 置き場に知らせた組
+        self.only = bool(self.state.get("only"))    # 縮めた写真だけを送るか（大きい画面を使わない）
         self.old = [str(room) for room in self.state.get("old") or []]      # 使わなくなったと、まだ知らせていない前のアドレス
         if self.on and not 0 <= time.time() - self.state.get("seen", 0) < RESUME_SECONDS:
             self.on, self.ending = False, True      # 前の撮影の続きではないので、残っている写真を消す
@@ -94,7 +104,7 @@ class FarSender:
 
     def save(self):
         self.saved_at = time.monotonic()
-        STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on, "set": self.set, "set_at": self.set_at,
+        STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on, "only": self.only, "set": self.set, "set_at": self.set_at,
                                           "ending": self.ending, "old": self.old, "seen": time.time()}), "utf-8")
 
     # ---- ブラウザから ----
@@ -105,7 +115,7 @@ class FarSender:
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
             self.sent, self.fails, self.denied, self.told, self.viewers = 0, 0, False, None, None
             self.stars_rev, self.drop_stars, self.own_open = "", False, False
-            self.queue, self.set, self.set_at, self.told_set = {}, 1, 0, 0
+            self.queue, self.set, self.set_at, self.told_set, self.plain, self.big = {}, 1, 0, 0, 0, None
             self.on = True
             self.save()
         self.wake.set()
@@ -121,6 +131,40 @@ class FarSender:
             self.save()
         self.wake.set()
         return True
+
+    def light_only(self) -> bool:
+        """縮めた写真だけを送るかを替える。"""
+        with self.lock:
+            self.only = not self.only
+            self.save()
+        self.wake.set()
+        return True
+
+    # ---- 写真を縮める（リモコンの画面に頼む） ----
+    def to_shrink(self) -> list:
+        """まだ縮めていない写真の番号。新しい順。リモコンの画面が、様子を聞きに来るたびに呼ぶ。"""
+        self.page_at = time.monotonic()
+        return [number for number, photo in self.waiting() if not (photo["small"] or photo["sent"] or photo["plain"])] if self.on else []
+
+    def shrunk(self, number: int, data: bytes):
+        """縮めた写真を受け取る。空なら、縮められなかった。"""
+        with self.queue_lock:
+            photo = self.queue.get(number)
+            if photo and not photo["sent"]:
+                good = data[:3] == b"\xff\xd8\xff" and len(data) < len(photo["data"])
+                photo["small"], photo["plain"] = data if good else b"", not good
+        self.wake.set()
+
+    def next_photo(self):
+        """今送れる写真の (番号, 写真, 縮めた方か)。縮めた写真を全部先に、同じなら新しい方から。なければ None。"""
+        waiting, now = self.waiting(), time.monotonic()
+        for number, photo in waiting:
+            if photo["small"] and not photo["sent"]:
+                return number, photo, True
+        for number, photo in waiting:
+            if (photo["sent"] or photo["plain"] or now - photo["at"] > SMALL_SECONDS or now - self.page_at > PAGE_SECONDS):
+                return number, photo, False
+        return None
 
     def finish(self) -> bool:
         with self.lock:
@@ -143,18 +187,19 @@ class FarSender:
         return True
 
     def waiting(self) -> list:
-        """まだ送っていない写真の (番号, 中身, 何組目か)。新しい順。"""
+        """まだ送り終えていない写真の (番号, queue の中身)。新しい順。"""
         with self.queue_lock:
             for number, data in self.photos():
                 if number not in self.done and number not in self.queue:
-                    self.queue[number] = data, self.set if number > self.set_at else self.set - 1
-            size = sum(len(data) for data, _ in self.queue.values())
+                    self.queue[number] = {"data": data, "set": self.set if number > self.set_at else self.set - 1,
+                                          "at": time.monotonic(), "small": b"", "sent": False, "plain": False}
+            size = sum(len(photo["data"]) for photo in self.queue.values())
             for number in sorted(self.queue)[:-1]:
                 if size <= QUEUE_BYTES:
                     break
-                size -= len(self.queue.pop(number)[0])
+                size -= len(self.queue.pop(number)["data"])
                 self.done.add(number)
-            return [(number, *self.queue[number]) for number in sorted(self.queue, reverse=True)]
+            return [(number, self.queue[number]) for number in sorted(self.queue, reverse=True)]
 
     def forget(self, number: int):
         with self.queue_lock:
@@ -165,7 +210,7 @@ class FarSender:
         """いつも画面に出す分。"""
         return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1 and (self.on or self.ending),
                 "waiting": len(self.waiting()) if self.on else 0,
-                "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open, "set": self.set}
+                "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open, "set": self.set, "only": self.only}
 
     def info(self) -> dict:
         """「遠くへ送る」を開いたときに出す分。"""
@@ -184,9 +229,13 @@ class FarSender:
             note = f"送っています（あと{waiting}枚）"
         else:
             note = f"{self.sent}枚送りました" if self.sent else "次の組を待っています。撮ると送ります" if self.set > 1 and self.told else "つながっています。撮ると送ります" if self.told else "置き場につないでいます"
-        page = f"{self.address}/v/{self.room}"
+        page, light = (f"{self.address}/{kind}/{self.room}" for kind in "vs")
+        if self.on and self.plain:
+            note += f"。縮められなかった写真 {self.plain}枚は、軽い画面にも元の大きさで出しています"
         own = f"{page}#{self.own}"
         return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else "",
+                "lightAddress": light if self.on else "", "lightCode": qr_path(light) if self.on else "",
+                "big": self.big if self.on else None,
                 "ownAddress": own if self.on else "", "ownCode": qr_path(own) if self.on else "",
                 "limit": self.viewers[1] if self.viewers else None}
 
@@ -231,6 +280,8 @@ class FarSender:
             answer = json.loads(answer)
             self.read_viewers(answer["viewers"])
             self.own_open = answer.get("own") is True
+            self.big = answer["big"] if isinstance(answer.get("big"), int) else None
+            self.big_of = self.viewers
             stars = answer["stars"]
             if self.drop_stars and not drop:        # 待つ間に、消すよう頼まれた。古い★は受け取らない
                 return
@@ -274,7 +325,7 @@ class FarSender:
             if not self.old and not self.on:
                 self.close()
             return
-        waiting = self.waiting()
+        waiting = self.next_photo()
         left, total, shoot_at, look, busy, battery, trouble = self.plan()
         group = self.set
         now, news = time.monotonic(), (left, total, shoot_at, battery, trouble, group)
@@ -284,21 +335,31 @@ class FarSender:
         # カウントダウンの始まりは、たまった写真より先に知らせる
         counting = shoot_at is not None and shoot_at - now > 1 and (self.told is None or shoot_at != self.told[2])
         if waiting and not counting and group in (1, self.told_set):       # 組が替わったことは、写真より先に知らせる
-            number, data, of = waiting[0]       # たまっているときは、新しい写真から見せる
+            number, photo, small = waiting       # たまっているときは、新しい写真から見せる
+            data, of = photo["small"] if small else photo["data"], photo["set"]
+            # この写真で終わりか。縮めた写真を送れた後で元の写真も送るのは、大きい画面を使う時だけ
+            last = small and self.only
+            kind = "&light=1" + "&last=1" * last if small else "&late=1" * photo["sent"]
+            if not small and photo["sent"] and self.only:       # 待つ間に、大きい画面を使わないことにした
+                return self.forget(number)
             began = time.monotonic()
             try:
-                self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}&set={of}", data, "image/jpeg")
+                self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}&set={of}{kind}", data, "image/jpeg")
             except Denied as err:
                 if err.args[0] == 403:
                     raise
                 print(f"この写真は送れません（{len(data) / 1024:.0f}KB）", flush=True)
             else:
-                self.sent += of == self.set
-                print(f"遠くへ送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
-            self.forget(number)
+                self.sent += of == self.set and not photo["sent"]
+                self.plain += not small and not photo["sent"]
+                print(f"遠くへ{'縮めて' * small}送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
+            if small:
+                photo["sent"], photo["small"] = True, b""
+            if last or not small:
+                self.forget(number)
             self.beat_at = time.monotonic()
         elif (news != self.told or now - self.beat_at > BEAT_SECONDS
-                or self.told_busy and not busy or self.drop_stars):
+                or self.told_busy and not busy or self.drop_stars or self.viewers != self.big_of):
             kept = self.link is not None
             # 届くまでの長さ（往復の半分）を引いて、見る側の数字を合わせる
             wait = None if shoot_at is None else max(0, round((shoot_at - now - self.trip / 2) * 1000))
