@@ -44,6 +44,10 @@
 import { DurableObject } from "cloudflare:workers";
 import PAGE from "./page.html";
 
+// ページの版。中身が変われば変わる。開いたままの古いページは、これを見て自分で読み直す
+const PAGE_VERSION = [...PAGE].reduce((sum, letter) => Math.imul(sum ^ letter.codePointAt(0), 16777619) >>> 0, 2166136261).toString(36);
+const PAGE_NOW = PAGE.replace("__PAGE_VERSION__", PAGE_VERSION);
+
 const KEEP_PHOTOS = 300;                // 1組に残す写真
 const KEEP_BYTES = 700 * 1024 * 1024;   // 残っている組を合わせた大きさ。置き場は1部屋1GBまで
 const MAX_BEST = 10;
@@ -141,7 +145,7 @@ export default {
     if (!found) return text("not found", 404);
     const [, kind, name, what, id] = found;
     const { method } = request;
-    if (kind !== "api") return what || method !== "GET" ? text("not found", 404) : new Response(PAGE, { headers: PAGE_HEADERS });
+    if (kind !== "api") return what || method !== "GET" ? text("not found", 404) : new Response(PAGE_NOW, { headers: PAGE_HEADERS });
 
     const room = env.ROOM.getByName("room:" + name);
     if (method === "GET" && what === "watch") {
@@ -463,7 +467,7 @@ export class Room extends DurableObject {
   }
 
   blank(more) {
-    return JSON.stringify({ ...more, ended: true, photo: null, photos: [], sending: false, battery: null, trouble: "",
+    return JSON.stringify({ ...more, page: PAGE_VERSION, ended: true, photo: null, photos: [], sending: false, battery: null, trouble: "",
       left: 0, total: 0, count: null, busy: false, ago: null });
   }
 
@@ -473,6 +477,7 @@ export class Room extends DurableObject {
     const old = (p) => (p.set || 1) < (set || 1), row = (p) => ({ id: p.id, at: p.at, ...(old(p) && { old: true }) });
     const fits = (p) => this.ready(p, light) && !(light === "star" && old(p)), photos = info.photos.filter(fits), last = photos.findLast((p) => (p.set || 1) === (set || 1)), now = Date.now();
     return JSON.stringify({
+      page: PAGE_VERSION,
       photo: last ? { id: last.id, at: last.at } : null,
       ...(news === true ? { photos: photos.map(row).reverse() } : news && fits(news) && { add: row(news) }),       // 新しい順
       set: set || 1, title: titles?.[set || 1] || "", oldTitle: titles?.[set - 1] || "",

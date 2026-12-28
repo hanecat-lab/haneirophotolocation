@@ -1811,8 +1811,8 @@ PAGE = """<!DOCTYPE html>
 <button id="farCopy">アドレスをコピー</button>
 <div id="farSets" hidden><label for="farTitle1">今の組の名前（見る人の画面にも出ます）</label><input id="farTitle1" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks1"></p>
 <div id="farOld"><label for="farTitle0">前の組の名前</label><input id="farTitle0" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks0"></p>
-<button id="farSoonOld" aria-pressed="false">前の組はもうすぐ締め切ると知らせる</button></div>
-<button id="farSoonAll" aria-pressed="false">全部もうすぐ締め切ると知らせる</button></div>
+<button id="farSoonOld" aria-pressed="false">前の組はもうすぐ締め切ると知らせる</button><p>「軽い画面（ベストも）」に出ます。★だけの画面では、前の組を選べないので出ません。</p></div>
+<button id="farSoonAll" aria-pressed="false">全部もうすぐ締め切ると知らせる</button><p>「軽い画面」の両方に出ます。モニター用と確認用には出ません。</p></div>
 <button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">人に渡すアドレスを新しくする</button><button id="farNewAll">確認用のアドレスも新しくする</button></div>
 <button id="farEnd">閉じる</button></dialog>
