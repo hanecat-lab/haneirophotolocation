@@ -3459,7 +3459,7 @@ function drawFar(info) {
   $('farOn').hidden = !on;
   $('farOff').hidden = on;
   $('farGo').disabled = $('farNew').disabled = busy;
-  $('farNote').textContent = info.note || '撮った写真をネットの置き場へ送り、離れた場所の画面に出します。アドレスを知っている人は、だれでも見られます。写真は「終える」を押すか、24時間たつと消えます。';
+  $('farNote').textContent = info.note || '撮った写真をネットの置き場へ送り、離れた場所の画面に出します。アドレスを知っている人は、だれでも見られます。写真は「終える」を2回押すか、24時間たつと消えます。';
   const count = $('farCount');
   count.hidden = !on || info.bad || info.viewers == null;
   count.querySelector('b').textContent = info.viewers;
@@ -3486,6 +3486,12 @@ function resetTurn() {
   $('farTurn').textContent = '次の組へ';
   $('farTurn').dataset.sure = '';
 }
+let stopTimer = 0;
+function resetStop() {
+  clearTimeout(stopTimer);
+  $('farStop').textContent = '終える（ネットの写真を消す）';
+  $('farStop').dataset.sure = '';
+}
 async function askFar(act) {
   clearTimeout(farTimer);
   try {
@@ -3507,13 +3513,22 @@ $('farBtn').onclick = () => {
   $('farCopy').textContent = 'アドレスをコピー';
   $('farNew').textContent = '新しいアドレスにする';
   resetTurn();
+  resetStop();
   $('farOn').hidden = $('farOff').hidden = $('farCount').hidden = true;
   $('farNote').textContent = '';
   $('far').showModal();
   askFar();
 };
 $('farGo').onclick = () => askFar('start');
-$('farStop').onclick = () => askFar('end');
+$('farStop').onclick = () => {              // 消した写真は送り直せないので、2回押してもらう
+  if ($('farStop').dataset.sure) {
+    resetStop();
+    return askFar('end');
+  }
+  $('farStop').dataset.sure = 1;
+  $('farStop').textContent = 'もう一度押すと終える（全部の組の写真が消えます）';
+  stopTimer = setTimeout(resetStop, 6000);
+};
 $('farOnly').onclick = () => askFar('only');
 $('farTurn').onclick = async () => {        // 前の前の組は消えるので、2回押してもらう
   if (!$('farTurn').dataset.sure) {
