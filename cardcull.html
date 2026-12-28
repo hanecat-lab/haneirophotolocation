@@ -1628,6 +1628,8 @@ body:has(#s-cull.cc-photo-focus.cc-focus-zoomed) .cc-focus-zoom-nav { display: i
       <fieldset id="exportTimeScopeOptions" class="export-time-scope" hidden><legend>写真の保存対象</legend><label><input type="radio" name="exportTimeScope" value="current" checked> この時間帯の写真</label><label><input type="radio" name="exportTimeScope" value="all"> 読み込んだ全写真</label></fieldset>
       <label><input id="exportHeld" type="checkbox"> 保留も含める</label>
       <label><input id="exportUnreviewed" type="checkbox"> 未確認も含める</label>
+      <label><input id="exportByBand" type="checkbox" checked> 時間の区切りごとにフォルダーを分ける</label>
+      <div id="exportBandSummary" class="source-note" style="white-space:pre-line;overflow-wrap:anywhere"></div>
       <div id="exportFileSummary" class="source-note"></div>
       <div id="zipBatches" class="actions"></div>
       <div id="zipStatus" class="source-note" role="status"></div>
@@ -5169,9 +5171,25 @@ const zipEncoder=new TextEncoder();
 const zipCRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let j=0;j<8;j++)c=(c&1)?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0;}return t;})();
 let zipBuilding=false, zipURL=null, zipBlob=null, zipName='';
 function releaseZip(){ if(zipBuilding)return; if(zipURL)URL.revokeObjectURL(zipURL);zipURL=null;zipBlob=null;$('zipReady').hidden=true;$('zipDownload').removeAttribute('href'); }
+// 2026-12-28: <date>/<HHMM_band>/ folders. Named bands win; otherwise the registered marks are used.
+let exportBands=()=>[]; // replaced by the event library
+function exportFolderOf(){
+  const bands=exportBands(),marks=cardMarks();
+  const hm=t=>{const d=new Date(t);return pad(d.getHours())+pad(d.getMinutes());};
+  const safe=name=>String(name).replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_').replace(/[. ]+$/,'')||'名称なし';
+  if(bands.length)return g=>{
+    const t=captureTimeOf(g)??g.time;
+    // The edit form drops seconds, so an end on the exact minute covers that whole minute.
+    const b=bands.find(x=>t>=x.start&&t<=x.end)||bands.find(x=>t>=x.start&&x.end%60000===0&&t<x.end+60000);
+    return b?fmtDate(b.start)+'/'+hm(b.start)+'_'+safe(b.name):g.date+'/時間帯外';
+  };
+  if(marks.length)return g=>{const k=markIndexOf(g.time,marks);return g.date+'/'+(k?hm(marks[k-1])+'_':'')+markLabel(k).replace(' ','');};
+  return null;
+}
 function selectedExportFiles(){
+  const folderOf=$('exportByBand').checked?exportFolderOf():null;
   const out=[];
-  for(const g of exportScopeGroups()){const d=decision(g);if(d!=='keep'&&!(d==='hold'&&$('exportHeld').checked)&&!(d==='unreviewed'&&$('exportUnreviewed').checked))continue;for(const f of g.files)out.push({g,f});}
+  for(const g of exportScopeGroups()){const d=decision(g);if(d!=='keep'&&!(d==='hold'&&$('exportHeld').checked)&&!(d==='unreviewed'&&$('exportUnreviewed').checked))continue;const folder=folderOf?folderOf(g):g.date;for(const f of g.files)out.push({g,f,folder});}
   return out;
 }
 function exportBatches(){
@@ -5188,24 +5206,28 @@ function refreshExportFiles(){
   releaseZip();
   const fs=selectedExportFiles(), batches=exportBatches();
   $('exportFileSummary').textContent=fs.length+'ファイル・'+fmtBytes(fs.reduce((s,x)=>s+x.f.file.size,0))+'。大きなセットは約100MBまたは200ファイルごとに分けます。';
+  const divided=!!exportFolderOf(),split=divided&&$('exportByBand').checked,per=split?'撮影日と時間の区切りごと':'撮影日ごと';
+  $('exportByBand').disabled=!divided;
+  const counts=new Map();for(const x of fs){if(!counts.has(x.folder))counts.set(x.folder,new Set());counts.get(x.folder).add(x.g);}
+  $('exportBandSummary').textContent=split?[...counts].sort((a,b)=>a[0]<b[0]?-1:1).map(([name,set])=>'📁 '+name+'（'+set.size+'枚）').join('\n'):divided?'':'区切りがないため、撮影日ごとに分けます。選別画面の「イベント ▾」→「バンド・イベント名を編集」で時間帯と名前を付けると、フォルダーを分けられます。';
   $('zipBatches').textContent='';
   batches.forEach((batch,i)=>{const button=document.createElement('button');button.type='button';button.className='primary';button.textContent=batches.length===1?'残した写真のZIPを作る':'ZIP '+(i+1)+' / '+batches.length+' を作る';button.onclick=()=>makeExportZip(batch,i,batches.length);$('zipBatches').appendChild(button);});
   if(fs.length&&'showDirectoryPicker' in window){
     const add=(label,title,root)=>{const button=document.createElement('button');button.type='button';button.textContent=label;button.title=title;button.onclick=()=>exportToFolder(fs,root);$('zipBatches').appendChild(button);};
     const last=lastExportFolder?.root,name=last?.name||'前回のフォルダ';
-    if(last)add('「'+(name.length>16?name.slice(0,15)+'…':name)+'」へ書き出す（圧縮なし）','前回と同じフォルダ「'+name+'」へ、撮影日ごとにコピーします',last);
-    add(last?'別のフォルダを選ぶ':'フォルダへ書き出す（圧縮なし）','ZIPにせず、選んだフォルダへ撮影日ごとにコピーします',null);
+    if(last)add('「'+(name.length>16?name.slice(0,15)+'…':name)+'」へ書き出す（圧縮なし）','前回と同じフォルダ「'+name+'」へ、'+per+'にコピーします',last);
+    add(last?'別のフォルダを選ぶ':'フォルダへ書き出す（圧縮なし）','ZIPにせず、選んだフォルダへ'+per+'にコピーします',null);
   }
   if(!fs.length)$('exportFileSummary').textContent='残した写真がありません。「残す」を選ぶか、保留・未確認を含めてください。';
 }
-$('exportHeld').onchange=refreshExportFiles;$('exportUnreviewed').onchange=refreshExportFiles;
+$('exportHeld').onchange=refreshExportFiles;$('exportUnreviewed').onchange=refreshExportFiles;$('exportByBand').onchange=refreshExportFiles;
 function zipPathNames(entries){
   const names=new Set();
-  return entries.map(({g,f})=>{
+  return entries.map(({g,f,folder=g.date})=>{
     let base=f.name.replace(/[\\/\u0000-\u001f]/g,'_');if(!base || base==='.'||base==='..')base='photo';
     const dot=base.lastIndexOf('.'),stem=dot>0?base.slice(0,dot):base,ext=dot>0?base.slice(dot):'';
-    let path=g.date+'/'+base,n=1;
-    while(names.has(path.toUpperCase()))path=g.date+'/'+stem+'_'+(n++)+ext;
+    let path=folder+'/'+base,n=1;
+    while(names.has(path.toUpperCase()))path=folder+'/'+stem+'_'+(n++)+ext;
     names.add(path.toUpperCase());return path;
   });
 }
@@ -5242,7 +5264,7 @@ async function makeExportZip(batch,index,count){
   if(zipBuilding)return;
   releaseZip();zipBuilding=true;
   for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=true;
-  $('exportBack').disabled=true;$('exportHeld').disabled=true;$('exportUnreviewed').disabled=true;
+  $('exportBack').disabled=true;$('exportHeld').disabled=true;$('exportUnreviewed').disabled=true;$('exportByBand').disabled=true;
   document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=true);
   try{
     $('zipStatus').textContent='ZIPを準備中…';
@@ -5254,7 +5276,7 @@ async function makeExportZip(batch,index,count){
     let shareable=false;try{shareable=!!navigator.canShare?.({files:[shareFile]});}catch(e){}
     $('zipShare').hidden=!shareable;
   }catch(e){releaseZipAfterFailure();$('zipStatus').textContent='書き出せませんでした: '+(e.message||e)+'。枚数を減らして選び直すか、JSONで結果を保存してください。';}
-  finally{zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;}
+  finally{zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;$('exportByBand').disabled=!exportFolderOf();for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;}
 }
 // 2026-12-20: PC only. Copy the same files as the ZIP into <folder>/<date>/ without compression; originals stay as they are.
 let lastExportFolder=null; // {root,dates}: kept in IndexedDB so the folder survives a reload
@@ -5271,6 +5293,7 @@ async function exportFolderProblem(root,mode){
     await root.values().next();return '';
   }catch(e){return e.name==='NotFoundError'?'前回のフォルダ「'+root.name+'」が見つかりません。移動や削除をした場合は、「別のフォルダを選ぶ」を押してください。':'前回のフォルダを開けませんでした: '+(e.message||e);}
 }
+async function exportSubfolder(root,path,create=false){let dir=root;for(const part of path.split('/'))dir=await dir.getDirectoryHandle(part,{create});return dir;}
 async function exportToFolder(entries,root=null){
   if(zipBuilding||!entries.length)return;
   if(root){const problem=await exportFolderProblem(root,'readwrite');if(problem){$('zipStatus').textContent=problem;return;}}
@@ -5279,19 +5302,19 @@ async function exportToFolder(entries,root=null){
   if(zipBuilding)return; // a second click while the permission prompt was open
   releaseZip();zipBuilding=true;
   for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=true;
-  $('exportBack').disabled=true;$('exportHeld').disabled=true;$('exportUnreviewed').disabled=true;
+  $('exportBack').disabled=true;$('exportHeld').disabled=true;$('exportUnreviewed').disabled=true;$('exportByBand').disabled=true;
   document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=true);
   const res={copied:0,skipped:0,renamed:0,failed:[]};let bytes=0,doneBytes=0;
   const total=entries.reduce((sum,x)=>sum+x.f.file.size,0)||1,ctl=new AbortController(),bar=$('exportFolderProgress'),cancel=$('exportFolderCancel');
   const paint=()=>{bar.value=Math.min(1,doneBytes/total);};
   bar.value=0;bar.hidden=false;cancel.hidden=false;cancel.disabled=false;cancel.onclick=()=>{cancel.disabled=true;ctl.abort();};
-  lastExportFolder={root,dates:[...new Set(entries.map(x=>x.g.date))].sort()};$('exportFolderView').hidden=false;void kvSet('exportFolder',lastExportFolder);
+  lastExportFolder={root,dates:[...new Set(entries.map(x=>x.folder))].sort()};$('exportFolderView').hidden=false;void kvSet('exportFolder',lastExportFolder);
   try{
     for(let i=0;i<entries.length&&!ctl.signal.aborted;i++){
-      const {g,f}=entries[i],file=f.file;
+      const {f,folder}=entries[i],file=f.file;
       $('zipStatus').textContent=(i+1)+' / '+entries.length+'ファイル・'+Math.floor(doneBytes/total*100)+'%　'+f.name;
       try{
-        const dir=await root.getDirectoryHandle(g.date,{create:true});
+        const dir=await exportSubfolder(root,folder,true);
         let base=f.name.replace(/[\\/\u0000-\u001f]/g,'_');if(!base||base==='.'||base==='..')base='photo';
         const dot=base.lastIndexOf('.'),stem=dot>0?base.slice(0,dot):base,ext=dot>0?base.slice(dot):'';
         let name=base,n=1,same=false,old;
@@ -5305,7 +5328,7 @@ async function exportToFolder(entries,root=null){
       }catch(e){if(e.name==='AbortError')break;res.failed.push(f.name+'（'+(e.message||e)+'）');}
     }
     $('zipStatus').textContent=(ctl.signal.aborted?'書き出しを中止しました。途中のファイルは残していません。':'')+root.name+' へ '+res.copied+'ファイル（'+fmtBytes(bytes)+'）をコピーしました。'+(res.skipped?'同名・同サイズで既にある '+res.skipped+'ファイルは飛ばしました。':'')+(res.renamed?'名前が重なった '+res.renamed+'ファイルは番号を付けました。':'')+(res.failed.length?'失敗 '+res.failed.length+'件: '+res.failed.slice(0,5).join('、')+(res.failed.length>5?' ほか':''):'');
-  }finally{bar.hidden=true;cancel.hidden=true;cancel.onclick=null;zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;refreshExportFiles();}
+  }finally{bar.hidden=true;cancel.hidden=true;cancel.onclick=null;zipBuilding=false;document.querySelectorAll('input[name=exportTimeScope]').forEach(x=>x.disabled=false);$('exportBack').disabled=false;$('exportHeld').disabled=false;$('exportUnreviewed').disabled=false;$('exportByBand').disabled=!exportFolderOf();for(const b of $('zipBatches').querySelectorAll('button'))b.disabled=false;refreshExportFiles();}
 }
 // Show the written date folders inside the app; a web page cannot open Explorer/Finder.
 const exportFolderURLs=[];let exportFolderObserver=null,exportFolderItems=[],exportPhotoAt=-1,exportPhotoHintTimer=0;
@@ -5330,7 +5353,7 @@ async function openExportFolderView(){
   $('exportFolderDialog').showModal();
   for(const date of dates){
     const h=document.createElement('h3');h.textContent=(root.name||'選んだフォルダ')+' / '+date;body.append(h);
-    let dir;try{dir=await root.getDirectoryHandle(date);}catch(e){const p=document.createElement('p');p.className='source-note';p.textContent='フォルダを読み込めませんでした: '+(e.message||e);body.append(p);continue;}
+    let dir;try{dir=await exportSubfolder(root,date);}catch(e){const p=document.createElement('p');p.className='source-note';p.textContent='フォルダを読み込めませんでした: '+(e.message||e);body.append(p);continue;}
     const files=[];for await(const [name,handle] of dir.entries())if(handle.kind==='file')files.push({name,handle});
     files.sort((a,b)=>a.name.localeCompare(b.name,'ja',{numeric:true}));
     h.textContent+='（'+files.length+'ファイル）';
@@ -9031,6 +9054,7 @@ applyFilter=function(key){baseApplyFilter(key);
  const i=groups.findIndex(g=>g.key===key);
  idx=i>=0?i:Math.min(idx,Math.max(0,groups.length-1));
 };
+exportBands=()=>bands;
 const baseResult=resultDocument;
 resultDocument=function(){const data=baseResult();if(activeId){data.eventName=activeName;data.eventId=activeId;
  const byKey=new Map(allGroups.map(g=>[g.key,g]));
