@@ -72,6 +72,7 @@ class FarSender:
         self.own = str(self.state.get("own") or secrets.token_urlsafe(12))      # 確認用の画面の合言葉
         self.on = bool(self.state.get("on"))
         self.ending = bool(self.state.get("ending"))
+        self.old = [str(room) for room in self.state.get("old") or []]      # 使わなくなったと、まだ知らせていない前のアドレス
         if self.on and not 0 <= time.time() - self.state.get("seen", 0) < RESUME_SECONDS:
             self.on, self.ending = False, True      # 前の撮影の続きではないので、残っている写真を消す
 
@@ -86,7 +87,7 @@ class FarSender:
     def save(self):
         self.saved_at = time.monotonic()
         STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on,
-                                          "ending": self.ending, "seen": time.time()}), "utf-8")
+                                          "ending": self.ending, "old": self.old, "seen": time.time()}), "utf-8")
 
     # ---- ブラウザから ----
     def start(self) -> bool:
@@ -110,12 +111,15 @@ class FarSender:
         return True
 
     def renew(self) -> bool:
-        """見る人に渡すアドレスを作り直す。前のアドレスでは見られなくなる。"""
+        """見る人に渡すアドレスを作り直す。前のアドレスでは見られなくなり、開くとその案内が出る。"""
         with self.lock:
             if self.on or self.ending:
                 return False
+            self.old = [*self.old, self.room][-20:]
+            self.fails = 0
             self.room, self.own = secrets.token_urlsafe(18), secrets.token_urlsafe(12)
             self.save()
+        self.wake.set()
         return True
 
     def waiting(self) -> list:
@@ -123,7 +127,7 @@ class FarSender:
 
     def brief(self) -> dict:
         """いつも画面に出す分。"""
-        return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1,
+        return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1 and (self.on or self.ending),
                 "waiting": len(self.waiting()) if self.on else 0,
                 "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open}
 
@@ -136,7 +140,8 @@ class FarSender:
             note = ("まだ消せていません。電波が戻ったら消します（消せなくても24時間で消えます）" if self.fails > 1
                     else "ネットの写真を消しています")
         elif not self.on:
-            note = ""
+            note = "" if not self.old else ("前のアドレスの画面には、電波が戻ったら知らせます" if self.fails > 1
+                                            else "前のアドレスの画面に知らせています")
         elif self.fails > 1:
             note = f"送れていません（まだの写真 {waiting}枚）。電波が戻ったら送ります"
         elif waiting:
@@ -150,7 +155,7 @@ class FarSender:
                 "limit": self.viewers[1] if self.viewers else None}
 
     # ---- 送る ----
-    def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json") -> bytes:
+    def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json", room: str = "") -> bytes:
         """1回分のやり取り。しばらく使わない間に切れた接続なら、つなぎ直して1度だけやり直す。"""
         while True:
             fresh = self.link is None
@@ -160,7 +165,7 @@ class FarSender:
                                  if self.url.scheme == "http" else
                                  http.client.HTTPSConnection(self.url.netloc, timeout=TIMEOUT,
                                                              context=ssl.create_default_context()))
-                self.link.request(method, f"/api/{self.room}{path}", body,
+                self.link.request(method, f"/api/{room or self.room}{path}", body,
                                   {"Authorization": "Bearer " + self.key, "Content-Type": kind})
                 answer = self.link.getresponse()
                 text = answer.read()
@@ -207,6 +212,14 @@ class FarSender:
             self.link.close()
         self.link = None
 
+    def leave_old(self):
+        """前のアドレスを1つ、使わなくなったことにする。残っている写真も消える。"""
+        room = self.old[0]
+        self.call("DELETE", "?moved=1", room=room)
+        with self.lock:
+            self.old = [other for other in self.old if other != room]
+            self.save()
+
     def step(self):
         """今やることを1つだけする。"""
         if self.ending:
@@ -217,6 +230,12 @@ class FarSender:
                 self.save()
             self.close()
             print("遠くへ送るのを終え、ネットの写真を消しました", flush=True)
+            return
+        if not self.on:
+            if self.old:
+                self.leave_old()
+            if not self.old and not self.on:
+                self.close()
             return
         waiting = self.waiting()
         left, total, shoot_at, look, busy, battery, trouble = self.plan()
@@ -254,12 +273,14 @@ class FarSender:
                 with self.lock:
                     if self.on:
                         self.save()
+        elif self.old:      # 送っている間は、ほかにすることがない時に
+            self.leave_old()
 
     def run(self):
         if self.on:
             self.done = {number for number, _ in self.photos()}
         while not self.stop.is_set():
-            if not (self.on or self.ending) or self.denied:
+            if not (self.on or self.ending or self.old) or self.denied:
                 self.wake.wait(1)
                 self.wake.clear()
                 continue

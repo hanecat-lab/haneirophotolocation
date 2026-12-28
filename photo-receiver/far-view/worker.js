@@ -7,7 +7,7 @@
 //           "battery": カメラの電池（%。分からなければ null）, "trouble": 撮れなかった理由など（なければ空）,
 //           "own": 確認用の画面の合言葉, "stars": 前に受け取った★の版（まだなら空）, "drop": ★を全部消すなら true}
 //          stars があれば、返事は {"viewers": "数/上限", "own": 確認用の画面がつながっているか, "stars": 前の版から変わっていれば、だれがどの写真に★を付けたか}
-//   DELETE /api/<部屋>        終わり。写真を全部消す
+//   DELETE /api/<部屋>        終わり。写真を全部消す。?moved=1 を付けると、アドレスを使わなくなった印を残す（下の「前のアドレス」）
 // 見る側（アドレスを知っている人）
 //   GET    /v/<部屋>                   見る専用のページ
 //   GET    /api/<部屋>/watch?was=<前に見ていた撮影の番号>    新しい写真の知らせ（WebSocket）。★はここから届く
@@ -22,6 +22,8 @@
 //
 // 確認用: 撮る人が自分で見るための1画面。合言葉はアドレスの # の後ろに入っていて、iPhoneの知らせにあるものと照らし合わせる。
 //       次の撮影が始まると自動で戻り、上限とは別枠なので満員でも入れる。別の端末で開くと、後から開いた方に替わる
+// 前のアドレス: iPhoneでアドレスを新しくすると、前の部屋には印だけを残し、開いている画面と後から開いた画面に、使わなくなったと知らせる。
+//       新しいアドレスは知らせない（前の人に見せないために、新しくすることがある）
 // 満員: つないですぐ {"full": true} を知らせ、番号1013で切る。ページは、少し待ってつなぎ直す
 //
 // 部屋の名前は、iPhoneが作る長いでたらめな文字。鍵は、最初に使った鍵だけを以後も受け付ける。
@@ -117,7 +119,7 @@ export default {
       return text(JSON.stringify({ viewers, own: await room.ownOpen(), stars: await room.stars(beat.stars, beat.drop === true) }));
     }
     if (method === "DELETE" && !what) {
-      await room.end();
+      await room.end(searchParams.get("moved") === "1");
       return text("ok");
     }
     return text("not found", 404);
@@ -161,7 +163,7 @@ export class Room extends DurableObject {
     if (this.session(info)) return info;
     if (info.session) this.rest("quiet");       // 時間が来ても、まだ待機にしていなかった
     this.started = true;
-    return { ...info, session: crypto.randomUUID() };
+    return { ...info, moved: false, session: crypto.randomUUID() };
   }
 
   // 今開いている画面を、全部待機にする
@@ -219,11 +221,14 @@ export class Room extends DurableObject {
     await this.tell();
   }
 
-  async end() {
+  async end(moved = false) {
     this.incomingAt = 0;
     await this.store.deleteAlarm();
     await this.store.deleteAll();
-    this.rest("ended");
+    if (moved) {
+      await this.store.put("info", { photos: [], left: 0, total: 0, seen: 0, moved: true });
+      for (const viewer of this.ctx.getWebSockets()) viewer.serializeAttachment({ ...mark(viewer), own: "", rest: "moved" });
+    } else this.rest("ended");
     await this.tell();
   }
 
@@ -339,8 +344,8 @@ export class Room extends DurableObject {
   async fetch(request) {
     const info = await this.info(), session = this.session(info);
     const ask = new URL(request.url).searchParams, was = ask.get("was") || "", since = Number(ask.get("since")) || 0;
-    let own = OWN.test(ask.get("own")) && (!info.own || ask.get("own") === info.own) ? ask.get("own") : "";
-    let rest = was && was !== session && !(own && info.own && session) ? "ended" : "";      // 切れている間に、見ていた撮影が終わっていた
+    let own = !info.moved && OWN.test(ask.get("own")) && (!info.own || ask.get("own") === info.own) ? ask.get("own") : "";
+    let rest = info.moved ? "moved" : was && was !== session && !(own && info.own && session) ? "ended" : "";      // 切れている間に、見ていた撮影が終わっていた
     if (own) {
       const claims = this.open().filter((viewer) => mark(viewer).own), same = claims.filter((viewer) => mark(viewer).own === own);
       if (same.some((viewer) => mark(viewer).since > since)) [own, rest] = ["", "taken"];       // もっと後に開いた画面がある
