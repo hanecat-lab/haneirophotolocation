@@ -39,13 +39,14 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      横に構えているときは、前後の傾きも右の縦の目盛りに出す（縦に構えると、カメラが前後の傾きを送ってこない）
  18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
      同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
+     「自分の確認用」のQRコードで開いた1画面は、次の撮影も自動でつながり、満員でも入れる。ほかの画面とは分けて数える
  19. ★を付けた写真のファイル番号を「★一覧」に残す（/view だけ。起動し直しても残る。コピーできる）
      「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
  20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
  21. 「構図」を押すと、三分割線と、9:16・4:5・1:1の枠を映像に重ねる（端末ごとに覚える。撮った写真は切り抜かない）
  22. 写真を見ているとき、撮ったときのシャッタースピード・絞り・ISO感度を出す。2枚を比べるときは、違う値を黄色にする（/view だけ）
  23. 「白とび」を押すと、写真の白く飛んだ所を赤いしま模様で示す（/view だけ。端末ごとに覚える。写真そのものは変えない）
- 24. ★を付けた写真は、リモコンを止めても残す（新しい50枚まで。次に起動したときも見返せる）
+ 24. ★を付けた写真は、リモコンを止めても残す（新しい100枚まで。次に起動したときも見返せる）
  25. いつもは使わないボタン（遠くへ送る・自動停止・テスト・反転・映像の向き）は「その他」にまとめる
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
@@ -116,6 +117,7 @@ SLOW_SECONDS = 0.2          # なめらかな映像が要らない間（長い�
 IDLE_SECONDS = 10           # 誰も見ていなければライブビューを止める
 REST_SECONDS = (60, 30, 0)  # 見ていても、これだけ触らなければライブビューを止める。最初の値で始まる。0は止めない
 KEEP_PHOTOS = 20            # 見返せるように覚えておく枚数
+MAX_SMALL = 1024 * 1024     # 軽い画面のために縮めた写真の上限
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
@@ -155,8 +157,8 @@ QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1�
 TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト記録。始めるたびに新しくなる
 STARS_FILE = Path(__file__).resolve().parent / "remote_stars.json"   # ★を付けた写真のファイル番号
 SHELF_DIR = Path(__file__).resolve().parent / "remote_photos"      # ★を付けた写真の控え
-SHELF_PHOTOS = 50           # 控えを残す枚数。あふれたら古い写真から消す（番号は★一覧に残る）
-SHELF_BYTES = 200 * 1024 * 1024
+SHELF_PHOTOS = 100          # 控えを残す枚数。あふれたら古い写真から消す（番号は★一覧に残る）
+SHELF_BYTES = 400 * 1024 * 1024
 TEST_ROW_SECONDS = 60       # 電池と映像の速さを残す間隔（細かく書くと、それ自体が電池を使う）
 TEST_PAUSE_SECONDS = 10     # 1秒ごとの見回りがこれ以上空いたら、リモコンが止まっていたとみなす
 TEST_RESUME_SECONDS = 3600  # 途中で落ちても、この間に起動し直せばテストを続ける
@@ -486,7 +488,7 @@ class Stars:
     def __init__(self):
         self.lock = threading.Lock()
         self.rows = []          # 手元で付けた★
-        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★}
+        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★, "best": そのうちベストに選んだ [★, 何組目か]}
         self.lost = set()       # 番号が分からず一覧に入れられないと、もう知らせた (人の見分け, 写真の番号)
 
     def load(self):
@@ -495,7 +497,8 @@ class Stars:
             if isinstance(data, list):      # 手元の★だけだった頃の形
                 data = {"mine": data, "far": {}}
             rows = self._rows(data["mine"])
-            people = {str(key): {"name": str(person["name"]), "rows": self._rows(person["rows"])}
+            people = {str(key): {"name": str(person["name"]), "rows": self._rows(person["rows"]),
+                                 "best": [[self._rows([row])[0], int(group)] for row, group in person.get("best", [])]}
                       for key, person in data["far"].items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return
@@ -529,22 +532,24 @@ class Stars:
 
     def take(self, people: list):
         """遠くの画面の★を受け取る。届くのは今回送った写真の分だけなので、前の撮影の分は残す。"""
-        lost = {(key, number): name for key, name, marks in people for number, file, on in marks if on and not file}
+        lost = {(key, number): name for key, name, marks, _ in people for number, file, on in marks if on and not file}
         fresh = [name for mark, name in lost.items() if mark not in self.lost]
         self.lost |= set(lost)
         if fresh:
             shared.set(notice=f"★ {fresh[0]} が選んだ写真は、ファイル番号が分からないため★一覧に入りません")
         with self.lock:
             after = dict(self.far)
-            for key, name, marks in people:
-                rows = list(after.get(key, {"rows": []})["rows"])
+            for key, name, marks, tops in people:
+                before = after.get(key, {"rows": [], "best": []})
+                rows, best = list(before["rows"]), list(before["best"])
                 for number, file, on in marks:
                     if not re.fullmatch(r"\d{3}-\d{4}", file):
                         continue
                     row = self.row(number, *map(int, file.split("-")))
                     if on != (row in rows):
                         rows = rows + [row] if on else [old for old in rows if old != row]
-                after[key] = {"name": name, "rows": sorted(rows)}
+                    best = [old for old in best if old[0] != row] + ([[row, tops[number]]] if on and number in tops else [])
+                after[key] = {"name": name, "rows": sorted(rows), "best": sorted(best)}
             if after != self.far:
                 self._save(self.rows, after)
 
@@ -553,23 +558,23 @@ class Stars:
             return self._save([], {})
 
     def _people(self) -> list:
-        """★を付けた人の (名前, ★)。手元が先頭。同じ名前の別の画面には、番号を付ける。"""
-        people, used = [("自分", self.rows)] if self.rows else [], {"自分": 1}
+        """★を付けた人の (名前, ★, ベスト)。手元が先頭。同じ名前の別の画面には、番号を付ける。"""
+        people, used = [("自分", self.rows, [])] if self.rows else [], {"自分": 1}
         for person in self.far.values():
             if person["rows"]:
                 used[person["name"]] = used.get(person["name"], 0) + 1
                 again = used[person["name"]]
-                people.append((person["name"] + (f" {again}" if again > 1 else ""), person["rows"]))
+                people.append((person["name"] + (f" {again}" if again > 1 else ""), person["rows"], person["best"]))
         return people
 
     def count(self) -> int:
         with self.lock:
-            return len({tuple(row) for _, rows in self._people() for row in rows})
+            return len({tuple(row) for _, rows, _ in self._people() for row in rows})
 
     def pickers(self, names: dict) -> dict:
         """写真の番号 → その写真に★を付けた、遠くの人の名前。"""
         with self.lock:
-            people = [(name, rows) for name, rows in self._people() if rows is not self.rows]
+            people = [(name, rows) for name, rows, _ in self._people() if rows is not self.rows]
             found = {number: [name for name, rows in people if self.row(number, *file) in rows]
                      for number, file in names.items()} if people else {}
         return {number: who for number, who in found.items() if who}
@@ -584,15 +589,23 @@ class Stars:
                          for (day, folder), files in groups.items())
 
     def text(self) -> str:
-        """人ごとの★と、最後に、2人以上が選んだ写真（多い順）。"""
+        """人ごとのベストと★。最後に、2人以上が選んだ写真（多い順）。"""
         with self.lock:
             people = self._people()
-        parts = [(name, self._list(rows, lambda row: f"{row[2]:04d}", " ")) for name, rows in people]
+        def plain(rows):
+            return self._list(rows, lambda row: f"{row[2]:04d}", " ")
+
+        many = any(group > 1 for _, _, best in people for _, group in best)
+        parts = []
+        for name, rows, best in people:
+            for group in sorted({group for _, group in best}):
+                parts.append((f"{name}のベスト" + (f"（{group}組目）" if many else ""), plain([row for row, of in best if of == group])))
+            parts.append((name, plain(rows)))
         if len(people) == 1 and people[0][0] == "自分":
             return parts[0][1]
         if len(people) > 1:
             who = {}
-            for name, rows in people:
+            for name, rows, _ in people:
                 for row in rows:
                     who.setdefault(tuple(row), []).append(name)
             shared_rows = sorted((row for row in who if len(who[row]) > 1), key=lambda row: (row[:2], -len(who[row]), row[2]))
@@ -1546,17 +1559,31 @@ PAGE = """<!DOCTYPE html>
   #top button.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
   .only #restBtn, .only #zoomBtn, .showing:not(.only) #top, .comparing #top, .watch #top { display:none; }
-  #test, #far, #stars { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
+  #test, #far, #stars, #save { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
-  #test::backdrop, #far::backdrop, #stars::backdrop { background:rgba(0,0,0,.5); }
-  #test h2, #far h2, #stars h2 { margin:0 0 8px; font-size:16px; }
-  #test p, #far p, #stars p { margin:0 0 8px; font-size:14px; }
+  #test::backdrop, #far::backdrop, #stars::backdrop, #save::backdrop { background:rgba(0,0,0,.5); }
+  #test h2, #far h2, #stars h2, #save h2 { margin:0 0 8px; font-size:16px; }
+  #test p, #far p, #stars p, #save p { margin:0 0 8px; font-size:14px; }
   #test label, #test .ask p { display:block; margin:12px 0 6px; font-size:14px; font-weight:600; }
   #test select { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#3a3a3c; color:#fff; font:inherit; }
   #test .ask div { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
-  #test button, #far button, #stars button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #save #saveGrid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; max-height:44vh; overflow:auto; }
+  #save #saveGrid button { position:relative; min-height:0; margin:0; padding:0; aspect-ratio:1; border-radius:10px; overflow:hidden; background:#000; }
+  #saveGrid canvas { width:100%; height:100%; object-fit:cover; opacity:.45; }
+  #saveGrid .on canvas { opacity:1; }
+  #saveGrid .on { outline:3px solid #ffe11a; outline-offset:-3px; }
+  #saveGrid span { position:absolute; left:4px; bottom:4px; padding:1px 6px; border-radius:8px; background:rgba(0,0,0,.7); font-size:11px; }
+  #save #saveGo { background:#ffe11a; color:#201c00; }
+  #save button:disabled { opacity:.4; }
+  #test button, #far button, #stars button, #save button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
+  #farKind { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  #far #farKind button { margin:0; padding:0 4px; font-size:13px; }
+  #farOnly.on { background:#ffe11a !important; color:#201c00; }
+  #farKind button.on { background:#ffe11a; color:#201c00; }
+  #farHint { margin-top:10px !important; }
+  #farBtn { word-break:keep-all; }       /* 「1画面」の途中で折らない */
   #farCount b { font-size:26px; font-variant-numeric:tabular-nums; }
   #farCount small { display:block; font-size:12px; opacity:.75; }
   #far #farGo { background:#ffe11a; color:#201c00; }
@@ -1746,11 +1773,13 @@ PAGE = """<!DOCTYPE html>
 </div></dialog>
 <dialog id="stars" aria-labelledby="starsTitle"><h2 id="starsTitle">★を付けた写真</h2><p id="starsNote" role="status"></p>
 <textarea id="starsText" readonly aria-label="★を付けた写真のファイル番号"></textarea>
-<button id="starsCopy">番号をコピー</button><button id="starsClear">一覧を消す</button><button id="starsEnd">閉じる</button></dialog>
+<button id="starsSave">写真を保存・共有</button><button id="starsCopy">番号をコピー</button><button id="starsClear">一覧を消す</button><button id="starsEnd">閉じる</button></dialog>
+<dialog id="save" aria-labelledby="saveTitle"><h2 id="saveTitle">★の写真を保存・共有</h2><p id="saveNote" role="status"></p>
+<div id="saveGrid"></div><button id="saveAll"></button><button id="saveGo"></button><button id="saveEnd">閉じる</button></dialog>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
-<div id="farOn"><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
-<button id="farCopy">アドレスをコピー</button><button id="farStop">終える（ネットの写真を消す）</button></div>
+<div id="farOn"><div id="farKind"><button id="farLight">軽い画面（★だけ）</button><button id="farBest">軽い画面（ベストも）</button><button id="farGive">モニター用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
+<button id="farCopy">アドレスをコピー</button><button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
 <button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
@@ -1828,7 +1857,7 @@ function draw() {
   if (!lost && state.far) {
     press('farBtn', state.far.on);
     $('farBtn').textContent = state.far.ending ? '遠くの写真を消去中' : state.far.bad ? '遠くへ送れません' + (state.far.waiting ? '（' + state.far.waiting + '枚）' : '')
-      : state.far.on ? '遠くへ送信中' + (state.far.viewers == null ? '' : '　' + state.far.viewers + '画面') : '遠くへ送る';
+      : state.far.on ? '遠くへ送信中' + (state.far.viewers == null ? '' : '　' + state.far.viewers + '画面' + (state.far.own ? '＋確認用' : '')) : '遠くへ送る';
   }
   if (!lost) {
     $('restBtn').textContent = '自動停止 ' + (state.restAfter ? delayText(state.restAfter) : 'なし');
@@ -2322,7 +2351,8 @@ async function askStars(act) {
     if (!res.ok) throw 0;
     $('starsText').value = await res.text();
     $('starsCopy').disabled = $('starsClear').disabled = !$('starsText').value;
-    $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。手元で★を付けた写真も、新しい50枚まで見返せます。';
+    $('starsSave').hidden = !saveIds().length;
+    $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。手元で★を付けた写真も、新しい100枚まで見返せます。';
   } catch { $('starsNote').textContent = act ? '消せませんでした' : 'iPhoneに届きませんでした'; }
 }
 function resetStars() {
@@ -2334,6 +2364,7 @@ $('starsBtn').onclick = () => {
   resetStars();
   $('starsText').value = $('starsNote').textContent = '';
   $('starsCopy').disabled = $('starsClear').disabled = true;
+  $('starsSave').hidden = !saveIds().length;
   $('stars').showModal();
   askStars();
 };
@@ -2357,6 +2388,118 @@ $('starsClear').onclick = async () => {
 };
 $('starsEnd').onclick = () => $('stars').close();
 $('stars').onclick = e => { if (e.target === $('stars')) $('stars').close(); };   // 外側を押したら閉じる
+
+// ===== ★の写真を、iPhoneの「写真」などへ渡す =====
+// 共有の画面は、押した直後にしか開けない。中身は、選んだ時に読んでおく
+const SAVE_ONCE = 30;               // 一度に渡す枚数。多すぎると、iPhoneのメモリが足りなくなる
+const saveFiles = new Map();        // 写真の番号 → 渡すファイル
+let savePicked = new Set(), saved = [], saveTurn = 0;
+try { saved = JSON.parse(localStorage.getItem('remoteSaved')) || []; } catch {}
+const saveIds = () => state ? state.photos.filter(id => liked().includes(id)) : [];
+const canShare = files => !!navigator.canShare && navigator.canShare({ files });
+function nextSave() {               // まだ渡していない写真。なければ、新しい方から
+  const ids = saveIds(), fresh = ids.filter(id => !saved.includes(id));
+  return (fresh.length ? fresh : ids).slice(0, SAVE_ONCE);
+}
+function drawSave() {
+  const ready = [...savePicked].every(id => saveFiles.has(id));
+  $('saveGrid').querySelectorAll('button').forEach(box => {
+    const on = savePicked.has(+box.dataset.id);
+    box.classList.toggle('on', on);
+    box.setAttribute('aria-pressed', on);
+    box.querySelector('span').hidden = !saved.includes(+box.dataset.id);
+  });
+  const next = nextSave();
+  $('saveAll').textContent = savePicked.size ? '選ぶのをやめる' : (next.some(id => saved.includes(id)) ? '新しい' : 'まだの') + next.length + '枚を選ぶ';
+  $('saveGo').disabled = !savePicked.size || !ready;
+  $('saveGo').textContent = !savePicked.size ? '写真を選んでください' : ready ? '選んだ' + savePicked.size + '枚を保存・共有' : '写真を用意しています';
+}
+async function readySave() {
+  const turn = ++saveTurn;
+  for (const id of [...savePicked]) {
+    if (saveFiles.has(id)) continue;
+    try {
+      const res = await fetch('/photo?id=' + id, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) throw 0;
+      saveFiles.set(id, new File([await res.blob()], (state.names[id] || id) + '.jpg', { type: 'image/jpeg', lastModified: id }));
+    } catch {
+      if (turn !== saveTurn) return;
+      savePicked.delete(id);
+      $('saveNote').textContent = '読めない写真があったので、選ぶのを外しました。';
+    }
+    if (turn !== saveTurn) return;
+  }
+  drawSave();
+}
+function pickSave(ids) {
+  savePicked = new Set(ids);
+  for (const id of saveFiles.keys()) if (!savePicked.has(id)) saveFiles.delete(id);      // 使わない写真を抱えない
+  drawSave();
+  readySave();
+}
+function markSaved(ids) {
+  saved = [...new Set([...saved, ...ids])].slice(-200);
+  try { localStorage.setItem('remoteSaved', JSON.stringify(saved)); } catch {}
+  drawSave();
+}
+async function drawThumbs() {        // 原寸のまま並べると重いので、1枚ずつ小さくする
+  for (const box of [...$('saveGrid').querySelectorAll('button')]) {
+    try {
+      const res = await fetch('/photo?id=' + box.dataset.id, { signal: AbortSignal.timeout(15000) });
+      if (!box.isConnected) return;
+      const small = await createImageBitmap(await res.blob(), { resizeWidth: 240, resizeQuality: 'medium' }), canvas = box.querySelector('canvas');
+      canvas.width = small.width;
+      canvas.height = small.height;
+      canvas.getContext('2d').drawImage(small, 0, 0);
+      small.close();
+    } catch {}
+    if (!box.isConnected) return;       // 閉じた
+  }
+}
+$('starsSave').onclick = () => {
+  const ids = saveIds();
+  $('stars').close();
+  $('saveNote').textContent = '写真を押して選びます。渡し終えた写真には「済」が付きます。';
+  $('saveGrid').replaceChildren(...ids.map(id => {
+    const box = document.createElement('button');
+    box.dataset.id = id;
+    box.setAttribute('aria-label', (state.names[id] || '') + ' の写真');
+    box.append(document.createElement('canvas'), Object.assign(document.createElement('span'), { textContent: '済' }));
+    box.onclick = () => {
+      if (savePicked.has(id)) return pickSave([...savePicked].filter(x => x !== id));
+      if (savePicked.size >= SAVE_ONCE) return $('saveNote').textContent = '一度に渡せるのは' + SAVE_ONCE + '枚までです。渡し終えてから、次の写真を選んでください。';
+      pickSave([...savePicked, id]);
+    };
+    return box;
+  }));
+  $('save').showModal();
+  pickSave(ids.every(id => saved.includes(id)) ? [] : nextSave());
+  drawThumbs();
+};
+$('saveAll').onclick = () => pickSave(savePicked.size ? [] : nextSave());
+$('saveGo').onclick = () => {
+  const ids = [...savePicked].sort((a, b) => a - b), files = ids.map(id => saveFiles.get(id));
+  const here = ['127.0.0.1', 'localhost'].includes(location.hostname);
+  if (canShare(files)) {
+    // 終わったという返事が来ないことがあるので、待たずに次へ進めるようにしておく
+    navigator.share({ files }).then(() => markSaved(ids), err => {
+      if (err.name !== 'AbortError') $('saveNote').textContent = '共有の画面を開けませんでした（' + err.name + '）。' + (here ? SAVE_BY_FILES : '');
+    });
+  } else if (here) $('saveNote').textContent = 'この画面からは渡せません。' + SAVE_BY_FILES;       // a-Shellの中では、ダウンロードもできない
+  else {                                    // パソコンなど、別の機器で開いている時
+    files.forEach((file, i) => setTimeout(() => {
+      const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    }, i * 300));
+    markSaved(ids);
+    $('saveNote').textContent = 'この機器の「ダウンロード」に保存します。';
+  }
+};
+const SAVE_BY_FILES = '「ファイル」アプリでa-Shellのフォルダーの中の remote_photos を開くと、同じ写真を保存できます。';
+$('saveEnd').onclick = () => $('save').close();
+$('save').onclick = e => { if (e.target === $('save')) $('save').close(); };
+$('save').onclose = () => { saveTurn++; saveFiles.clear(); savePicked.clear(); $('saveGrid').replaceChildren(); };
 
 // ===== 2枚を並べて比べる =====
 const panes = [...document.querySelectorAll('.pane')].map(box => {
@@ -2948,10 +3091,39 @@ function loadPhoto(id, first) {
   image.src = '/photo?id=' + id;
 }
 
+// 「遠くへ送る」の軽い画面のために、写真を縮めてiPhoneへ返す。Pythonだけでは縮められないので、この画面がする
+const SHRINK_SIZE = 1080, SHRINK_QUALITY = .65;
+let shrinking = false;
+async function shrink(id) {
+  if (shrinking) return;
+  shrinking = true;
+  let small = null;
+  try {
+    const url = URL.createObjectURL(await (await fetch('/photo?id=' + id, { signal: AbortSignal.timeout(10000) })).blob());
+    try {
+      const image = new Image(), box = document.createElement('canvas');
+      image.src = url;
+      await image.decode();         // 縦の写真は、向きを直した幅と高さになる
+      const k = Math.min(1, SHRINK_SIZE / Math.max(image.naturalWidth, image.naturalHeight));
+      box.width = Math.round(image.naturalWidth * k);
+      box.height = Math.round(image.naturalHeight * k);
+      const x = box.getContext('2d');
+      x.imageSmoothingQuality = 'high';
+      x.drawImage(image, 0, 0, box.width, box.height);
+      small = await new Promise(done => box.toBlob(done, 'image/jpeg', SHRINK_QUALITY));
+      box.width = box.height = 0;       // すぐにメモリを空ける
+    } finally { URL.revokeObjectURL(url); }
+  } catch { /* 縮められなかったことを、空で知らせる */ }
+  try {
+    await fetch('/api/small?id=' + id, { method: 'POST', body: small || '', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(10000) });
+  } catch { /* 次の確認で、もう一度頼まれる */ }
+  shrinking = false;
+}
+
 async function watchState() {
   for (;;) {
     try {
-      const next = await (await fetch('/api/state',
+      const next = await (await fetch('/api/state' + (onPhone && location.pathname !== '/watch' ? '?shrink=1' : ''),
         { cache: 'no-store', signal: AbortSignal.timeout(4000) })).json();
       const first = photoId === null;
       state = next;
@@ -2967,6 +3139,7 @@ async function watchState() {
       noticeId = next.noticeId;
       noticeLikes();
       followOnly();
+      if (next.shrink && next.shrink.length) shrink(next.shrink[0]);
     } catch { state = null; }
     draw();
     await wait(400);
@@ -3279,8 +3452,9 @@ $('testCopy').onclick = async () => {
 $('testNew').onclick = () => showTestForm(false);
 $('testEnd').onclick = () => $('test').close();
 // ===== 遠くへ送る =====
-let farTimer = 0;
+let farTimer = 0, farInfo = null, farKind = 'Light';       // farKind: どの画面のQRコードを出しているか（Light・Best・Give・Mine）
 function drawFar(info) {
+  farInfo = info;
   const on = info.on, busy = info.ending;
   $('farOn').hidden = !on;
   $('farOff').hidden = on;
@@ -3289,9 +3463,28 @@ function drawFar(info) {
   const count = $('farCount');
   count.hidden = !on || info.bad || info.viewers == null;
   count.querySelector('b').textContent = info.viewers;
-  count.querySelector('small').textContent = info.limit + '画面まで';
-  $('farCode').setAttribute('d', info.code);
-  $('farText').textContent = info.address;
+  count.querySelector('small').textContent = info.limit + '画面まで' + (info.big && !info.only ? '。うちモニター用 ' + info.big : '') + (info.own ? '。ほかに、確認用の画面がつながっています' : '');
+  const kind = farKind === 'Mine' && info.ownCode ? 'Mine' : farKind === 'Best' && info.bestCode ? 'Best' : info.lightCode && (farKind !== 'Give' || info.only) ? 'Light' : 'Give';
+  $('farKind').hidden = $('farHint').hidden = !info.ownCode;        // 前の版の far_send.py には、確認用がない
+  $('farLight').hidden = $('farOnly').hidden = !info.lightCode;     // 前の版の far_send.py には、軽い画面がない
+  $('farBest').hidden = !info.bestCode;
+  $('farGive').hidden = !!info.only;
+  for (const name of ['Light', 'Best', 'Give', 'Mine']) press('far' + name, name === kind);
+  press('farOnly', !!info.only);
+  $('farHint').textContent = { Mine: '次の撮影も自動で写真が出る、自分用の1画面です。人には渡さないでください。',
+    Light: '見る人に読み取ってもらいます。気に入った写真に★を付けるだけの、簡単な画面です。通信量は少なめです。',
+    Best: '見る人に読み取ってもらいます。★のほかに、写真の一覧からベスト10枚を選べます。通信量は少なめです。',
+    Give: '大きなモニターに映す時用です。写真を元の大きさで出すので、通信量が多くなります。' }[kind];
+  $('farCode').setAttribute('d', { Mine: info.ownCode, Light: info.lightCode, Best: info.bestCode, Give: info.code }[kind]);
+  $('farText').textContent = { Mine: info.ownAddress, Light: info.lightAddress, Best: info.bestAddress, Give: info.address }[kind];
+  $('farTurn').hidden = !info.set;          // 前の版の far_send.py には、組がない
+  if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目　' + info.note;
+}
+let turnTimer = 0;
+function resetTurn() {
+  clearTimeout(turnTimer);
+  $('farTurn').textContent = '次の組へ';
+  $('farTurn').dataset.sure = '';
 }
 async function askFar(act) {
   clearTimeout(farTimer);
@@ -3304,9 +3497,16 @@ async function askFar(act) {
   clearTimeout(farTimer);
   if ($('far').open) farTimer = setTimeout(askFar, 1000);       // 開いている間は、送れたかを追いかける
 }
+for (const kind of ['Light', 'Best', 'Give', 'Mine']) $('far' + kind).onclick = () => {
+  farKind = kind;
+  $('farCopy').textContent = 'アドレスをコピー';
+  if (farInfo) drawFar(farInfo);
+};
 $('farBtn').onclick = () => {
+  farKind = 'Light';        // 間違えて確認用を渡さないように、いつも人に渡す用から始める
   $('farCopy').textContent = 'アドレスをコピー';
   $('farNew').textContent = '新しいアドレスにする';
+  resetTurn();
   $('farOn').hidden = $('farOff').hidden = $('farCount').hidden = true;
   $('farNote').textContent = '';
   $('far').showModal();
@@ -3314,9 +3514,21 @@ $('farBtn').onclick = () => {
 };
 $('farGo').onclick = () => askFar('start');
 $('farStop').onclick = () => askFar('end');
+$('farOnly').onclick = () => askFar('only');
+$('farTurn').onclick = async () => {        // 前の前の組は消えるので、2回押してもらう
+  if (!$('farTurn').dataset.sure) {
+    $('farTurn').dataset.sure = 1;
+    $('farTurn').textContent = farInfo && farInfo.set > 1 ? 'もう一度押すと次の組へ（' + (farInfo.set - 1) + '組目の写真は消えます）' : 'もう一度押すと次の組へ';
+    clearTimeout(turnTimer);
+    turnTimer = setTimeout(resetTurn, 6000);
+    return;
+  }
+  resetTurn();
+  await askFar('turn');
+};
 $('farNew').onclick = async () => {
   await askFar('new');
-  $('farNew').textContent = '新しくしました（前のアドレスでは見られません）';
+  $('farNew').textContent = '新しくしました（確認用も開き直します）';
 };
 $('farCopy').onclick = async () => {
   let ok = false;
@@ -3414,8 +3626,11 @@ class Handler(BaseHTTPRequestHandler):
                          "notice": shared.notice, "noticeId": shared.notice_id}
             state["card"], state["stars"] = shared.card, stars.count()
             state["farLiked"] = stars.pickers(names)
+            state["names"] = {number: f"{names[number][0]}-{names[number][1]:04d}" for number in state["liked"] if names.get(number)}
             state["test"] = test_log.minutes()
             state["far"] = far and far.brief()
+            if far and url.query == "shrink=1" and self.client_address[0] == "127.0.0.1":
+                state["shrink"] = far.to_shrink()
             self._send(json.dumps(state).encode(), "application/json")
         elif url.path == "/api/frame":
             query = parse_qs(url.query)
@@ -3469,6 +3684,16 @@ class Handler(BaseHTTPRequestHandler):
         # この見出しは、よそのページからは付けられない（勝手に撮られないため）
         url = urlsplit(self.path)
         query = parse_qs(url.query)
+        if url.path == "/api/small":        # 画面を触った数には入れない（自動停止が効かなくなるため）
+            number, size = query.get("id", [""])[0], int(self.headers.get("Content-Length") or 0)
+            good = (far and self.headers.get("X-Remote") == "1" and self.client_address[0] == "127.0.0.1"
+                    and number.isdigit() and 0 <= size <= MAX_SMALL)
+            if good:
+                far.shrunk(int(number), self.rfile.read(size))
+            else:
+                self.close_connection = True
+            self._send(b"", "text/plain", 200 if good else 403)
+            return
         delay = query.get("delay", ["0"])[0]
         count = query.get("count", ["1"])[0]
         gap = query.get("gap", [str(BURST_GAP)])[0]
@@ -3489,7 +3714,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"", "text/plain", 200 if here else 403)
             return
         if url.path == "/api/far":
-            act = {"start": far.start, "end": far.finish, "new": far.renew}.get(query.get("act", [""])[0]) if far else None
+            act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn, "only": far.light_only}.get(query.get("act", [""])[0]) if far else None
             if act:
                 act()
             self._send(json.dumps(far.info()).encode() if act else b"", "application/json", 200 if act else 409)
