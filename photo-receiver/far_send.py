@@ -6,7 +6,8 @@
 
 送るための鍵と、見る人に渡すアドレスは、最初に使うときにここで作り、far_view_state.json に残す。
 撮る人が自分で見る「確認用」の画面には、同じアドレスの後ろに合言葉を付けたものを使う（1画面だけ。次の撮影も自動で出て、満員でも入れる）。
-見る人が付けた★は、つながっている知らせの返事で受け取る（だれが、どの写真に付けたか）。
+見る人が付けた★とベストは、つながっている知らせの返事で受け取る（だれが、どの写真に付けたか）。
+続けて何組も撮る時は「次の組へ」で区切る。見る画面はつないだまま替わり、直前の組だけは、次に区切るまで選べる。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
 
@@ -27,6 +28,7 @@ TIMEOUT = 20
 BEAT_SECONDS = 15           # つながっていることを、これだけの間隔で知らせる（見る側は45秒で「切れた」と出す）
 IDLE_SECONDS = 3            # 撮り終わってこれだけ写真が来なければ、もう来ないと知らせる（カメラが写真を渡すまで、少し間が空く）
 RETRY_SECONDS = (1, 2, 4, 8, 15)
+QUEUE_BYTES = 100 * 1024 * 1024     # 電波の弱い間、まだ送れていない写真を覚えておく大きさ。あふれたら古い写真からあきらめる
 RESUME_SECONDS = 3600       # 送っている途中で落ちても、この間に起動し直せば続きから送る
 
 
@@ -41,7 +43,8 @@ class FarSender:
     カメラの電池（%）か None, 撮れなかった理由など)。
     撮る時刻は time.monotonic() のもので、1回目のカウントダウンの間だけ入れる。
     file_of(番号) は、カードの中での "107-9027" の形の番号（分からなければ空）。
-    on_stars() には、★が変わるたびに [(人の見分け, 名前, [(番号, file_of の形, 付いているか), …]), …] を渡す。
+    on_stars() には、★が変わるたびに [(人の見分け, 名前, [(番号, file_of の形, 付いているか), …], {ベストの番号: 何組目か}), …] を渡す。
+    ★を変えた人の分だけが入っている。
     """
 
     def __init__(self, address: str, photos, plan, stop: threading.Event, file_of=lambda number: "", on_stars=lambda people: None):
@@ -54,6 +57,8 @@ class FarSender:
         self.wake = threading.Event()
         self.lock = threading.Lock()
         self.done = set()       # 送ったか、送らないと決めた写真の番号
+        self.queue = {}         # まだ送っていない写真。番号 → (中身, 何組目か)
+        self.queue_lock = threading.Lock()
         self.sent = 0
         self.viewers = None     # 見ている画面の (数, 上限)。まだ分からなければ None
         self.own_open = False   # 確認用の画面がつながっているか
@@ -72,6 +77,9 @@ class FarSender:
         self.own = str(self.state.get("own") or secrets.token_urlsafe(12))      # 確認用の画面の合言葉
         self.on = bool(self.state.get("on"))
         self.ending = bool(self.state.get("ending"))
+        self.set = int(self.state.get("set") or 1)          # 何組目か
+        self.set_at = int(self.state.get("set_at") or 0)    # この組を始めた時刻（ミリ秒）。これより前の写真は、前の組に入れる
+        self.told_set = 0       # 置き場に知らせた組
         self.old = [str(room) for room in self.state.get("old") or []]      # 使わなくなったと、まだ知らせていない前のアドレス
         if self.on and not 0 <= time.time() - self.state.get("seen", 0) < RESUME_SECONDS:
             self.on, self.ending = False, True      # 前の撮影の続きではないので、残っている写真を消す
@@ -86,7 +94,7 @@ class FarSender:
 
     def save(self):
         self.saved_at = time.monotonic()
-        STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on,
+        STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on, "set": self.set, "set_at": self.set_at,
                                           "ending": self.ending, "old": self.old, "seen": time.time()}), "utf-8")
 
     # ---- ブラウザから ----
@@ -97,7 +105,19 @@ class FarSender:
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
             self.sent, self.fails, self.denied, self.told, self.viewers = 0, 0, False, None, None
             self.stars_rev, self.drop_stars, self.own_open = "", False, False
+            self.queue, self.set, self.set_at, self.told_set = {}, 1, 0, 0
             self.on = True
+            self.save()
+        self.wake.set()
+        return True
+
+    def turn(self) -> bool:
+        """次の組へ。まだ送っていない写真は、前の組として送る。"""
+        with self.lock:
+            if not self.on:
+                return False
+            self.waiting()
+            self.set, self.set_at, self.sent = self.set + 1, int(time.time() * 1000), 0
             self.save()
         self.wake.set()
         return True
@@ -123,13 +143,29 @@ class FarSender:
         return True
 
     def waiting(self) -> list:
-        return [photo for photo in self.photos() if photo[0] not in self.done]
+        """まだ送っていない写真の (番号, 中身, 何組目か)。新しい順。"""
+        with self.queue_lock:
+            for number, data in self.photos():
+                if number not in self.done and number not in self.queue:
+                    self.queue[number] = data, self.set if number > self.set_at else self.set - 1
+            size = sum(len(data) for data, _ in self.queue.values())
+            for number in sorted(self.queue)[:-1]:
+                if size <= QUEUE_BYTES:
+                    break
+                size -= len(self.queue.pop(number)[0])
+                self.done.add(number)
+            return [(number, *self.queue[number]) for number in sorted(self.queue, reverse=True)]
+
+    def forget(self, number: int):
+        with self.queue_lock:
+            self.done.add(number)
+            self.queue.pop(number, None)
 
     def brief(self) -> dict:
         """いつも画面に出す分。"""
         return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1 and (self.on or self.ending),
                 "waiting": len(self.waiting()) if self.on else 0,
-                "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open}
+                "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open, "set": self.set}
 
     def info(self) -> dict:
         """「遠くへ送る」を開いたときに出す分。"""
@@ -147,7 +183,7 @@ class FarSender:
         elif waiting:
             note = f"送っています（あと{waiting}枚）"
         else:
-            note = f"{self.sent}枚送りました" if self.sent else "つながっています。撮ると送ります" if self.told else "置き場につないでいます"
+            note = f"{self.sent}枚送りました" if self.sent else "次の組を待っています。撮ると送ります" if self.set > 1 and self.told else "つながっています。撮ると送ります" if self.told else "置き場につないでいます"
         page = f"{self.address}/v/{self.room}"
         own = f"{page}#{self.own}"
         return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else "",
@@ -190,7 +226,7 @@ class FarSender:
     def beat(self, **news):
         """つながっていることと今の様子を知らせ、見ている画面の数と、新しい★を受け取る。"""
         drop = self.drop_stars
-        answer = self.call("POST", "/beat", json.dumps({**news, "own": self.own, "stars": self.stars_rev, "drop": drop}).encode())
+        answer = self.call("POST", "/beat", json.dumps({**news, "set": self.set, "own": self.own, "stars": self.stars_rev, "drop": drop}).encode())
         try:
             answer = json.loads(answer)
             self.read_viewers(answer["viewers"])
@@ -201,7 +237,8 @@ class FarSender:
             self.drop_stars = False
             if stars:
                 self.on_stars([(str(person["key"]), " ".join(str(person["name"]).split())[:20],
-                                [(int(number), str(file), bool(on)) for number, file, on in person["marks"]])
+                                [(int(number), str(file), bool(on)) for number, file, on in person["marks"]],
+                                {int(number): int(group) for number, group in person.get("best") or []})
                                for person in stars["people"]])
                 self.stars_rev = str(stars["rev"])
         except (ValueError, KeyError, TypeError):       # ★を知らない、前の置き場
@@ -239,25 +276,26 @@ class FarSender:
             return
         waiting = self.waiting()
         left, total, shoot_at, look, busy, battery, trouble = self.plan()
-        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble)
+        group = self.set
+        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble, group)
         if busy:
             self.busy_at = now
         busy = now - self.busy_at <= IDLE_SECONDS
         # カウントダウンの始まりは、たまった写真より先に知らせる
         counting = shoot_at is not None and shoot_at - now > 1 and (self.told is None or shoot_at != self.told[2])
-        if waiting and not counting:
-            number, data = waiting[0]       # たまっているときは、新しい写真から見せる
+        if waiting and not counting and group in (1, self.told_set):       # 組が替わったことは、写真より先に知らせる
+            number, data, of = waiting[0]       # たまっているときは、新しい写真から見せる
             began = time.monotonic()
             try:
-                self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}", data, "image/jpeg")
+                self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}&set={of}", data, "image/jpeg")
             except Denied as err:
                 if err.args[0] == 403:
                     raise
                 print(f"この写真は送れません（{len(data) / 1024:.0f}KB）", flush=True)
             else:
-                self.sent += 1
+                self.sent += of == self.set
                 print(f"遠くへ送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
-            self.done.add(number)
+            self.forget(number)
             self.beat_at = time.monotonic()
         elif (news != self.told or now - self.beat_at > BEAT_SECONDS
                 or self.told_busy and not busy or self.drop_stars):
@@ -266,7 +304,7 @@ class FarSender:
             wait = None if shoot_at is None else max(0, round((shoot_at - now - self.trip / 2) * 1000))
             self.beat(**{"left": left, "total": total, "in": wait, "look": look, "busy": busy,
                          "battery": battery, "trouble": trouble})
-            self.beat_at, self.told, self.told_busy = time.monotonic(), news, busy
+            self.beat_at, self.told, self.told_busy, self.told_set = time.monotonic(), news, busy, group
             if kept:        # つなぎ直した分の長さは入れない
                 self.trip = min(1.0, self.beat_at - now)
             if time.monotonic() - self.saved_at > 60:

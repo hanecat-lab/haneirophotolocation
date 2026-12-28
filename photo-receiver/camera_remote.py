@@ -487,7 +487,7 @@ class Stars:
     def __init__(self):
         self.lock = threading.Lock()
         self.rows = []          # 手元で付けた★
-        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★}
+        self.far = {}           # 人の見分け → {"name": 名前, "rows": その人の★, "best": そのうちベストに選んだ [★, 何組目か]}
         self.lost = set()       # 番号が分からず一覧に入れられないと、もう知らせた (人の見分け, 写真の番号)
 
     def load(self):
@@ -496,7 +496,8 @@ class Stars:
             if isinstance(data, list):      # 手元の★だけだった頃の形
                 data = {"mine": data, "far": {}}
             rows = self._rows(data["mine"])
-            people = {str(key): {"name": str(person["name"]), "rows": self._rows(person["rows"])}
+            people = {str(key): {"name": str(person["name"]), "rows": self._rows(person["rows"]),
+                                 "best": [[self._rows([row])[0], int(group)] for row, group in person.get("best", [])]}
                       for key, person in data["far"].items()}
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return
@@ -530,22 +531,24 @@ class Stars:
 
     def take(self, people: list):
         """遠くの画面の★を受け取る。届くのは今回送った写真の分だけなので、前の撮影の分は残す。"""
-        lost = {(key, number): name for key, name, marks in people for number, file, on in marks if on and not file}
+        lost = {(key, number): name for key, name, marks, _ in people for number, file, on in marks if on and not file}
         fresh = [name for mark, name in lost.items() if mark not in self.lost]
         self.lost |= set(lost)
         if fresh:
             shared.set(notice=f"★ {fresh[0]} が選んだ写真は、ファイル番号が分からないため★一覧に入りません")
         with self.lock:
             after = dict(self.far)
-            for key, name, marks in people:
-                rows = list(after.get(key, {"rows": []})["rows"])
+            for key, name, marks, tops in people:
+                before = after.get(key, {"rows": [], "best": []})
+                rows, best = list(before["rows"]), list(before["best"])
                 for number, file, on in marks:
                     if not re.fullmatch(r"\d{3}-\d{4}", file):
                         continue
                     row = self.row(number, *map(int, file.split("-")))
                     if on != (row in rows):
                         rows = rows + [row] if on else [old for old in rows if old != row]
-                after[key] = {"name": name, "rows": sorted(rows)}
+                    best = [old for old in best if old[0] != row] + ([[row, tops[number]]] if on and number in tops else [])
+                after[key] = {"name": name, "rows": sorted(rows), "best": sorted(best)}
             if after != self.far:
                 self._save(self.rows, after)
 
@@ -554,23 +557,23 @@ class Stars:
             return self._save([], {})
 
     def _people(self) -> list:
-        """★を付けた人の (名前, ★)。手元が先頭。同じ名前の別の画面には、番号を付ける。"""
-        people, used = [("自分", self.rows)] if self.rows else [], {"自分": 1}
+        """★を付けた人の (名前, ★, ベスト)。手元が先頭。同じ名前の別の画面には、番号を付ける。"""
+        people, used = [("自分", self.rows, [])] if self.rows else [], {"自分": 1}
         for person in self.far.values():
             if person["rows"]:
                 used[person["name"]] = used.get(person["name"], 0) + 1
                 again = used[person["name"]]
-                people.append((person["name"] + (f" {again}" if again > 1 else ""), person["rows"]))
+                people.append((person["name"] + (f" {again}" if again > 1 else ""), person["rows"], person["best"]))
         return people
 
     def count(self) -> int:
         with self.lock:
-            return len({tuple(row) for _, rows in self._people() for row in rows})
+            return len({tuple(row) for _, rows, _ in self._people() for row in rows})
 
     def pickers(self, names: dict) -> dict:
         """写真の番号 → その写真に★を付けた、遠くの人の名前。"""
         with self.lock:
-            people = [(name, rows) for name, rows in self._people() if rows is not self.rows]
+            people = [(name, rows) for name, rows, _ in self._people() if rows is not self.rows]
             found = {number: [name for name, rows in people if self.row(number, *file) in rows]
                      for number, file in names.items()} if people else {}
         return {number: who for number, who in found.items() if who}
@@ -585,15 +588,23 @@ class Stars:
                          for (day, folder), files in groups.items())
 
     def text(self) -> str:
-        """人ごとの★と、最後に、2人以上が選んだ写真（多い順）。"""
+        """人ごとのベストと★。最後に、2人以上が選んだ写真（多い順）。"""
         with self.lock:
             people = self._people()
-        parts = [(name, self._list(rows, lambda row: f"{row[2]:04d}", " ")) for name, rows in people]
+        def plain(rows):
+            return self._list(rows, lambda row: f"{row[2]:04d}", " ")
+
+        many = any(group > 1 for _, _, best in people for _, group in best)
+        parts = []
+        for name, rows, best in people:
+            for group in sorted({group for _, group in best}):
+                parts.append((f"{name}のベスト" + (f"（{group}組目）" if many else ""), plain([row for row, of in best if of == group])))
+            parts.append((name, plain(rows)))
         if len(people) == 1 and people[0][0] == "自分":
             return parts[0][1]
         if len(people) > 1:
             who = {}
-            for name, rows in people:
+            for name, rows, _ in people:
                 for row in rows:
                     who.setdefault(tuple(row), []).append(name)
             shared_rows = sorted((row for row in who if len(who[row]) > 1), key=lambda row: (row[:2], -len(who[row]), row[2]))
@@ -1765,7 +1776,7 @@ PAGE = """<!DOCTYPE html>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
 <div id="farOn"><div id="farKind"><button id="farGive">人に渡す用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
-<button id="farCopy">アドレスをコピー</button><button id="farStop">終える（ネットの写真を消す）</button></div>
+<button id="farCopy">アドレスをコピー</button><button id="farTurn">次の組へ</button><button id="farStop">終える（ネットの写真を消す）</button></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
 <button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
@@ -3428,6 +3439,14 @@ function drawFar(info) {
     : '見る人に読み取ってもらいます。';
   $('farCode').setAttribute('d', mine ? info.ownCode : info.code);
   $('farText').textContent = mine ? info.ownAddress : info.address;
+  $('farTurn').hidden = !info.set;          // 前の版の far_send.py には、組がない
+  if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目　' + info.note;
+}
+let turnTimer = 0;
+function resetTurn() {
+  clearTimeout(turnTimer);
+  $('farTurn').textContent = '次の組へ';
+  $('farTurn').dataset.sure = '';
 }
 async function askFar(act) {
   clearTimeout(farTimer);
@@ -3449,6 +3468,7 @@ $('farBtn').onclick = () => {
   farMine = false;          // 間違えて確認用を渡さないように、いつも人に渡す用から始める
   $('farCopy').textContent = 'アドレスをコピー';
   $('farNew').textContent = '新しいアドレスにする';
+  resetTurn();
   $('farOn').hidden = $('farOff').hidden = $('farCount').hidden = true;
   $('farNote').textContent = '';
   $('far').showModal();
@@ -3456,6 +3476,17 @@ $('farBtn').onclick = () => {
 };
 $('farGo').onclick = () => askFar('start');
 $('farStop').onclick = () => askFar('end');
+$('farTurn').onclick = async () => {        // 前の前の組は消えるので、2回押してもらう
+  if (!$('farTurn').dataset.sure) {
+    $('farTurn').dataset.sure = 1;
+    $('farTurn').textContent = farInfo && farInfo.set > 1 ? 'もう一度押すと次の組へ（' + (farInfo.set - 1) + '組目の写真は消えます）' : 'もう一度押すと次の組へ';
+    clearTimeout(turnTimer);
+    turnTimer = setTimeout(resetTurn, 6000);
+    return;
+  }
+  resetTurn();
+  await askFar('turn');
+};
 $('farNew').onclick = async () => {
   await askFar('new');
   $('farNew').textContent = '新しくしました（確認用も開き直します）';
@@ -3632,7 +3663,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"", "text/plain", 200 if here else 403)
             return
         if url.path == "/api/far":
-            act = {"start": far.start, "end": far.finish, "new": far.renew}.get(query.get("act", [""])[0]) if far else None
+            act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn}.get(query.get("act", [""])[0]) if far else None
             if act:
                 act()
             self._send(json.dumps(far.info()).encode() if act else b"", "application/json", 200 if act else 409)
