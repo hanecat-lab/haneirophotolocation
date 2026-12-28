@@ -7,14 +7,15 @@
 //          {"left": 残り, "total": 全部, "in": 撮るまでのms（数えていなければ null）, "look": 動き, "busy": 撮影中か,
 //           "battery": カメラの電池（%。分からなければ null）, "trouble": 撮れなかった理由など（なければ空）,
 //           "set": 何組目か（下の「組」）, "own": 確認用の画面の合言葉, "stars": 前に受け取った★の版（まだなら空）, "drop": ★を全部消すなら true}
-//          stars があれば、返事は {"viewers": "数/上限", "big": そのうち大きい画面の数, "own": 確認用の画面がつながっているか, "stars": 前の版の後に★かベストを変えた人の分だけ}
+//          stars があれば、返事は {"viewers": "数/上限", "big": そのうちモニター用の画面の数, "own": 確認用の画面がつながっているか, "stars": 前の版の後に★かベストを変えた人の分だけ}
 //   DELETE /api/<部屋>        終わり。写真を全部消す。?moved=1 を付けると、アドレスを使わなくなった印を残す（下の「前のアドレス」）
 // 見る側（アドレスを知っている人）
-//   GET    /v/<部屋>                   見る専用のページ
-//   GET    /s/<部屋>                   同じページの「軽い画面」。縮めた写真だけを受け取り、★だけを付けられる（一覧とベストはない）
+//   GET    /v/<部屋>                   見る専用のページ。元の大きさの写真を出す（モニター用と、撮る人の確認用）
+//   GET    /b/<部屋>                   同じページの「軽い画面」。縮めた写真だけを受け取る
+//   GET    /s/<部屋>                   軽い画面のうち、★だけを付けられるもの（一覧とベストはなく、前の組の写真も届かない）
 //   GET    /api/<部屋>/watch?was=<前に見ていた撮影の番号>    新しい写真の知らせ（WebSocket）。★はここから届く
 //          was が今の撮影と違えば「待機」になる（下の「待機」）。初めて開いた時と「接続し直す」を押した時は付けない
-//          &light=1 を付けると、軽い画面になる
+//          &light=1 を付けると軽い画面、&light=star を付けると★だけの軽い画面になる
 //          &own=<合言葉>&since=<そのページを開いた時刻ms> を付けると、確認用の画面になる（下の「確認用」）
 //          {"who": ブラウザごとの長いでたらめな文字, "name": 名前, "photo": 番号, "on": ★を付けるか}
 //          "on" の代わりに "best": true / false で、ベストに選ぶ・外す。"swap": 番号 を付けると、その写真と入れ替える
@@ -125,7 +126,7 @@ async function fromOwner(request, env) {
 export default {
   async fetch(request, env) {
     const { pathname, searchParams } = new URL(request.url);
-    const found = pathname.match(/^\/(v|s|api)\/([A-Za-z0-9_-]{20,64})(?:\/(watch|beat|photo|thumbs)(?:\/(\d{1,16}))?)?$/);
+    const found = pathname.match(/^\/(v|s|b|api)\/([A-Za-z0-9_-]{20,64})(?:\/(watch|beat|photo|thumbs)(?:\/(\d{1,16}))?)?$/);
     if (!found) return text("not found", 404);
     const [, kind, name, what, id] = found;
     const { method } = request;
@@ -241,7 +242,7 @@ export class Room extends DurableObject {
     return Array.from({ length: photo.pieces }, (_, i) => `photo:${photo.id}:${i}`);
   }
 
-  // その画面に出してよい写真か。大きい画面には、元の写真が届くまで出さない（元の写真を送らない時は、縮めた写真を出す）
+  // その画面に出してよい写真か。元の大きさで出す画面には、元の写真が届くまで出さない（元の写真を送らない時は、縮めた写真を出す）
   ready(photo, light) {
     return light || photo.pieces > 0 || !!photo.last;
   }
@@ -439,11 +440,11 @@ export class Room extends DurableObject {
       left: 0, total: 0, count: null, busy: false, ago: null });
   }
 
-  // news: true なら写真の一覧も、写真なら増えたその1枚も入れる。前の組の写真には old を付け、軽い画面には入れない
+  // news: true なら写真の一覧も、写真なら増えたその1枚も入れる。前の組の写真には old を付け、★だけの画面には入れない
   state(info, { own, light }, news) {
     const { set, left, total, seen, shootAt, look, busy, battery, trouble } = info;
     const old = (p) => (p.set || 1) < (set || 1), row = (p) => ({ id: p.id, at: p.at, ...(old(p) && { old: true }) });
-    const fits = (p) => this.ready(p, light) && !(light && old(p)), photos = info.photos.filter(fits), last = photos.findLast((p) => (p.set || 1) === (set || 1)), now = Date.now();
+    const fits = (p) => this.ready(p, light) && !(light === "star" && old(p)), photos = info.photos.filter(fits), last = photos.findLast((p) => (p.set || 1) === (set || 1)), now = Date.now();
     return JSON.stringify({
       photo: last ? { id: last.id, at: last.at } : null,
       ...(news === true ? { photos: photos.map(row).reverse() } : news && fits(news) && { add: row(news) }),       // 新しい順
@@ -454,11 +455,11 @@ export class Room extends DurableObject {
     });
   }
 
-  // to: "big" なら、増えた写真は大きい画面だけに知らせる
+  // to: "big" なら、増えた写真は元の大きさで出す画面だけに知らせる
   async tell(news = false, to = "all") {
     const info = await this.info(), made = {};
     for (const viewer of this.ctx.getWebSockets()) {
-      const { rest, own, light } = mark(viewer), kind = `${!!own} ${!!light}`;
+      const { rest, own, light } = mark(viewer), kind = `${!!own} ${light}`;
       if (!rest) made[kind] ||= this.state(info, { own, light }, news === true || !(light && to === "big") ? news : false);
       try { viewer.send(rest ? this.restState(info, rest, own) : made[kind]); } catch { /* もう閉じている */ }
     }
@@ -478,7 +479,7 @@ export class Room extends DurableObject {
     return `${this.open().filter((viewer) => !mark(viewer).rest && !mark(viewer).own && this.heardAt(viewer) > from).length}/${MAX_VIEWERS}`;
   }
 
-  // そのうち、大きい画面の数
+  // そのうち、モニター用の画面の数
   bigOpen() {
     const from = Date.now() - QUIET_MS;
     return this.open().filter((viewer) => !mark(viewer).rest && !mark(viewer).own && !mark(viewer).light && this.heardAt(viewer) > from).length;
@@ -492,7 +493,7 @@ export class Room extends DurableObject {
 
   async fetch(request) {
     const info = await this.info(), session = this.session(info);
-    const ask = new URL(request.url).searchParams, was = ask.get("was") || "", since = Number(ask.get("since")) || 0, light = ask.get("light") === "1";
+    const ask = new URL(request.url).searchParams, was = ask.get("was") || "", since = Number(ask.get("since")) || 0, light = ["1", "star"].includes(ask.get("light")) ? ask.get("light") : "";
     let own = !info.moved && OWN.test(ask.get("own")) && (!info.own || ask.get("own") === info.own) ? ask.get("own") : "";
     let rest = info.moved ? "moved" : was && was !== session && !(own && info.own && session) ? "ended" : "";      // 切れている間に、見ていた撮影が終わっていた
     if (own) {

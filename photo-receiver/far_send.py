@@ -7,7 +7,7 @@
 送るための鍵と、見る人に渡すアドレスは、最初に使うときにここで作り、far_view_state.json に残す。
 撮る人が自分で見る「確認用」の画面には、同じアドレスの後ろに合言葉を付けたものを使う（1画面だけ。次の撮影も自動で出て、満員でも入れる）。
 見る人が付けた★とベストは、つながっている知らせの返事で受け取る（だれが、どの写真に付けたか）。
-見る画面には「大きい画面」と、縮めた写真だけを受け取る「軽い画面」がある。写真を縮めるのは、iPhoneに出ているリモコンの画面で、
+見る画面には、元の大きさで出す「モニター用」と、縮めた写真だけを受け取る「軽い画面」（★だけのものと、ベストも選べるもの）がある。写真を縮めるのは、iPhoneに出ているリモコンの画面で、
 縮めた写真を先に送る。画面が閉じていて縮められない時は、元の写真を軽い画面にも出す。
 続けて何組も撮る時は「次の組へ」で区切る。見る画面はつないだまま替わり、直前の組だけは、次に区切るまで選べる。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
@@ -65,7 +65,7 @@ class FarSender:
                                 #   "small": 縮めた写真, "sent": 縮めた写真を送ったか, "plain": 縮められなかったか}
         self.page_at = 0.0      # 写真を縮めるリモコンの画面から、最後に連絡が来た時刻
         self.plain = 0          # 縮められず、元の写真だけを送った枚数
-        self.big = None         # 見ている画面のうち、大きい画面の数
+        self.big = None         # 見ている画面のうち、モニター用の画面の数
         self.big_of = None      # それを聞いた時の viewers。変わっていたら聞き直す
         self.queue_lock = threading.Lock()
         self.sent = 0
@@ -89,7 +89,7 @@ class FarSender:
         self.set = int(self.state.get("set") or 1)          # 何組目か
         self.set_at = int(self.state.get("set_at") or 0)    # この組を始めた時刻（ミリ秒）。これより前の写真は、前の組に入れる
         self.told_set = 0       # 置き場に知らせた組
-        self.only = bool(self.state.get("only"))    # 縮めた写真だけを送るか（大きい画面を使わない）
+        self.only = bool(self.state.get("only"))    # 縮めた写真だけを送るか（モニター用を使わない）
         self.old = [str(room) for room in self.state.get("old") or []]      # 使わなくなったと、まだ知らせていない前のアドレス
         if self.on and not 0 <= time.time() - self.state.get("seen", 0) < RESUME_SECONDS:
             self.on, self.ending = False, True      # 前の撮影の続きではないので、残っている写真を消す
@@ -229,12 +229,13 @@ class FarSender:
             note = f"送っています（あと{waiting}枚）"
         else:
             note = f"{self.sent}枚送りました" if self.sent else "次の組を待っています。撮ると送ります" if self.set > 1 and self.told else "つながっています。撮ると送ります" if self.told else "置き場につないでいます"
-        page, light = (f"{self.address}/{kind}/{self.room}" for kind in "vs")
+        page, light, best = (f"{self.address}/{kind}/{self.room}" for kind in "vsb")
         if self.on and self.plain:
             note += f"。縮められなかった写真 {self.plain}枚は、軽い画面にも元の大きさで出しています"
         own = f"{page}#{self.own}"
         return {**self.brief(), "note": note, "address": page if self.on else "", "code": qr_path(page) if self.on else "",
                 "lightAddress": light if self.on else "", "lightCode": qr_path(light) if self.on else "",
+                "bestAddress": best if self.on else "", "bestCode": qr_path(best) if self.on else "",
                 "big": self.big if self.on else None,
                 "ownAddress": own if self.on else "", "ownCode": qr_path(own) if self.on else "",
                 "limit": self.viewers[1] if self.viewers else None}
@@ -337,10 +338,10 @@ class FarSender:
         if waiting and not counting and group in (1, self.told_set):       # 組が替わったことは、写真より先に知らせる
             number, photo, small = waiting       # たまっているときは、新しい写真から見せる
             data, of = photo["small"] if small else photo["data"], photo["set"]
-            # この写真で終わりか。縮めた写真を送れた後で元の写真も送るのは、大きい画面を使う時だけ
+            # この写真で終わりか。縮めた写真を送れた後で元の写真も送るのは、モニター用を使う時だけ
             last = small and self.only
             kind = "&light=1" + "&last=1" * last if small else "&late=1" * photo["sent"]
-            if not small and photo["sent"] and self.only:       # 待つ間に、大きい画面を使わないことにした
+            if not small and photo["sent"] and self.only:       # 待つ間に、モニター用を使わないことにした
                 return self.forget(number)
             began = time.monotonic()
             try:

@@ -1578,8 +1578,8 @@ PAGE = """<!DOCTYPE html>
   #test button, #far button, #stars button, #save button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
-  #farKind { display:grid; grid-template-columns:repeat(auto-fit,minmax(90px,1fr)); gap:8px; }
-  #farKind button { padding:0 4px; font-size:13px; }
+  #farKind { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  #far #farKind button { margin:0; padding:0 4px; font-size:13px; }
   #farOnly.on { background:#ffe11a !important; color:#201c00; }
   #farKind button.on { background:#ffe11a; color:#201c00; }
   #farHint { margin-top:10px !important; }
@@ -1778,8 +1778,8 @@ PAGE = """<!DOCTYPE html>
 <div id="saveGrid"></div><button id="saveAll"></button><button id="saveGo"></button><button id="saveEnd">閉じる</button></dialog>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
-<div id="farOn"><div id="farKind"><button id="farLight">軽い画面</button><button id="farGive">大きい画面</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
-<button id="farCopy">アドレスをコピー</button><button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">大きい画面を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
+<div id="farOn"><div id="farKind"><button id="farLight">軽い画面（★だけ）</button><button id="farBest">軽い画面（ベストも）</button><button id="farGive">モニター用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
+<button id="farCopy">アドレスをコピー</button><button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">新しいアドレスにする</button></div>
 <button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
@@ -3452,7 +3452,7 @@ $('testCopy').onclick = async () => {
 $('testNew').onclick = () => showTestForm(false);
 $('testEnd').onclick = () => $('test').close();
 // ===== 遠くへ送る =====
-let farTimer = 0, farInfo = null, farKind = 'Light';       // farKind: どの画面のQRコードを出しているか（Light・Give・Mine）
+let farTimer = 0, farInfo = null, farKind = 'Light';       // farKind: どの画面のQRコードを出しているか（Light・Best・Give・Mine）
 function drawFar(info) {
   farInfo = info;
   const on = info.on, busy = info.ending;
@@ -3463,18 +3463,20 @@ function drawFar(info) {
   const count = $('farCount');
   count.hidden = !on || info.bad || info.viewers == null;
   count.querySelector('b').textContent = info.viewers;
-  count.querySelector('small').textContent = info.limit + '画面まで' + (info.big && !info.only ? '。うち大きい画面 ' + info.big : '') + (info.own ? '。ほかに、確認用の画面がつながっています' : '');
-  const kind = farKind === 'Mine' && info.ownCode ? 'Mine' : info.lightCode && (farKind !== 'Give' || info.only) ? 'Light' : 'Give';
+  count.querySelector('small').textContent = info.limit + '画面まで' + (info.big && !info.only ? '。うちモニター用 ' + info.big : '') + (info.own ? '。ほかに、確認用の画面がつながっています' : '');
+  const kind = farKind === 'Mine' && info.ownCode ? 'Mine' : farKind === 'Best' && info.bestCode ? 'Best' : info.lightCode && (farKind !== 'Give' || info.only) ? 'Light' : 'Give';
   $('farKind').hidden = $('farHint').hidden = !info.ownCode;        // 前の版の far_send.py には、確認用がない
   $('farLight').hidden = $('farOnly').hidden = !info.lightCode;     // 前の版の far_send.py には、軽い画面がない
+  $('farBest').hidden = !info.bestCode;
   $('farGive').hidden = !!info.only;
-  for (const name of ['Light', 'Give', 'Mine']) press('far' + name, name === kind);
+  for (const name of ['Light', 'Best', 'Give', 'Mine']) press('far' + name, name === kind);
   press('farOnly', !!info.only);
   $('farHint').textContent = { Mine: '次の撮影も自動で写真が出る、自分用の1画面です。人には渡さないでください。',
-    Light: 'スマホで見る人に読み取ってもらいます。写真を縮めて出すので、通信量が少なく済みます。★を付けられます。',
-    Give: 'モニターや、Wi-Fiのある人用です。写真は元の大きさで、★のほかに一覧とベスト10枚も使えます。' }[kind];
-  $('farCode').setAttribute('d', { Mine: info.ownCode, Light: info.lightCode, Give: info.code }[kind]);
-  $('farText').textContent = { Mine: info.ownAddress, Light: info.lightAddress, Give: info.address }[kind];
+    Light: '見る人に読み取ってもらいます。気に入った写真に★を付けるだけの、簡単な画面です。通信量は少なめです。',
+    Best: '見る人に読み取ってもらいます。★のほかに、写真の一覧からベスト10枚を選べます。通信量は少なめです。',
+    Give: '大きなモニターに映す時用です。写真を元の大きさで出すので、通信量が多くなります。' }[kind];
+  $('farCode').setAttribute('d', { Mine: info.ownCode, Light: info.lightCode, Best: info.bestCode, Give: info.code }[kind]);
+  $('farText').textContent = { Mine: info.ownAddress, Light: info.lightAddress, Best: info.bestAddress, Give: info.address }[kind];
   $('farTurn').hidden = !info.set;          // 前の版の far_send.py には、組がない
   if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目　' + info.note;
 }
@@ -3495,7 +3497,7 @@ async function askFar(act) {
   clearTimeout(farTimer);
   if ($('far').open) farTimer = setTimeout(askFar, 1000);       // 開いている間は、送れたかを追いかける
 }
-for (const kind of ['Light', 'Give', 'Mine']) $('far' + kind).onclick = () => {
+for (const kind of ['Light', 'Best', 'Give', 'Mine']) $('far' + kind).onclick = () => {
   farKind = kind;
   $('farCopy').textContent = 'アドレスをコピー';
   if (farInfo) drawFar(farInfo);
