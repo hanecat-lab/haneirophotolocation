@@ -1547,15 +1547,23 @@ PAGE = """<!DOCTYPE html>
   #top button.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
   .only #restBtn, .only #zoomBtn, .showing:not(.only) #top, .comparing #top, .watch #top { display:none; }
-  #test, #far, #stars { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
+  #test, #far, #stars, #save { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
-  #test::backdrop, #far::backdrop, #stars::backdrop { background:rgba(0,0,0,.5); }
-  #test h2, #far h2, #stars h2 { margin:0 0 8px; font-size:16px; }
-  #test p, #far p, #stars p { margin:0 0 8px; font-size:14px; }
+  #test::backdrop, #far::backdrop, #stars::backdrop, #save::backdrop { background:rgba(0,0,0,.5); }
+  #test h2, #far h2, #stars h2, #save h2 { margin:0 0 8px; font-size:16px; }
+  #test p, #far p, #stars p, #save p { margin:0 0 8px; font-size:14px; }
   #test label, #test .ask p { display:block; margin:12px 0 6px; font-size:14px; font-weight:600; }
   #test select { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#3a3a3c; color:#fff; font:inherit; }
   #test .ask div { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; }
-  #test button, #far button, #stars button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
+  #save #saveGrid { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; max-height:44vh; overflow:auto; }
+  #save #saveGrid button { position:relative; min-height:0; margin:0; padding:0; aspect-ratio:1; border-radius:10px; overflow:hidden; background:#000; }
+  #saveGrid img { width:100%; height:100%; object-fit:cover; opacity:.45; }
+  #saveGrid .on img { opacity:1; }
+  #saveGrid .on { outline:3px solid #ffe11a; outline-offset:-3px; }
+  #saveGrid span { position:absolute; left:4px; bottom:4px; padding:1px 6px; border-radius:8px; background:rgba(0,0,0,.7); font-size:11px; }
+  #save #saveGo { background:#ffe11a; color:#201c00; }
+  #save button:disabled { opacity:.4; }
+  #test button, #far button, #stars button, #save button { width:100%; min-height:48px; margin-top:12px; border:0; border-radius:14px; background:#3a3a3c; font-weight:600; }
   #far svg { display:block; width:min(220px,100%); margin:12px auto; border-radius:12px; background:#fff; }
   #farText { font-size:12px; overflow-wrap:anywhere; -webkit-user-select:text; user-select:text; }
   #farKind { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
@@ -1751,7 +1759,9 @@ PAGE = """<!DOCTYPE html>
 </div></dialog>
 <dialog id="stars" aria-labelledby="starsTitle"><h2 id="starsTitle">★を付けた写真</h2><p id="starsNote" role="status"></p>
 <textarea id="starsText" readonly aria-label="★を付けた写真のファイル番号"></textarea>
-<button id="starsCopy">番号をコピー</button><button id="starsClear">一覧を消す</button><button id="starsEnd">閉じる</button></dialog>
+<button id="starsSave">写真を保存・共有</button><button id="starsCopy">番号をコピー</button><button id="starsClear">一覧を消す</button><button id="starsEnd">閉じる</button></dialog>
+<dialog id="save" aria-labelledby="saveTitle"><h2 id="saveTitle">★の写真を保存・共有</h2><p id="saveNote" role="status"></p>
+<div id="saveGrid"></div><button id="saveAll"></button><button id="saveGo"></button><button id="saveEnd">閉じる</button></dialog>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
 <div id="farOn"><div id="farKind"><button id="farGive">人に渡す用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
@@ -2327,6 +2337,7 @@ async function askStars(act) {
     if (!res.ok) throw 0;
     $('starsText').value = await res.text();
     $('starsCopy').disabled = $('starsClear').disabled = !$('starsText').value;
+    $('starsSave').hidden = !saveIds().length;
     $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。手元で★を付けた写真も、新しい50枚まで見返せます。';
   } catch { $('starsNote').textContent = act ? '消せませんでした' : 'iPhoneに届きませんでした'; }
 }
@@ -2339,6 +2350,7 @@ $('starsBtn').onclick = () => {
   resetStars();
   $('starsText').value = $('starsNote').textContent = '';
   $('starsCopy').disabled = $('starsClear').disabled = true;
+  $('starsSave').hidden = !saveIds().length;
   $('stars').showModal();
   askStars();
 };
@@ -2362,6 +2374,94 @@ $('starsClear').onclick = async () => {
 };
 $('starsEnd').onclick = () => $('stars').close();
 $('stars').onclick = e => { if (e.target === $('stars')) $('stars').close(); };   // 外側を押したら閉じる
+
+// ===== ★の写真を、iPhoneの「写真」などへ渡す =====
+// 共有の画面は、押した直後にしか開けない。中身は、選んだ時に読んでおく
+const saveFiles = new Map();        // 写真の番号 → 渡すファイル
+let savePicked = new Set(), saved = [], saveTurn = 0;
+try { saved = JSON.parse(localStorage.getItem('remoteSaved')) || []; } catch {}
+const saveIds = () => state ? state.photos.filter(id => liked().includes(id)) : [];
+const canShare = files => !!navigator.canShare && navigator.canShare({ files });
+function drawSave() {
+  const ids = saveIds(), ready = [...savePicked].every(id => saveFiles.has(id));
+  $('saveGrid').querySelectorAll('button').forEach(box => {
+    const on = savePicked.has(+box.dataset.id);
+    box.classList.toggle('on', on);
+    box.setAttribute('aria-pressed', on);
+    box.querySelector('span').hidden = !saved.includes(+box.dataset.id);
+  });
+  $('saveAll').textContent = savePicked.size === ids.length ? '全部外す' : '全部選ぶ（' + ids.length + '枚）';
+  $('saveGo').disabled = !savePicked.size || !ready;
+  $('saveGo').textContent = !savePicked.size ? '写真を選んでください' : ready ? '選んだ' + savePicked.size + '枚を保存・共有' : '写真を用意しています';
+}
+async function readySave() {
+  const turn = ++saveTurn;
+  for (const id of [...savePicked]) {
+    if (saveFiles.has(id)) continue;
+    try {
+      const res = await fetch('/photo?id=' + id, { signal: AbortSignal.timeout(15000) });
+      if (!res.ok) throw 0;
+      saveFiles.set(id, new File([await res.blob()], (state.names[id] || id) + '.jpg', { type: 'image/jpeg', lastModified: id }));
+    } catch {
+      if (turn !== saveTurn) return;
+      savePicked.delete(id);
+      $('saveNote').textContent = '読めない写真があったので、選ぶのを外しました。';
+    }
+    if (turn !== saveTurn) return;
+  }
+  drawSave();
+}
+function pickSave(ids) {
+  savePicked = new Set(ids);
+  for (const id of saveFiles.keys()) if (!savePicked.has(id)) saveFiles.delete(id);      // 使わない写真を抱えない
+  drawSave();
+  readySave();
+}
+function markSaved(ids) {
+  saved = [...new Set([...saved, ...ids])].slice(-200);
+  try { localStorage.setItem('remoteSaved', JSON.stringify(saved)); } catch {}
+  drawSave();
+}
+$('starsSave').onclick = () => {
+  const ids = saveIds(), fresh = ids.filter(id => !saved.includes(id));
+  $('stars').close();
+  $('saveNote').textContent = '写真を押して選びます。渡し終えた写真には「済」が付きます。';
+  $('saveGrid').replaceChildren(...ids.map(id => {
+    const box = document.createElement('button'), img = new Image();
+    box.dataset.id = id;
+    img.src = '/photo?id=' + id;
+    img.alt = (state.names[id] || '') + ' の写真';
+    box.append(img, Object.assign(document.createElement('span'), { textContent: '済' }));
+    box.onclick = () => pickSave(savePicked.has(id) ? [...savePicked].filter(x => x !== id) : [...savePicked, id]);
+    return box;
+  }));
+  $('save').showModal();
+  pickSave(fresh.length ? fresh : []);
+};
+$('saveAll').onclick = () => pickSave(savePicked.size === saveIds().length ? [] : saveIds());
+$('saveGo').onclick = () => {
+  const ids = [...savePicked].sort((a, b) => a - b), files = ids.map(id => saveFiles.get(id));
+  const here = ['127.0.0.1', 'localhost'].includes(location.hostname);
+  if (canShare(files)) {
+    // 終わったという返事が来ないことがあるので、待たずに次へ進めるようにしておく
+    navigator.share({ files }).then(() => markSaved(ids), err => {
+      if (err.name !== 'AbortError') $('saveNote').textContent = '共有の画面を開けませんでした（' + err.name + '）。' + (here ? SAVE_BY_FILES : '');
+    });
+  } else if (here) $('saveNote').textContent = 'この画面からは渡せません。' + SAVE_BY_FILES;       // a-Shellの中では、ダウンロードもできない
+  else {                                    // パソコンなど、別の機器で開いている時
+    files.forEach((file, i) => setTimeout(() => {
+      const link = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+    }, i * 300));
+    markSaved(ids);
+    $('saveNote').textContent = 'この機器の「ダウンロード」に保存します。';
+  }
+};
+const SAVE_BY_FILES = '「ファイル」アプリでa-Shellのフォルダーの中の remote_photos を開くと、同じ写真を保存できます。';
+$('saveEnd').onclick = () => $('save').close();
+$('save').onclick = e => { if (e.target === $('save')) $('save').close(); };
+$('save').onclose = () => { saveTurn++; saveFiles.clear(); savePicked.clear(); $('saveGrid').replaceChildren(); };
 
 // ===== 2枚を並べて比べる =====
 const panes = [...document.querySelectorAll('.pane')].map(box => {
@@ -3432,6 +3532,7 @@ class Handler(BaseHTTPRequestHandler):
                          "notice": shared.notice, "noticeId": shared.notice_id}
             state["card"], state["stars"] = shared.card, stars.count()
             state["farLiked"] = stars.pickers(names)
+            state["names"] = {number: f"{names[number][0]}-{names[number][1]:04d}" for number in state["liked"] if names.get(number)}
             state["test"] = test_log.minutes()
             state["far"] = far and far.brief()
             self._send(json.dumps(state).encode(), "application/json")
