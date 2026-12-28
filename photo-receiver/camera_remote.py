@@ -43,6 +43,10 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
      「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
  20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
  21. 「構図」を押すと、三分割線と、9:16・4:5・1:1の枠を映像に重ねる（端末ごとに覚える。撮った写真は切り抜かない）
+ 22. 写真を見ているとき、撮ったときのシャッタースピード・絞り・ISO感度を出す。2枚を比べるときは、違う値を黄色にする（/view だけ）
+ 23. 「白とび」を押すと、写真の白く飛んだ所を赤いしま模様で示す（/view だけ。端末ごとに覚える。写真そのものは変えない）
+ 24. ★を付けた写真は、リモコンを止めても残す（新しい50枚まで。次に起動したときも見返せる）
+ 25. いつもは使わないボタン（遠くへ送る・自動停止・テスト・反転・映像の向き）は「その他」にまとめる
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -61,9 +65,10 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
 
 最初の1回だけ、camera_check.py でペア設定を済ませておくこと。
 同じ場所に camera_check.py と photo_receiver.py が必要。
-写真の原本はカメラのカードに残り、このプログラムは保存しない。
+写真の原本はカメラのカードに残る。このプログラムが保存するのは、★を付けた写真の控えだけ（remote_photos フォルダ）。
+★を外した写真の控えは、次に起動したときに消える。
 カメラを連写設定にしていると、1回の合図で連写する。受け取って見せるのは、1回につき最初・真ん中・最後の3枚だけ。
-見返せるのは、動いている間に撮った20枚まで。あふれたら、★のない古い写真から消える。
+見返せるのは、動いている間に撮った20枚と、★の写真。20枚からあふれたら、★のない古い写真から消える。
 
 注意: 同じWi-Fiにつないだ人は誰でもこの画面を開き、シャッターを切れる。
 """
@@ -149,6 +154,9 @@ WORKING = (BUSY, 0xA200, 0xA201, 0xA202)    # カメラが撮影中・処理中�
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト記録。始めるたびに新しくなる
 STARS_FILE = Path(__file__).resolve().parent / "remote_stars.json"   # ★を付けた写真のファイル番号
+SHELF_DIR = Path(__file__).resolve().parent / "remote_photos"      # ★を付けた写真の控え
+SHELF_PHOTOS = 50           # 控えを残す枚数。あふれたら古い写真から消す（番号は★一覧に残る）
+SHELF_BYTES = 200 * 1024 * 1024
 TEST_ROW_SECONDS = 60       # 電池と映像の速さを残す間隔（細かく書くと、それ自体が電池を使う）
 TEST_PAUSE_SECONDS = 10     # 1秒ごとの見回りがこれ以上空いたら、リモコンが止まっていたとみなす
 TEST_RESUME_SECONDS = 3600  # 途中で落ちても、この間に起動し直せばテストを続ける
@@ -213,6 +221,7 @@ class Shared:
         self.spot = None        # 今のピント枠の (横, 縦, 全体の幅, 全体の高さ)。映像を止めている間は None
         self.shot_spots = {}    # まだ受け取っていない写真の番号 → 撮ったときの spot
         self.spots = {}         # 写真の番号 → 撮ったときの spot と、写真の回し方（EXIFの値）
+        self.facts = {}         # 写真の番号 → 撮ったときの [露光の秒数, 絞り, ISO感度]。分からない値は None
 
     def set(self, **values):
         with self.changed:
@@ -238,10 +247,11 @@ class Shared:
                 # ★のない一番古い写真から消す。全部★なら一番古い写真
                 plain = [i for i in range(1, len(kept)) if kept[i][0] not in self.liked]
                 kept.pop(plain[-1] if plain else -1)
-            ids = {number for number, _ in kept}
+            ids = {number for number, _ in kept} | shelf.numbers
             self.set(photos=kept, liked=self.liked & ids,
                      names={number: name for number, name in self.names.items() if number in ids},
-                     spots={number: spot for number, spot in self.spots.items() if number in ids})
+                     spots={number: spot for number, spot in self.spots.items() if number in ids},
+                     facts={number: fact for number, fact in self.facts.items() if number in ids})
 
     def roomy(self) -> bool:
         """続けて撮る合間で、次に撮るまで時間があるか。"""
@@ -594,6 +604,113 @@ class Stars:
 stars = Stars()
 
 
+class Shelf:
+    """★を付けた写真の控え。リモコンを止めても残し、次に起動したときも見返せるようにする。
+
+    写真1枚ごとのファイルと、★の写真だけを書いた目次（index.json）を持つ。★を外すと目次からすぐ外すが、
+    ファイルは次の起動まで残す（押し間違えても付け直せて、見ている写真が急に消えないように）。
+    「遠くへ送る」は shared.photos だけを見るので、前の撮影の写真をネットへ送ることはない。
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()        # 持ったまま shared.changed を取ってよい（逆の順には取らない）
+        self.kept = {}          # ★の写真の番号 → {"name": カードの中の番号, "facts": 設定の値, "spot": ピント枠}
+        self.sizes = {}         # ファイルがある写真の番号 → 大きさ
+        self.numbers = frozenset()      # sizes の番号。鍵なしで読めるように、丸ごと入れ替える
+
+    @staticmethod
+    def path(number: int) -> Path:
+        return SHELF_DIR / f"{number}.jpg"
+
+    def load(self):
+        try:
+            data = json.loads((SHELF_DIR / "index.json").read_text("utf-8"))
+            kept = {int(number): {key: info[key] for key in ("name", "facts", "spot")} for number, info in data.items()}
+            files = {int(file.stem): file for file in SHELF_DIR.glob("*.jpg") if file.stem.isdigit()}
+            for number in files.keys() - kept.keys():       # 前に★を外した写真
+                files[number].unlink()
+            sizes = {number: files[number].stat().st_size for number in files.keys() & kept.keys()}
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+            print(f"★の写真の控えを読めません（{type(err).__name__}）", flush=True)
+            return
+        with self.lock:
+            self.kept, self.sizes = {number: kept[number] for number in sizes}, sizes
+            self.numbers = frozenset(sizes)
+            with shared.changed:
+                shared.liked = shared.liked | self.numbers
+                for number, info in self.kept.items():
+                    for box, key in ((shared.names, "name"), (shared.facts, "facts"), (shared.spots, "spot")):
+                        if info[key]:
+                            box[number] = tuple(info[key])
+
+    def _save(self):
+        draft = SHELF_DIR / "index.new"     # 書いている途中で落ちても、前の目次を壊さない
+        draft.write_text(json.dumps(self.kept), "utf-8")
+        os.replace(draft, SHELF_DIR / "index.json")
+
+    def follow(self, number: int):
+        """この写真の控えを、今の★に合わせる。"""
+        with self.lock:
+            on = number in shared.liked
+            if on == (number in self.kept):
+                return
+            try:
+                if on:
+                    if number not in self.sizes:
+                        data = next((data for found, data in shared.photos if found == number), b"")
+                        if not data:
+                            return
+                        SHELF_DIR.mkdir(exist_ok=True)
+                        draft = SHELF_DIR / "photo.new"
+                        draft.write_bytes(data)
+                        os.replace(draft, self.path(number))
+                        self.sizes[number] = len(data)
+                    self.kept[number] = {"name": shared.names.get(number), "facts": shared.facts.get(number),
+                                         "spot": shared.spots.get(number)}
+                    self._trim()
+                else:
+                    del self.kept[number]
+                self._save()
+            except OSError as err:
+                print(f"★の写真の控えを残せません（{err}）", flush=True)
+                if on:
+                    shared.set(notice="★は付きましたが、写真をiPhoneに残せませんでした")
+            self.numbers = frozenset(self.sizes)
+
+    def _trim(self):
+        """多すぎる分を消す。★を外した写真、古い写真の順。"""
+        order = sorted(self.sizes, key=lambda number: (number in self.kept, number))
+        while len(order) > 1 and (len(order) > SHELF_PHOTOS or sum(self.sizes.values()) > SHELF_BYTES):
+            number = order.pop(0)
+            self.path(number).unlink(missing_ok=True)
+            del self.sizes[number]
+            self.kept.pop(number, None)
+            with shared.changed:
+                if all(found != number for found, _ in shared.photos):
+                    shared.liked = shared.liked - {number}
+
+    def clear(self):
+        """全部の★が外れた。"""
+        with self.lock:
+            self.kept = {}
+            if self.sizes:
+                try:
+                    self._save()
+                except OSError as err:
+                    print(f"★の写真の控えを消せません（{err}）", flush=True)
+
+    def read(self, number: int) -> bytes:
+        try:
+            return self.path(number).read_bytes() if number in self.numbers else b""
+        except OSError:
+            return b""
+
+
+shelf = Shelf()
+
+
 class RemoteCamera(Camera):
     """お知らせの中身（写真の番号）も受け取るカメラ。"""
 
@@ -746,7 +863,42 @@ def raw_preview_place(read) -> tuple:
     return best
 
 
-def read_photo(camera: RemoteCamera, handle: int) -> bytes:
+def photo_facts(read) -> tuple:
+    """写真に書き込まれた (露光の秒数, 絞り, ISO感度)。分からない値は None。read は、EXIF（RAWなら先頭）からの位置で読む。"""
+    try:
+        head = read(0, 8)
+        order = {b"II": "<", b"MM": ">"}[head[:2]]
+
+        def table(at):
+            count = struct.unpack(order + "H", read(at, 2))[0]
+            rows = read(at + 2, 12 * count)
+            return {tag: (kind, raw) for tag, kind, _, raw in
+                    (struct.unpack_from(order + "HHI4s", rows, 12 * i) for i in range(count))}
+
+        found = table(struct.unpack(order + "I", head[4:])[0])
+        found = table(struct.unpack(order + "I", found[0x8769][1])[0])     # 撮ったときの設定は、奥の目次にある
+
+        def value(tag):
+            kind, raw = found.get(tag, (0, b""))
+            if kind == 3:
+                return struct.unpack(order + "H", raw[:2])[0]
+            if kind == 4:
+                return struct.unpack(order + "I", raw)[0]
+            if kind == 5:       # 分数
+                above, below = struct.unpack(order + "II", read(struct.unpack(order + "I", raw)[0], 8))
+                return round(above / below, 7) if below else None
+            return None
+
+        iso = value(0x8827)
+        if iso == 65535:        # この欄に入りきらないほど大きい値は、別の欄にある
+            iso = value(0x8832) or value(0x8831)
+        return value(0x829A) or None, value(0x829D) or None, iso or None
+    except (struct.error, KeyError, Refused):
+        return None, None, None
+
+
+def read_photo(camera: RemoteCamera, handle: int) -> tuple:
+    """(写真のJPEG, 撮ったときの設定) を返す。"""
     code, data = camera.call(OBJECT_SIZE, handle)
     if code != OK or len(data) < 4:
         raise Refused(f"命令 {OBJECT_SIZE:04X}: {code_text(code)}、{len(data)}バイト")
@@ -757,11 +909,13 @@ def read_photo(camera: RemoteCamera, handle: int) -> bytes:
 
     head = read(0, min(size, 16))
     if head[:3] == b"\xff\xd8\xff":
-        return read(0, size)
+        data = read(0, size)
+        start = data.find(b"Exif\0\0", 0, 4096) + 6
+        return data, photo_facts(lambda at, length: data[start + at:start + at + length] if start >= 6 else b"")
     if head[:4] in (b"II*\0", b"MM\0*"):
         place, length = raw_preview_place(read)
         if length:
-            return read(place, length)
+            return read(place, length), photo_facts(read)
     raise Refused(f"表示できない種類のファイル（先頭 {head.hex(' ')}）")
 
 
@@ -812,7 +966,9 @@ def fetch_photo(camera: RemoteCamera, handle: int, number: int):
     shared.set(message="写真を受け取り中")
     began = time.monotonic()
     try:
-        data = read_photo(camera, handle)
+        data, facts = read_photo(camera, handle)
+        if any(facts):
+            shared.facts[number] = facts
         spot = shared.shot_spots.pop(number, None)
         if spot:
             shared.spots[number] = (*spot, photo_turn(data))
@@ -1326,7 +1482,7 @@ PAGE = """<!DOCTYPE html>
   /* カメラとの接続が切れたとき（off）。止まった古い映像を、今の映像と見間違えないように暗くする。ask: つなぎ直しの案内を出している */
   .off #live { opacity:.18; }
   .off #level, .off #ghost, .off #rest, .off.only #live, body:not(.ask) #again, .showing:not(.only) #again, .comparing #again { display:none; }
-  .ask:not(.showing) #tools, .ask:not(.showing) #testBtn, .ask:not(.showing) #restBtn, .ask:not(.showing) #photosBtn, .ask:not(.showing) #farBtn, .ask:not(.showing) #starsBtn, .ask:not(.showing) .quiet, .ask.only .quiet { display:none; }
+  .ask:not(.showing) #tools, .ask:not(.showing) #top, .ask:not(.showing) .quiet, .ask.only .quiet { display:none; }
   #again { position:fixed; z-index:5; left:0; right:0; margin:0 auto; width:min(420px,calc(100% - 40px)); top:calc(50% - 40px); transform:translateY(-50%);
     max-height:calc(100% - 24px); overflow:auto; touch-action:pan-y; padding:20px 20px 8px; border-radius:22px; background:#1c1f24; }
   #again h2 { margin:0; font-size:20px; }
@@ -1364,11 +1520,12 @@ PAGE = """<!DOCTYPE html>
   #tools button.on { background:#ffe11a; color:#201c00; }
   /* 写真を見ている間は、映像のための道具をしまう。重ねるボタンだけは、写真に触ると出る */
   .showing:not(.browsing) #ghostBtn { visibility:hidden; }      /* 場所は空けておき、★の位置を動かさない */
-  .showing #mirrorBtn, .showing #turnBtn, .showing #flipBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
+  .showing #tools #mirrorBtn, .showing #tools #turnBtn, .showing #tools #flipBtn, body:not(.showing) #likeBtn, body:not(.showing) #compareBtn,
   .comparing #shoot, .comparing #timer, .comparing #tools, .comparing #pager, .comparing #last,
   .showing #zoomBtn, body:not(.showing) #spotBtn, .watch #zoomBtn, .zoomed #ghost,
   .showing #levelBtn, .only #levelBtn, .watch #levelBtn, .showing #guideBtn, .only #guideBtn,
-  .watch #shoot, .watch #timer, .watch #ghostBtn { display:none; }
+  .watch #shoot, .watch #timer, .watch #ghostBtn,
+  body:not(.showing) #blowBtn, .watch #blowBtn, body:not(.showing) #facts, .comparing #facts, .watch #facts, .watch .pane p { display:none; }
   #battery { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top));
     height:32px; padding:0 10px; border-radius:16px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600;
     display:flex; align-items:center; gap:5px; font-variant-numeric:tabular-nums; }
@@ -1378,27 +1535,17 @@ PAGE = """<!DOCTYPE html>
   #cardText { margin-left:3px; }
   #cardText.low { margin-right:-5px; padding:2px 7px; border-radius:11px; background:#c3201c; }
   .showing:not(.only) #battery, .comparing #battery, .watch #battery { display:none; }     /* 「写真だけ」は写真が出たままなので、残量も出しておく */
-  #testBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
-    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; }
-  #restBtn { position:fixed; z-index:3; left:calc(144px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
-    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
-  #photosBtn { position:fixed; z-index:3; left:calc(270px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top));
-    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
-  #farBtn { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); top:calc(108px + env(safe-area-inset-top));
-    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
-  #starsBtn { position:fixed; z-index:3; left:calc(270px + env(safe-area-inset-left)); top:calc(108px + env(safe-area-inset-top));
-    height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; }
+  #top { position:fixed; z-index:3; left:calc(12px + env(safe-area-inset-left)); right:12px; top:calc(56px + env(safe-area-inset-top));
+    display:flex; flex-wrap:wrap; gap:8px; pointer-events:none; }       /* 隙間からも、映像を押せるように */
+  #top button { height:44px; padding:0 14px; border:0; border-radius:22px; background:rgba(0,0,0,.6); font-size:13px; font-weight:600; white-space:nowrap; pointer-events:auto; }
   #picked { position:fixed; z-index:3; left:50%; transform:translateX(-50%); bottom:calc(92px + env(safe-area-inset-bottom)); max-width:calc(100% - 32px);
     padding:6px 14px; border-radius:18px; background:rgba(0,0,0,.6); color:#ffe11a; font-size:15px; font-weight:700; pointer-events:none;
     white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   body:not(.showing) #picked, .comparing #picked, .watch #picked { display:none; }
   #restBtn.none { color:rgba(255,255,255,.6); }
-  #photosBtn.on, #farBtn.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
+  #top button.on { background:#ffe11a; color:#201c00; }      /* 黄色は「入」の印。自動停止には使わない */
   #testBtn.on::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; border-radius:50%; background:#ff4b3e; }
-  .showing #testBtn, .comparing #testBtn, .watch #testBtn, .showing #restBtn, .comparing #restBtn, .watch #restBtn,
-  .only #restBtn, .only #zoomBtn, .showing:not(.only) #photosBtn, .comparing #photosBtn, .watch #photosBtn,
-  .showing:not(.only) #farBtn, .comparing #farBtn, .watch #farBtn,
-  .showing:not(.only) #starsBtn, .comparing #starsBtn, .watch #starsBtn { display:none; }
+  .only #restBtn, .only #zoomBtn, .showing:not(.only) #top, .comparing #top, .watch #top { display:none; }
   #test, #far, #stars { width:min(360px,calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:16px;
     border:1px solid rgba(255,255,255,.25); border-radius:24px; background:#1c1c1e; color:#fff; }
   #test::backdrop, #far::backdrop, #stars::backdrop { background:rgba(0,0,0,.5); }
@@ -1434,10 +1581,10 @@ PAGE = """<!DOCTYPE html>
   #focusBar button { min-width:44px; height:48px; border:0; background:none; font-size:24px; font-weight:600; }
   #focusBar #unlockBtn { font-size:15px; color:#3ddc5a; padding:0 10px; }
   /* 選んでいる間も映像の明るさが見えるよう、下に細く出す */
-  #choose, #guide { width:100%; max-width:100%; margin:auto 0 0; padding:12px 0 calc(16px + env(safe-area-inset-bottom)); border:0;
+  #choose, #guide, #more { width:100%; max-width:100%; margin:auto 0 0; padding:12px 0 calc(16px + env(safe-area-inset-bottom)); border:0;
     border-radius:20px 20px 0 0; background:rgba(28,28,30,.94); color:#fff; }
-  #choose::backdrop, #guide::backdrop { background:none; }
-  #choose h2, #guide h2 { margin:0 0 10px; font-size:14px; text-align:center; }
+  #choose::backdrop, #guide::backdrop, #more::backdrop { background:none; }
+  #choose h2, #guide h2, #more h2 { margin:0 0 10px; font-size:14px; text-align:center; }
   #choose div { display:flex; gap:8px; overflow-x:auto; padding:0 calc(50% - 40px); -webkit-overflow-scrolling:touch; }
   #choose button, #guide button { flex:none; min-width:76px; height:52px; padding:0 12px; border:0; border-radius:14px; background:#3a3a3c;
     font-weight:600; font-variant-numeric:tabular-nums; }
@@ -1445,6 +1592,20 @@ PAGE = """<!DOCTYPE html>
   #guide div { display:flex; gap:8px; justify-content:center; padding:0 12px; }
   #guide button { flex:0 1 84px; min-width:0; padding:0 4px; font-size:15px; }
   #guide button:first-child { margin-right:10px; }       /* 線の入・切と、1つだけ選ぶ枠を分ける */
+  #more div { display:grid; grid-template-columns:repeat(auto-fit,minmax(104px,1fr)); gap:8px;
+    padding:0 calc(12px + env(safe-area-inset-right)) 0 calc(12px + env(safe-area-inset-left)); }
+  #more button { min-height:60px; padding:6px; border:0; border-radius:14px; background:#3a3a3c; font-size:14px; line-height:1.3; font-weight:600; }
+  #more svg { display:block; margin:0 auto 2px; }
+  #more button.on { background:#ffe11a; color:#201c00; }
+  #more #testBtn.on { background:#3a3a3c; color:#fff; }     /* テスト中は、赤い丸で示す */
+  /* 撮ったときの設定 */
+  #facts { position:fixed; z-index:3; left:50%; transform:translateX(-50%); top:calc(62px + env(safe-area-inset-top)); }
+  .only #facts { top:calc(108px + env(safe-area-inset-top)); }
+  #facts, .pane p { margin:0; padding:5px 13px; border-radius:16px; background:rgba(0,0,0,.6); font-size:14px; font-weight:600;
+    white-space:nowrap; font-variant-numeric:tabular-nums; pointer-events:none; }
+  .pane p { position:absolute; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top)); }
+  .pane p b { color:#ffe11a; }
+  #blow { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; z-index:2; pointer-events:none; }
   #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
     pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
     font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
@@ -1488,7 +1649,7 @@ PAGE = """<!DOCTYPE html>
     bottom:calc(16px + env(safe-area-inset-bottom)); border-radius:28px; background:rgba(0,0,0,.6); }
   .pane button { width:56px; height:56px; border:0; border-radius:50%; background:none; font-size:28px; line-height:1; }
   .pane button:disabled { opacity:.3; }
-  .pane span { min-width:64px; text-align:center; font-variant-numeric:tabular-nums; }
+  .pane div span { min-width:64px; text-align:center; font-variant-numeric:tabular-nums; }
   #compareEnd { position:absolute; right:calc(16px + env(safe-area-inset-right)); top:calc(16px + env(safe-area-inset-top));
     height:48px; padding:0 20px; border:0; border-radius:24px; background:rgba(0,0,0,.6); font-weight:600; }
   #place { min-width:64px; text-align:center; font-variant-numeric:tabular-nums; }
@@ -1497,7 +1658,7 @@ PAGE = """<!DOCTYPE html>
     bottom:calc(24px + env(safe-area-inset-bottom)); }
   #last img { width:100%; height:100%; object-fit:cover; display:block; }
 </style><style id="tallCss" media="(orientation:portrait)">
-    #guideBtn { position:absolute; left:calc(100vw - 108px); top:calc(50% - 174px); }      /* 左の列は、低い画面だと上のボタンとぶつかる */
+    .showing #tools { top:calc(50% - 40px); gap:8px; }     /* 低い画面でも、下の写真を替えるボタンとぶつからないように */
     #shoot { right:auto; left:50%; margin-left:-42px; top:auto; margin-top:0;
       bottom:calc(24px + env(safe-area-inset-bottom)); }
     #timer { right:auto; left:50%; margin-left:62px; top:auto; margin-top:0;
@@ -1510,7 +1671,7 @@ PAGE = """<!DOCTYPE html>
 </style><style id="flatCss" media="(orientation:landscape) and (max-height:500px)">   /* スマホの横向き */
     #tools { flex-direction:row; gap:4px; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
       bottom:calc(30px + env(safe-area-inset-bottom)); }
-    #guideBtn { position:fixed; left:calc(366px + env(safe-area-inset-left)); top:calc(56px + env(safe-area-inset-top)); }     /* 下の列は、設定の数字とぶつかる */
+    #blowBtn { position:fixed; left:calc(30px + env(safe-area-inset-left)); bottom:calc(112px + env(safe-area-inset-bottom)); }     /* 下の列は、写真を替えるボタンとぶつかる */
     #pager, #settings, #focusBar { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
     #focusBar { bottom:calc(94px + env(safe-area-inset-bottom)); }
     #picked { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); bottom:calc(98px + env(safe-area-inset-bottom)); max-width:50%; }
@@ -1524,14 +1685,15 @@ PAGE = """<!DOCTYPE html>
 </style><style>
   .spin #delays, .spin #test, .spin #far, .spin #stars { width:min(640px,calc(100dvh - 32px)); max-width:none; max-height:calc(100dvw - 32px); margin:auto 0; right:auto;
     left:calc(50dvw - min(320px,50dvh - 16px)); transform:rotate(90deg); }
-  .spin #choose, .spin #guide { width:100dvh; max-width:none; margin:0; inset:0 auto auto 0; transform-origin:0 0; transform:rotate(90deg) translateY(-100%); }
+  .spin #choose, .spin #guide, .spin #more { width:100dvh; max-width:none; margin:0; inset:0 auto auto 0; transform-origin:0 0; transform:rotate(90deg) translateY(-100%); }
   .spin.flip #delays, .spin.flip #test, .spin.flip #far, .spin.flip #stars { transform:rotate(-90deg); }
-  .spin.flip #choose, .spin.flip #guide { transform:translate(100dvw,100dvh) rotate(-90deg) translateY(-100%); }
+  .spin.flip #choose, .spin.flip #guide, .spin.flip #more { transform:translate(100dvw,100dvh) rotate(-90deg) translateY(-100%); }
 </style></head><body><div id="ui">
 <canvas id="live" role="img" aria-label="カメラの映像" hidden></canvas>
 <img id="ghost" alt="" hidden>
 <svg id="level" aria-hidden="true" hidden><g id="levelAt"><path class="shade"/><path/><g><path class="shade"/><path/></g><text></text><g id="pitch"><path class="shade"/><path/><circle r="7"/><text x="11"></text></g></g></svg>
 <img id="photo" alt="撮った写真" hidden>
+<canvas id="blow" aria-hidden="true" hidden></canvas>
 <svg id="shutter" aria-hidden="true" hidden></svg>
 <button id="rest" hidden></button>
 <canvas id="edge" aria-hidden="true" hidden></canvas>
@@ -1547,9 +1709,7 @@ PAGE = """<!DOCTYPE html>
 <button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
 <button id="compareBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="8" height="14" rx="1.5"/><rect x="12" y="4" width="8" height="14" rx="1.5"/></svg>比べる</button>
 <button id="spotBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 7V3h4M15 3h4v4M19 15v4h-4M7 19H3v-4"/><circle cx="11" cy="11" r="2.5"/></svg>ピント</button>
-<button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
-<button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
-<button id="flipBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18V4M3 8l4-4 4 4M15 4v14M11 14l4 4 4-4"/></svg>上下</button>
+<button id="blowBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="M5.5 13.5l8-8M7.5 17l9.5-9.5M12.5 17.5l5-5" stroke-width="1.6"/></svg>白とび</button>
 <button id="levelBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="9"/><path d="M5.5 11h3M13.5 11h3"/><circle cx="11" cy="11" r="1" fill="currentColor"/></svg>水平</button>
 <button id="guideBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="18" height="16" rx="2"/><path d="M8 3v16M14 3v16M2 8.3h18M2 13.7h18" stroke-width="1.3"/></svg>構図</button>
 <button id="zoomBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="9.5" cy="9.5" r="6.5"/><path d="M14.5 14.5L20 20M9.5 6.8v5.4M6.8 9.5h5.4"/></svg><span id="zoomText">拡大</span></button>
@@ -1557,9 +1717,10 @@ PAGE = """<!DOCTYPE html>
 </div>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
 <div id="picked" hidden></div>
+<div id="facts" hidden></div>
 <div id="compare" hidden>
-<div class="pane"><img alt="比べる写真1"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
-<div class="pane"><img alt="比べる写真2"><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
+<div class="pane"><img alt="比べる写真1"><p hidden></p><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
+<div class="pane"><img alt="比べる写真2"><p hidden></p><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
 <button id="compareEnd">戻る</button>
 </div>
 <div id="settings" hidden><span id="mode"></span><button data-name="shutter"></button><button data-name="aperture"></button><button data-name="iso"></button></div>
@@ -1574,11 +1735,15 @@ PAGE = """<!DOCTYPE html>
 <h2>残り10秒からの動き</h2><div id="lookPick"></div>
 <h2>撮る合図の音</h2><div id="soundPick"></div>
 <button id="delaysEnd">閉じる</button></dialog>
-<button id="testBtn" hidden></button>
-<button id="restBtn" hidden></button>
-<button id="photosBtn" aria-pressed="false" hidden>写真だけ</button>
+<div id="top"><button id="moreBtn" aria-haspopup="dialog" hidden></button><button id="photosBtn" aria-pressed="false" hidden>写真だけ</button><button id="starsBtn" hidden></button></div>
+<dialog id="more" aria-labelledby="moreTitle"><h2 id="moreTitle">その他</h2><div>
 <button id="farBtn" aria-pressed="false" hidden></button>
-<button id="starsBtn" hidden></button>
+<button id="restBtn" hidden></button>
+<button id="testBtn" hidden></button>
+<button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
+<button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
+<button id="flipBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18V4M3 8l4-4 4 4M15 4v14M11 14l4 4 4-4"/></svg>上下</button>
+</div></dialog>
 <dialog id="stars" aria-labelledby="starsTitle"><h2 id="starsTitle">★を付けた写真</h2><p id="starsNote" role="status"></p>
 <textarea id="starsText" readonly aria-label="★を付けた写真のファイル番号"></textarea>
 <button id="starsCopy">番号をコピー</button><button id="starsClear">一覧を消す</button><button id="starsEnd">閉じる</button></dialog>
@@ -1611,6 +1776,7 @@ function boxOf(element) {
 }
 const wait = ms => new Promise(r => setTimeout(r, ms));
 document.body.classList.toggle('watch', location.pathname === '/watch');    // 見る専用の画面
+if (location.pathname === '/watch') $('tools').prepend($('mirrorBtn'), $('turnBtn'), $('flipBtn'));     // 見る人の画面はボタンが少ないので、しまわずに出す
 const PHOTO_SECONDS = 4;            // 撮った写真を自動で見せる長さ
 let state = null, frameId = 0, photoId = null, noticeId = null;
 let notice = '', noticeUntil = 0, hideTimer = 0, sending = false;
@@ -1655,7 +1821,7 @@ function draw() {
   onlyShown = photosOnly();
   document.body.classList.toggle('only', onlyShown);
   press('photosBtn', onlyShown);
-  $('testBtn').hidden = $('restBtn').hidden = $('photosBtn').hidden = lost;
+  $('testBtn').hidden = $('restBtn').hidden = $('photosBtn').hidden = $('moreBtn').hidden = lost;
   $('farBtn').hidden = lost || !state.far;
   $('starsBtn').hidden = lost || !state.stars;
   if (!lost) $('starsBtn').textContent = '★一覧 ' + state.stars;
@@ -1672,6 +1838,7 @@ function draw() {
     $('testBtn').textContent = state.test === null ? 'テスト開始' : state.test < 0 ? 'テスト結果' : 'テスト中 ' + state.test + '分';
     $('testBtn').classList.toggle('on', state.test !== null && state.test >= 0);
   }
+  drawMore();
   shootBtn.disabled = lost || !state.connected || (state.shooting && !state.left) || sending;
   const counting = ordered();
   shootBtn.classList.toggle('counting', counting);
@@ -1721,6 +1888,18 @@ const linked = () => between() && state.gap < 5;      // 間を置かずに撮�
 const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
 const gapText = s => s < 5 ? '約' + s + '秒' : delayText(s) + 'ごと';
 const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
+// 「その他」。しまったボタンのうち、動いていることを忘れると困るものは、閉じていても文字で出す
+function drawMore() {
+  const far = state && state.far && (state.far.on || state.far.ending), testing = state && state.test !== null && state.test >= 0;
+  $('moreBtn').textContent = [far && $('farBtn').textContent, testing && $('testBtn').textContent, document.body.classList.contains('mirror') && '反転中']
+    .filter(Boolean).join('・') || 'その他';
+  $('moreBtn').prepend('⋯ ');
+  $('moreBtn').classList.toggle('on', !!far);
+}
+$('moreBtn').onclick = () => $('more').showModal();
+$('more').onclick = e => {      // 映像の方を押したら閉じる。別の画面が開くボタンでも、先に閉じておく
+  if (e.target === $('more') ? e.offsetY < 0 : e.target.closest('#farBtn, #testBtn')) $('more').close();
+};
 function drawCount() {
   const left = stage === 'count' ? Math.ceil((stageEnd - performance.now()) / 1000) : Math.ceil((countEnd - performance.now()) / 1000);
   $('count').hidden = !countEnd || left <= 0 || linked() || stage === 'shut'
@@ -1967,7 +2146,7 @@ async function openPhoto(browse = true) {       // 小さな写真を押した�
   drawPager();
   flyPhoto(true);
   await wait(350);
-  if (turn === turnId) reset();
+  if (turn === turnId) { reset(); drawPager(); }
 }
 async function hidePhoto() {        // 小さな写真へ縮んで戻る
   const turn = reset();
@@ -2008,8 +2187,62 @@ function drawPager() {
   $('onlyBtn').hidden = !liked().length;
   press('onlyBtn', onlyLiked);
   $('last').classList.toggle('liked', liked().includes(thumbId));
+  drawBlow();
+  drawFacts();
   drawCompare();
 }
+// ===== 撮ったときの設定（写真に書き込まれた値） =====
+const fine = x => +x.toFixed(x < 10 ? 1 : 0);
+function factsOf(id) {              // [日付, シャッタースピード, 絞り, ISO感度]。分からないものは空
+  const [time, stop, iso] = state && state.facts[id] || [], day = new Date(id);
+  return [day.toDateString() === new Date().toDateString() ? '' : day.getMonth() + 1 + '/' + day.getDate(),
+    !time ? '' : time < 1 ? '1/' + fine(1 / time) : fine(time) + '秒', stop ? 'F' + +stop.toFixed(1) : '', iso ? 'ISO ' + iso : ''];
+}
+function drawFacts() {
+  const text = [...(shownId ? factsOf(shownId) : []), $('blow').hidden ? '' : blowShare].filter(Boolean).join('　');
+  $('facts').hidden = !text;
+  if ($('facts').textContent !== text) $('facts').textContent = text;
+}
+
+// ===== 白とび =====
+// 赤・緑・青が全部ほぼ最大の所は、明るさを下げても模様が戻らない。写真を小さく写し取って調べ、しま模様を重ねる
+const BLOWN = 250, BLOW_SIZE = 1200, STRIPE = 12;       // これ以上を白とびとみなす値（最大255）、調べる長辺と、しまの太さ（画素）
+const blow = $('blow');
+let blowOn = false, blowFor = '', blowShare = '';       // blowFor: もう調べた写真
+try { blowOn = localStorage.getItem('remoteBlow') === '1'; } catch {}
+function findBlown() {
+  const k = Math.min(1, BLOW_SIZE / Math.max(photo.naturalWidth, photo.naturalHeight));
+  const w = blow.width = Math.max(1, Math.round(photo.naturalWidth * k)), h = blow.height = Math.max(1, Math.round(photo.naturalHeight * k));
+  const x = blow.getContext('2d', { willReadFrequently: true });
+  x.drawImage(photo, 0, 0, w, h);
+  const image = x.getImageData(0, 0, w, h), data = image.data;
+  let count = 0;
+  for (let i = 0, at = 0; i < data.length; i += 4, at++) {
+    const blown = data[i] >= BLOWN && data[i + 1] >= BLOWN && data[i + 2] >= BLOWN;
+    if (blown) count++;
+    data[i] = 225; data[i + 1] = data[i + 2] = 0;
+    data[i + 3] = blown && Math.floor((at % w + Math.floor(at / w)) / STRIPE) % 2 ? 255 : 0;
+  }
+  x.putImageData(image, 0, 0);
+  const share = count * 100 / (w * h);
+  blowShare = !count ? '白とびなし' : share < .1 ? '白とび わずか' : '白とび ' + fine(share) + '%';
+}
+function drawBlow() {               // 写真が動いている間と、読み込み中は出さない
+  const show = blowOn && photoOpen && !motion && !comparing() && photo.complete && photo.naturalWidth > 0;
+  if (show && blowFor !== photo.src) { findBlown(); blowFor = photo.src; }
+  blow.hidden = !show;
+}
+if (location.pathname === '/watch') blowOn = false;
+press('blowBtn', blowOn);
+photo.addEventListener('load', () => { drawBlow(); drawFacts(); });
+$('blowBtn').onclick = () => {
+  touchPhoto();
+  blowOn = !blowOn;
+  try { localStorage.setItem('remoteBlow', blowOn ? '1' : '0'); } catch {}
+  press('blowBtn', blowOn);
+  drawPager();
+};
+
 function touchPhoto() {
   clearTimeout(hideTimer);
   if (!touched) { touched = true; drawPager(); }
@@ -2089,7 +2322,7 @@ async function askStars(act) {
     if (!res.ok) throw 0;
     $('starsText').value = await res.text();
     $('starsCopy').disabled = $('starsClear').disabled = !$('starsText').value;
-    $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。';
+    $('starsNote').textContent = act ? '消しました' : '数字は、カードの中のファイル名の番号です。リモコンを止めても残ります。手元で★を付けた写真も、新しい50枚まで見返せます。';
   } catch { $('starsNote').textContent = act ? '消せませんでした' : 'iPhoneに届きませんでした'; }
 }
 function resetStars() {
@@ -2128,7 +2361,7 @@ $('stars').onclick = e => { if (e.target === $('stars')) $('stars').close(); }; 
 // ===== 2枚を並べて比べる =====
 const panes = [...document.querySelectorAll('.pane')].map(box => {
   const [like, older, newer] = box.querySelectorAll('button');
-  return { box, img: box.querySelector('img'), place: box.querySelector('span'), like, older, newer, id: 0 };
+  return { box, img: box.querySelector('img'), facts: box.querySelector('p'), place: box.querySelector('span'), like, older, newer, id: 0 };
 });
 const comparing = () => !$('compare').hidden;
 const otherPane = pane => panes[pane === panes[0] ? 1 : 0];
@@ -2155,6 +2388,11 @@ function drawCompare() {
     pane.like.classList.toggle('on', on);
     pane.like.setAttribute('aria-pressed', on);
     pane.like.disabled = !state;
+    const mine = factsOf(pane.id), other = factsOf(otherPane(pane).id);     // 違う値だけ、黄色にする
+    const parts = mine.flatMap((text, i) => !text ? [] : [Object.assign(document.createElement(text === other[i] ? 'span' : 'b'), { textContent: text })]);
+    const now = parts.map(x => x.outerHTML).join('　');
+    pane.facts.hidden = !now;
+    if (pane.facts.innerHTML !== now) pane.facts.innerHTML = now;
   }
 }
 function endCompare() {
@@ -2257,7 +2495,7 @@ function applyZoom() {
   const my = Math.max(0, (photo.naturalHeight * s - viewH()) / 2);
   tx = Math.max(-mx, Math.min(mx, tx));
   ty = Math.max(-my, Math.min(my, ty));
-  photo.style.transform = zoom === 1 ? '' : `translate(${tx}px,${ty}px) scale(${zoom})`;
+  photo.style.transform = $('blow').style.transform = zoom === 1 ? '' : `translate(${tx}px,${ty}px) scale(${zoom})`;
 }
 function resetZoom() { zoom = 1; tx = ty = 0; applyZoom(); }
 // 写真の1画素が画面の1画素になる倍率（小さい写真でも3倍にはする）
@@ -3163,7 +3401,8 @@ class Handler(BaseHTTPRequestHandler):
                          "shooting": shared.shooting,
                          "exposure": None if shared.exposure is None else
                          max(0, sum(shared.exposure) - time.monotonic()),     # 露光の残り秒数
-                         "photos": [number for number, _ in shared.photos],
+                         "photos": sorted({number for number, _ in shared.photos} | shelf.numbers, reverse=True),
+                         "facts": dict(shared.facts),
                          "battery": shared.battery, "batteryLeft": shared.battery_left, "spots": shared.spots,
                          "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total, "gap": shared.gap,
@@ -3198,7 +3437,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
         elif url.path == "/photo":
             wanted = parse_qs(url.query).get("id", [""])[0]
-            data = next((d for n, d in shared.photos if str(n) == wanted), b"")
+            data = (next((d for n, d in shared.photos if str(n) == wanted), b"")
+                    or (shelf.read(int(wanted)) if re.fullmatch(r"[0-9]{1,16}", wanted) else b""))
             # 番号ごとに中身は変わらないので、見返すときに読み直させない
             self._send(data, "image/jpeg" if data else "text/plain", 200 if data else 404,
                        cache="private, max-age=86400" if data else "no-store")
@@ -3262,6 +3502,8 @@ class Handler(BaseHTTPRequestHandler):
                     if far and far.on:      # 置き場に残っていると、次に★が付いた時に、全部戻ってきてしまう
                         far.drop_stars = True
                         far.wake.set()
+            if done:
+                shelf.clear()
             self._send(stars.text().encode(), "text/plain; charset=utf-8", 200 if done else 409)
             return
         if url.path == "/api/rest":
@@ -3320,7 +3562,7 @@ class Handler(BaseHTTPRequestHandler):
                 shared.shoot_at, shared.left = None, 0
             elif url.path == "/api/like":
                 wanted = query.get("id", [""])[0]
-                found = {number for number, _ in shared.photos if str(number) == wanted}
+                found = {number for number in {number for number, _ in shared.photos} | shelf.numbers if str(number) == wanted}
                 ready = bool(found)
                 on = query.get("on") == ["1"]
                 shared.liked = shared.liked | found if on else shared.liked - found
@@ -3341,6 +3583,8 @@ class Handler(BaseHTTPRequestHandler):
                     shared.aim, shared.nudge = None, 0
                     if shared.zoomed or shared.zoom_wish:       # 構図を確かめて撮れるように、全体に戻す
                         shared.zoom_wish = 0
+        if ready and url.path == "/api/like":
+            shelf.follow(int(query["id"][0]))
         if ready and url.path == "/api/shoot" and delay != "0":
             test_log.count("timers")
         self._send(b"", "text/plain", 200 if ready else 409)
@@ -3415,6 +3659,7 @@ def main():
     worker.start()
     test_log.load()
     stars.load()
+    shelf.load()
     threading.Thread(target=test_log.run, daemon=True).start()
     if far:
         threading.Thread(target=far.run, daemon=True).start()
