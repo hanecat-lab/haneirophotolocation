@@ -1567,6 +1567,9 @@ PAGE = """<!DOCTYPE html>
   #hotspot { margin-top:8px; background:#ffe11a; color:#201c00; font-weight:700; }
   #againHint { margin-top:8px !important; }
   #againEnd { background:none; color:#b9c0c9; }
+  #askNow { position:fixed; z-index:5; left:50%; top:62%; transform:translateX(-50%); min-height:52px; padding:0 22px; border:0; border-radius:26px;
+    background:#ffe11a; color:#201c00; font-weight:700; white-space:nowrap; }
+  .showing:not(.only) #askNow, .comparing #askNow { display:none; }
   #again i { font-style:normal; white-space:nowrap; }
   button { padding:0; color:inherit; font:inherit; cursor:pointer; }
   button:focus-visible { outline:3px solid #6cf; outline-offset:3px; }
@@ -1797,6 +1800,7 @@ PAGE = """<!DOCTYPE html>
 <li><b>カメラで<i>「PCと接続」</i>を始める</b><span>MENU → ネットワークメニュー <i>→ PCと接続</i></span></li>
 <li><b>つながったら、<i>a-Shellに戻る</i></b><span>テザリング画面は、つながるまで開いておきます</span></li></ol>
 <button id="againEnd">閉じる</button></section>
+<button id="askNow" hidden>つなぎ方をすぐ見る</button>
 <button id="last" aria-label="最後に撮った写真を見る" hidden><img id="thumb" alt=""></button>
 <div id="tools">
 <button id="likeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2l2.7 5.9 6.3.7-4.7 4.3 1.3 6.3L11 16l-5.6 3.2 1.3-6.3L2 8.6l6.3-.7z"/></svg>好き</button>
@@ -1952,24 +1956,27 @@ function draw() {
   drawSettings();
 }
 // 切れてすぐは自動でつながることがあるので、少し待つ。開いた時からつながっていなければ、探しても見つからなかった時に出す
-let offAt = 0, wasOn = false, againClosed = false;
+let offAt = 0, wasOn = false, againClosed = false, askNow = false;     // askNow: 待たずに案内を出すよう頼まれた
 const onPhone = ['127.0.0.1', 'localhost'].includes(location.hostname);       // 設定の画面を開けるのは、リモコンを動かしているiPhoneだけ
 function drawAgain(lost) {
   if (!lost && state.connected) {
     wasOn = true;
     offAt = 0;
-    againClosed = false;
+    againClosed = askNow = false;
     $('againHint').hidden = true;
   } else if (!lost && !offAt) {
     offAt = Date.now();
     setTimeout(draw, 3100);
   }
   const off = !lost && !state.connected && !state.message.includes('断られました')
-    && (state.message.includes('見つかりません') || (wasOn && Date.now() - offAt > 3000));
+    && (askNow || state.message.includes('見つかりません') || (wasOn && Date.now() - offAt > 3000));
   document.body.classList.toggle('off', off);
-  document.body.classList.toggle('ask', off && onPhone && !againClosed && location.pathname !== '/watch');
+  const mine = onPhone && location.pathname !== '/watch', ask = off && mine && !againClosed;
+  document.body.classList.toggle('ask', ask);
+  $('askNow').hidden = lost || !mine || ask || state.connected || !/探しています|見つかりません/.test(state.message);
 }
-$('againEnd').onclick = () => { againClosed = true; draw(); };
+$('againEnd').onclick = () => { againClosed = true; askNow = false; draw(); };
+$('askNow').onclick = () => { askNow = true; againClosed = false; draw(); };
 $('hotspot').onclick = () => {
   fetch('/api/hotspot', { method: 'POST', headers: { 'X-Remote': '1' }, signal: AbortSignal.timeout(4000) }).catch(() => {});
   let left = false;
