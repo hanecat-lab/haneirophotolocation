@@ -44,7 +44,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 #presetName{background:#101115;color:white;border:1px solid #41434e;border-radius:6px}
 @media(max-width:600px){#open{font-size:12px;padding:9px}#batch{padding:9px}}
 </style>
-<main><header><div><strong><i>≋</i>Luma 3.0</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
+<main><header><div><strong><i>≋</i>Luma 3.1</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
 <input hidden id="file" multiple type="file" accept="image/jpeg,image/png,image/webp">
 <div id="batch" hidden>
 <div class="brow"><strong>一括補正</strong><span id="stats"></span><button id="jump">編集画面へ ↓</button><button id="fold">一覧を閉じる</button></div>
@@ -67,7 +67,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 <div id="frame" hidden><canvas id="after"></canvas><canvas id="before"></canvas><canvas id="overlay" hidden></canvas><canvas id="paint" hidden></canvas><div id="sampleBox" hidden></div><div id="box" hidden></div><div id="ring" hidden></div><div id="bar"></div></div></div>
 <div id="tools" hidden><button id="backBatch" hidden>一覧 ↑</button><button id="colors">色を隠す</button><button id="orig">元画像</button><button id="edited">補正後</button><button id="diff" title="元画像との差を6倍に強調。保存には影響しません">差分 ×6</button></div><div id="zoom" hidden><button id="minus" aria-label="縮小">−</button><span id="level"></span><button id="plus" aria-label="拡大">＋</button><button id="actual">等倍</button><button id="fit">全体表示</button><small>ホイール・ピンチで拡大縮小 ｜ ドラッグで移動</small></div><div class="row"><small id="info" role="status">JPEG ・ PNG ・ WebP</small><button disabled id="compare">左右で比較</button></div></article>
 <aside><fieldset disabled id="panel"><div class="row"><h2>フリッカー補正</h2><button id="reset">初期化</button></div>
-<label for="axis">縞の向き</label><select id="axis"><option>横縞 ─</option><option>縦縞 │</option></select>
+<label for="axis">縞の向き</label><select id="axis"><option>自動（写真の向き＋FFT）</option><option>横縞 ─</option><option>縦縞 │</option></select><small id="axisInfo" role="status">縦写真は縦縞、横写真は横縞を優先。実際の縞を両方向で調べます。</small>
 <label for="rgb">補正モード</label><select id="rgb"><option>明るさのみ</option><option>RGB 別（色の縞）</option></select>
 <p>縞が4周期以上見える場所を囲むと、その部分から周期を測ります。</p>
 <div class="row"><button id="sample">検出範囲を指定</button><button id="whole">全体で検出</button></div>
@@ -142,7 +142,7 @@ function resetOptions(){
 // Resolve each period within its own frequency neighborhood, then subtract
 // the fitted component before measuring the next, even when it is muted.
 function harmonicField(){
- const v=axis.selectedIndex,n=v?w:h,m=v?h:w,count=Math.min(48,Math.max(1,Math.floor(m/32))),step=m/count,cols=[];
+ const v=vertical,n=v?w:h,m=v?h:w,count=Math.min(48,Math.max(1,Math.floor(m/32))),step=m/count,cols=[];
  const tolerance=+$('tol').value/100;
  for(let j=0;j<count;j++){
   let a=Math.round(j*step),z=Math.round((j+1)*step),area=v?[0,a,w,z]:[a,0,z,h];
@@ -172,7 +172,9 @@ function harmonicField(){
      while(hi<left+len){let x=signal[hi];A+=x*cs[hi];B+=x*sn[hi];E+=x*x;hi++}
      while(lo<left){let x=signal[lo];A-=x*cs[lo];B-=x*sn[lo];E-=x*x;lo++}
      let amp=2*Math.hypot(A,B)/len,ratio=amp*amp*len/(2*E+1e-10);
-     let k=Math.max(0,Math.min(1,(ratio-.045)/.16,(amp-.003)/.012));
+     // Lower the amplitude gate only for strongly periodic windows.
+     const regular=Math.max(0,Math.min(1,(ratio-.35)/.4));
+     let k=Math.max(0,Math.min(1,(ratio-.045)/.16,(amp-.003+.0015*regular)/(.012-.007*regular)));
      fit[i]=k*(A*cs[i]+B*sn[i])*2/len;
      if(band.on){wave[i]+=fit[i]*band.level/100;weight[i]=Math.max(weight[i],k*band.level/100)}
     }
@@ -188,21 +190,42 @@ function harmonicField(){
  })
 }
 
+let vertical=0;
+function directionLabel(found){
+ const photo=h>w?'縦写真':w>h?'横写真':'正方形';
+ const reason=axis.selectedIndex?'手動固定':found?'自動判定':'仮設定・周期未検出';
+ $('axisInfo').textContent=photo+' ｜ '+(vertical?'縦縞 │':'横縞 ─')+'（'+reason+'）';
+}
 function detect(){
+ if(!pixels)return;
+ const preferred=+(h>w);
+ let best=null;
+ for(const v of axis.selectedIndex?[axis.selectedIndex-1]:[preferred,1-preferred]){
+  vertical=v;
+  const result=scanDirection();
+  if(!best||result.score>best.score*(w===h?1:1.35))best=result;
+ }
+ vertical=best.vertical;bands=best.bands;coherent=best.coherent;
+ const {period,n}=best;
+ range.max=Math.max(3,Math.floor(n/2));
+ directionLabel(!!period);
+ finishDetection(period,n)
+}
+function scanDirection(){
+ let score=0;
  bands=[];
  if(!pixels)return;
- let [x,y,X,Y]=sampleRect||[0,0,w,h],n=axis.selectedIndex?X-x:Y-y;
- range.max=Math.max(3,Math.floor(n/2));
+ let [x,y,X,Y]=sampleRect||[0,0,w,h],n=vertical?X-x:Y-y;
  const channels=rgb.selectedIndex?[0,1,2]:[-1],width=Math.max(5,Math.round(n/6));
  function estimate(parts){
  let p;
  for(let channel of channels){
-  let m=axis.selectedIndex?Y-y:X-x;
+  let m=vertical?Y-y:X-x;
   for(let j=0;j<(parts||1);j++){
    let area=sampleRect||[0,0,w,h];
    if(parts){
     let d=Math.floor(m*j/parts),e=Math.floor(m*(j+1)/parts);
-    area=axis.selectedIndex?[x,y+d,X,y+e]:[x+d,y,x+e,Y];
+    area=vertical?[x,y+d,X,y+e]:[x+d,y,x+e,Y];
    }
    let a=spectrum(analyze(channel,width,area,parts?15:151));
    p=p?p.map((v,i)=>v+a[i]):a;
@@ -225,13 +248,18 @@ function detect(){
    bands.push({p:q,on:p[i]>.14*p[best],level:100});
    if(bands.length===3)break
   }
+  // Compare peak concentration and amplitude across different image dimensions.
+  const amplitude=Math.sqrt(p[best]/((parts||1)*channels.length))/n;
+  score=p[best]/total*Math.min(1,amplitude/.005)*(parts ? .75 : 1);
   return primary
  }
  return 0
  }
- const globalPeriod=estimate(0),m=axis.selectedIndex?Y-y:X-x;
+ const globalPeriod=estimate(0),m=vertical?Y-y:X-x;
  const period=globalPeriod||estimate(Math.min(8,Math.max(1,Math.floor(m/24))));
- coherent=!!globalPeriod;
+ return {vertical,bands,period,n,score,coherent:!!globalPeriod}
+}
+function finishDetection(period,n){
  known=!!period;showBands();
  range.value=period||Math.max(3,Math.round(n/24));
  $('status').textContent=known?'FFT 推定周期　'+range.value+' px（'+(coherent?'全体解析':'分割解析')+'）':'周期を特定できません。自動モードでは元画像を維持します。縞のある範囲を囲むか、解析幅を指定してください。';
@@ -334,7 +362,7 @@ brush.onchange=()=>{
 $('diam').oninput=()=>$('dia').value=$('diam').value+' px';
 // Measure the local Fourier component over three periods in narrow strips.
 function localField(){
- const [l,t,r,b]=[0,0,w,h],v=axis.selectedIndex,n=v?r-l:b-t,m=v?b-t:r-l,P=widthPx();
+ const [l,t,r,b]=[0,0,w,h],v=vertical,n=v?r-l:b-t,m=v?b-t:r-l,P=widthPx();
  const count=Math.min(48,Math.max(1,Math.floor(m/32))),step=m/count,cols=[];
  const cs=new Float32Array(n),sn=new Float32Array(n);
  for(let i=0;i<n;i++){cs[i]=Math.cos(2*Math.PI*i/P);sn[i]=Math.sin(2*Math.PI*i/P)}
@@ -373,7 +401,7 @@ function localField(){
     if(len<2*P)k=0;
     let end=left+len,begin=left+P;
     let energy=norm[end]-norm[begin],corr=(cross[end]-cross[begin])/(energy+1e-10);
-    let repeat=len<2*P?0:Math.max(0,Math.min(1,(corr-.19)/.46,(amp-.002)/.009,(match-.018)/.12));
+    let repeat=len<2*P?0:Math.max(0,Math.min(1,(corr-.19)/.46,(amp-.002)/(.009-.004*Math.max(0,Math.min(1,(match-.35)/.4))),(match-.018)/.12));
     let shape=smooth[i],count=1;
     if(i>=P){shape+=smooth[i-P];count++}
     if(i+P<n){shape+=smooth[i+P];count++}
@@ -391,7 +419,7 @@ function localField(){
 }
 function analyze(channel,width,area,limit=151){
  const [left,top,right,bottom]=area||bounds(),W=right-left,H=bottom-top;
- const v=axis.selectedIndex,n=v?W:H,m=v?H:W,k=Math.min(limit,m),r=Math.floor(width/2),a=pixels.data;
+ const v=vertical,n=v?W:H,m=v?H:W,k=Math.min(limit,m),r=Math.floor(width/2),a=pixels.data;
  const logs=new Float32Array(n),sum=new Float64Array(n+1),samples=new Float32Array(n*k),counts=new Uint16Array(n);
  for(let j=0;j<k;j++){
   let x=Math.floor((j+.5)*m/k);
@@ -421,7 +449,7 @@ function draw(){if(pixels)$('save').disabled=true;if($("link").firstChild){URL.r
  cancelAnimationFrame(job);job=requestAnimationFrame(()=>{
  if(!pixels)return;if(!profile)profile=(rgb.selectedIndex?[0,1,2]:[-1]).map(c=>analyze(c,widthPx(),[0,0,w,h]));
  const manualProfile=rect&&(base.value!=='auto'||strokes.length)?profile.map((_,c)=>analyze(rgb.selectedIndex?c:-1,widthPx(),rect)):profile;
- const gain=manualProfile.map(arr=>arr.map(x=>Math.exp(-x*power.value/100)-1)),v=axis.selectedIndex,d=new ImageData(new Uint8ClampedArray(pixels.data),w,h),a=pixels.data,b=d.data;
+ const gain=manualProfile.map(arr=>arr.map(x=>Math.exp(-x*power.value/100)-1)),v=vertical,d=new ImageData(new Uint8ClampedArray(pixels.data),w,h),a=pixels.data,b=d.data;
  const [L,T,R,B]=bounds(),fade=Math.max(1,Math.min(R-L,B-T)*.06);
  const auto=base.value==='auto'&&known;
  const single=bands.length===1&&+$('tol').value===0;
@@ -679,10 +707,10 @@ function card(i){
  label.append(i.box,i.tag);el.append(btn,label);strip.append(el)
 }
 function snapshot(){
- return {name:active?.f.name,w,h,axis:axis.selectedIndex,rgb:rgb.selectedIndex,power:power.value,tol:$('tol').value,dark:$('dark').value,bands:structuredClone(bands),known,coherent,period:widthPx(),sampleRect,rect,base:base.value,strokes:structuredClone(strokes)}
+ return {name:active?.f.name,w,h,axis:vertical,direction:axis.selectedIndex,rgb:rgb.selectedIndex,power:power.value,tol:$('tol').value,dark:$('dark').value,bands:structuredClone(bands),known,coherent,period:widthPx(),sampleRect,rect,base:base.value,strokes:structuredClone(strokes)}
 }
 function applySettings(s,mask,exact=false){
- axis.selectedIndex=s.axis;rgb.selectedIndex=s.rgb;power.value=s.power;
+ axis.selectedIndex=s.direction;vertical=s.axis;directionLabel(s.known);rgb.selectedIndex=s.rgb;power.value=s.power;
  for(let id of ['tol','dark']){$(id).value=s[id];$(id+'Val').value=(id==='tol'?'±':'')+s[id]+'%'}
  let same=s.w===w&&s.h===h;
  sampleRect=same?s.sampleRect:null;rect=same&&mask?s.rect:null;
@@ -789,6 +817,7 @@ $('run').onclick=async()=>{
      }
      if(high-low>2||changeCount)note='周期が不明瞭です'
     }
+    else if(vertical!==s.axis)note='基準と縞の向きが異なります';
     else if(matches&&s.known){
      let chosen=s.bands.filter(b=>b.on&&b.level>0),found=bands;
      let aligned=chosen.map(b=>({b,hit:found.find(f=>Math.abs(b.p-f.p)<=Math.max(1,b.p*Math.max(.04,s.tol/100)))}));
