@@ -40,7 +40,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
      同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
      「自分の確認用」のQRコードで開いた1画面は、次の撮影も自動でつながり、満員でも入れる。ほかの画面とは分けて数える
-     組に名前を付けると、見る人の画面と★一覧に出る。選んだ人の数を見て、もうすぐ選べなくなると軽い画面に知らせることもできる
+     組に名前を付けると、見る人の画面と★一覧に出る。先に登録しておくと、その組になった時に自動で付く。選んだ人の数を見て、もうすぐ選べなくなると軽い画面に知らせることもできる
  19. ★を付けた写真のファイル番号を「★一覧」に残す（/view だけ。起動し直しても残る。コピーできる）
      「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
  20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
@@ -1640,9 +1640,14 @@ PAGE = """<!DOCTYPE html>
   #farKind { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   #far #farKind button { margin:0; padding:0 4px; font-size:13px; }
   #farSets label { display:block; margin:12px 0 4px; font-size:14px; font-weight:600; }
-  #farSets input { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#000; color:#fff; font:inherit; font-size:16px;
+  #farSets input, #farNext input { width:100%; height:48px; padding:0 12px; border:0; border-radius:14px; background:#000; color:#fff; font:inherit; font-size:16px;
     -webkit-user-select:text; user-select:text; }
   #farSets p { margin:6px 0 0; font-size:13px; }
+  #farNext { margin-top:16px; padding-top:12px; border-top:1px solid #3a3a3c; }
+  #farNext label { display:flex; align-items:center; gap:10px; margin-top:8px; font-size:14px; font-weight:600; white-space:nowrap; }
+  #farNext label[hidden] { display:none; }
+  #farNext span { flex:none; width:3.6em; }
+  #farNext input { flex:1; min-width:0; }
   #farOld { margin-top:16px; padding-top:4px; border-top:1px solid #3a3a3c; }
   #far #farSets button { font-size:14px; }
   #farSets button.on { background:#ffe11a; color:#201c00; }
@@ -1828,7 +1833,7 @@ PAGE = """<!DOCTYPE html>
 <h2>残り10秒からの動き</h2><div id="lookPick"></div>
 <h2>撮る合図の音</h2><div id="soundPick"></div>
 <button id="delaysEnd">閉じる</button></dialog>
-<div id="top"><button id="moreBtn" aria-haspopup="dialog" hidden></button><button id="photosBtn" aria-pressed="false" hidden>写真だけ</button><button id="starsBtn" hidden></button></div>
+<div id="top"><button id="moreBtn" aria-haspopup="dialog" hidden></button><button id="photosBtn" aria-pressed="false" hidden>写真だけ</button><button id="starsBtn" hidden></button><button id="farTop" class="on" hidden></button></div>
 <dialog id="more" aria-labelledby="moreTitle"><h2 id="moreTitle">その他</h2><div>
 <button id="farBtn" aria-pressed="false" hidden></button>
 <button id="restBtn" hidden></button>
@@ -1851,7 +1856,7 @@ PAGE = """<!DOCTYPE html>
 <button id="farSoonOld" aria-pressed="false">前の組はもうすぐ締め切ると知らせる</button><p>「軽い画面（ベストも）」に出ます。★だけの画面では、前の組を選べないので出ません。</p></div>
 <button id="farSoonAll" aria-pressed="false">全部もうすぐ締め切ると知らせる</button><p>「軽い画面」の両方に出ます。モニター用と確認用には出ません。</p></div>
 <button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
-<div id="farOff"><button id="farGo">送り始める</button><button id="farNew">人に渡すアドレスを新しくする</button><button id="farNewAll">確認用のアドレスも新しくする</button></div>
+<div id="farOff"><div id="farNext" hidden><p>これからの組の名前。その組になると自動で付き、見る人の画面にも出ます。</p></div><button id="farGo">送り始める</button><button id="farNew">人に渡すアドレスを新しくする</button><button id="farNewAll">確認用のアドレスも新しくする</button></div>
 <button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
 <div id="testForm"><p id="testNote"></p><label for="testIphone">今のiPhoneの電池残量</label><select id="testIphone"></select>
@@ -1922,13 +1927,16 @@ function draw() {
   document.body.classList.toggle('only', onlyShown);
   press('photosBtn', onlyShown);
   $('testBtn').hidden = $('restBtn').hidden = $('photosBtn').hidden = $('moreBtn').hidden = lost;
-  $('farBtn').hidden = lost || !state.far;
+  const farGoing = !lost && !!state.far && (state.far.on || state.far.ending);
+  $('farTop').hidden = !farGoing;           // 送っている間は「その他」から外に出し、1回で開けるようにする
+  $('farBtn').hidden = lost || !state.far || farGoing;
   $('starsBtn').hidden = lost || !state.stars;
   if (!lost) $('starsBtn').textContent = '★一覧 ' + state.stars;
   if (!lost && state.far) {
     press('farBtn', state.far.on);
     $('farBtn').textContent = state.far.ending ? '遠くの写真を消去中' : state.far.bad ? '遠くへ送れません' + (state.far.waiting ? '（' + state.far.waiting + '枚）' : '')
       : state.far.on ? '遠くへ送信中' + (state.far.viewers == null ? '' : '　' + state.far.viewers + '画面' + (state.far.own ? '＋確認用' : '')) : '遠くへ送る';
+    $('farTop').textContent = $('farBtn').textContent;
   }
   if (!lost) {
     $('restBtn').textContent = '自動停止 ' + (state.restAfter ? delayText(state.restAfter) : 'なし');
@@ -1990,11 +1998,10 @@ const gapText = s => s < 5 ? '約' + s + '秒' : delayText(s) + 'ごと';
 const delayText = s => !s ? '切' : s < 60 ? s + '秒' : s / 60 + '分';
 // 「その他」。しまったボタンのうち、動いていることを忘れると困るものは、閉じていても文字で出す
 function drawMore() {
-  const far = state && state.far && (state.far.on || state.far.ending), testing = state && state.test !== null && state.test >= 0;
-  $('moreBtn').textContent = [far && $('farBtn').textContent, testing && $('testBtn').textContent, document.body.classList.contains('mirror') && '反転中']
+  const testing = state && state.test !== null && state.test >= 0;
+  $('moreBtn').textContent = [testing && $('testBtn').textContent, document.body.classList.contains('mirror') && '反転中']
     .filter(Boolean).join('・') || 'その他';
   $('moreBtn').prepend('⋯ ');
-  $('moreBtn').classList.toggle('on', !!far);
 }
 $('moreBtn').onclick = () => $('more').showModal();
 $('more').onclick = e => {      // 映像の方を押したら閉じる。別の画面が開くボタンでも、先に閉じておく
@@ -2879,7 +2886,7 @@ function drawLevel() {
   let end = button.x > viewW() / 2 ? button.x - viewW() / 2 - 8 : Infinity;
   const rise = -Math.sin(base * Math.PI / 180);
   if (Math.abs(rise) > .7) {
-    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'farBtn', 'starsBtn', 'battery', 'guideBtn'] : ['settings', 'shoot', 'tools']).map(id => boxOf($(id)))
+    const boxes = (rise > 0 ? ['testBtn', 'restBtn', 'photosBtn', 'farTop', 'starsBtn', 'battery', 'guideBtn'] : ['settings', 'shoot', 'tools']).map(id => boxOf($(id)))
       .filter(b => b.height && b.x + b.width > viewW() / 2 - PITCH_HALF + 20 && b.x < viewW() / 2 + PITCH_HALF + 24);       // 横にずれているボタンは避けなくてよい
     end = Math.min(...boxes.map(b => rise > 0 ? viewH() / 2 - b.y - b.height : b.y - viewH() / 2)) - 8;
   }
@@ -3550,6 +3557,7 @@ function drawFar(info) {
   $('farText').textContent = { Mine: info.ownAddress, Light: info.lightAddress, Best: info.bestAddress, Give: info.address }[kind];
   $('farTurn').hidden = !info.set;          // 前の版の far_send.py には、組がない
   if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目' + (info.title ? '「' + info.title + '」' : '') + '　' + info.note;
+  drawNext(info);
   $('farSets').hidden = info.title == null;         // 前の版の far_send.py には、組の名前がない
   $('farNewAll').hidden = info.title == null;
   if (info.title == null) return;
@@ -3565,17 +3573,44 @@ function drawFar(info) {
   $('farSoonOld').textContent = info.closing === 'old' ? '前の組の締め切りを知らせています' : '前の組はもうすぐ締め切ると知らせる';
   $('farSoonAll').textContent = info.closing === 'all' ? '締め切りを知らせています' : '全部もうすぐ締め切ると知らせる';
 }
+// これからの組の名前。始める前は「送り始める」の上、送っている間は「次の組へ」の上に出す
+const nextBoxes = Array.from({ length: 10 }, (_, i) => {
+  const row = document.createElement('label'), number = document.createElement('span'), box = document.createElement('input');
+  number.textContent = i + 1 + '組目';
+  Object.assign(box, { type: 'text', maxLength: 20, autocomplete: 'off', enterKeyHint: 'done' });
+  Object.assign(box.dataset, { set: i + 1, was: '' });
+  row.append(number, box);
+  $('farNext').append(row);
+  return box;
+});
+function drawNext(info) {
+  $('farNext').hidden = !info.coming;         // 前の版の far_send.py には、先の登録がない
+  if (!info.coming) return;
+  const below = $(info.on ? 'farTurn' : 'farGo'), now = info.on ? info.set : 0;
+  if ($('farNext').nextElementSibling !== below) below.before($('farNext'));
+  const last = Math.max(now + (info.on ? 1 : 3), info.coming.findLastIndex(name => name) + 2);        // 登録した組の、次の1つまで出す
+  nextBoxes.forEach((box, i) => {
+    box.parentNode.hidden = i < now || i >= last;
+    if (document.activeElement !== box) box.value = box.dataset.was = info.coming[i];
+  });
+  if (now >= nextBoxes.length) $('farNext').hidden = true;
+}
+// 入力したままのボタン操作でも、名前を残してから進む
+async function keepNames() {
+  if (document.activeElement.blur) document.activeElement.blur();
+  await Promise.all([$('farTitle1'), $('farTitle0'), ...nextBoxes].map(box => box.saving));
+}
 function picksText(picks) {
   if (!picks || !picks.best && !picks.star) return '選んだ人はまだいません';
   const min = picks.ago == null ? null : Math.floor(picks.ago / 60);
   return ['ベストを選んだ人 ' + picks.best + '人', '★だけの人 ' + picks.star + '人'].join('、')
     + (min == null ? '' : '。最後に選んだのは' + (min < 1 ? '1分以内' : min < 60 ? min + '分前' : '1時間以上前'));
 }
-for (const id of ['farTitle1', 'farTitle0']) {
-  const box = $(id), keep = () => {
+for (const box of [$('farTitle1'), $('farTitle0'), ...nextBoxes]) {
+  const act = nextBoxes.includes(box) ? 'book' : 'name', keep = () => {
     if (box.value.trim() === box.dataset.was) return;
     box.dataset.was = box.value.trim();
-    return box.saving = askFar('name&set=' + box.dataset.set + '&name=' + encodeURIComponent(box.value));
+    return box.saving = askFar(act + '&set=' + box.dataset.set + '&name=' + encodeURIComponent(box.value));
   };
   box.onblur = box.keep = keep;
   box.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); box.blur(); } };     // 漢字の変換を決めるEnterは除く
@@ -3622,7 +3657,8 @@ $('farBtn').onclick = () => {
   $('far').showModal();
   askFar();
 };
-$('farGo').onclick = () => askFar('start');
+$('farTop').onclick = () => $('farBtn').onclick();
+$('farGo').onclick = async () => { await keepNames(); await askFar('start'); };
 $('farStop').onclick = () => {              // 消した写真は送り直せないので、2回押してもらう
   if ($('farStop').dataset.sure) {
     resetStop();
@@ -3636,14 +3672,14 @@ $('farOnly').onclick = () => askFar('only');
 $('farTurn').onclick = async () => {        // 前の前の組は消えるので、2回押してもらう
   if (!$('farTurn').dataset.sure) {
     $('farTurn').dataset.sure = 1;
-    $('farTurn').textContent = farInfo && farInfo.set > 1 ? 'もう一度押すと次の組へ（' + (farInfo.oldTitle ? '「' + farInfo.oldTitle + '」' : farInfo.set - 1 + '組目') + 'の写真は消えます）' : 'もう一度押すと次の組へ';
+    const next = farInfo && farInfo.coming && farInfo.set < nextBoxes.length ? nextBoxes[farInfo.set].value.trim() : '', to = 'もう一度押すと' + (next ? '「' + next + '」' : '次の組') + 'へ';
+    $('farTurn').textContent = farInfo && farInfo.set > 1 ? to + '（' + (farInfo.oldTitle ? '「' + farInfo.oldTitle + '」' : farInfo.set - 1 + '組目') + 'の写真は消えます）' : to;
     clearTimeout(turnTimer);
     turnTimer = setTimeout(resetTurn, 6000);
     return;
   }
   resetTurn();
-  if (document.activeElement.blur) document.activeElement.blur();      // 名前の欄に入力したままなら、先に今の組の名前として残す
-  await $('farTitle1').saving;
+  await keepNames();      // 名前の欄に入力したままなら、先に今の組の名前として残す
   await askFar('turn');
 };
 $('farNew').onclick = async () => {
@@ -3666,6 +3702,7 @@ $('farEnd').onclick = () => $('far').close();
 $('far').onclick = e => { if (e.target === $('far')) $('far').close(); };
 $('far').onclose = () => {
   if (farInfo && farInfo.title != null) for (const back of [1, 0]) $('farTitle' + back).keep();        // 入力したまま閉じても、名前を残す
+  if (farInfo && farInfo.coming) for (const box of nextBoxes) box.keep();
   clearTimeout(farTimer);
 };
 
@@ -3848,10 +3885,15 @@ class Handler(BaseHTTPRequestHandler):
                     stars.title(far.began, int(given["set"]), far.titles[int(given["set"])])
                 self._send(json.dumps(far.info()).encode(), "application/json", 200 if done else 409)
                 return
+            if far and given["act"] == "book" and given["set"].isdigit() and hasattr(far, "book"):
+                done = far.book(int(given["set"]), given["name"])
+                self._send(json.dumps(far.info()).encode(), "application/json", 200 if done else 409)
+                return
             act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn, "only": far.light_only,
                    **({"soon": lambda: far.close_soon(given["what"]), "all": lambda: far.renew(True)} if hasattr(far, "title") else {})}.get(query.get("act", [""])[0]) if far else None
             if act:
-                act()
+                if act() and given["act"] in ("start", "turn") and getattr(far, "coming", {}).get(far.set) and far.titles.get(far.set):
+                    stars.title(far.began, far.set, far.titles[far.set])       # 先に登録した名前は、★一覧にも付ける
             self._send(json.dumps(far.info()).encode() if act else b"", "application/json", 200 if act else 409)
             return
         if url.path == "/api/stars":        # 一覧だけ消えて写真に★が残ると食い違うので、両方なくす

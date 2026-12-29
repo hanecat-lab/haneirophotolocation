@@ -10,7 +10,7 @@
 見る画面には、元の大きさで出す「モニター用」と、縮めた写真だけを受け取る「軽い画面」（★だけのものと、ベストも選べるもの）がある。写真を縮めるのは、iPhoneに出ているリモコンの画面で、
 縮めた写真を先に送る。画面が閉じていて縮められない時は、元の写真を軽い画面にも出す。
 続けて何組も撮る時は「次の組へ」で区切る。見る画面はつないだまま替わり、直前の組だけは、次に区切るまで選べる。
-組には名前を付けられる。消す前に、選んだ人の数と最後に選ばれた時刻を見たり、もうすぐ選べなくなると軽い画面に知らせたりできる。
+組には名前を付けられる。先に登録しておくと、その組になった時に自動で付く。消す前に、選んだ人の数と最後に選ばれた時刻を見たり、もうすぐ選べなくなると軽い画面に知らせたりできる。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
 
@@ -35,6 +35,7 @@ SMALL_SECONDS = 8           # 縮めた写真ができるのを待つ長さ
 PAGE_SECONDS = 3            # リモコンの画面からこれだけ何も来なければ、閉じているとみなす
 RETRY_SECONDS = (1, 2, 4, 8, 15)
 QUEUE_BYTES = 100 * 1024 * 1024     # 電波の弱い間、まだ送れていない写真を覚えておく大きさ。あふれたら古い写真からあきらめる
+COMING_MAX = 10             # 名前を先に登録できるのは、何組目までか
 RESUME_SECONDS = 3600       # 送っている途中で落ちても、この間に起動し直せば続きから送る
 
 
@@ -95,6 +96,7 @@ class FarSender:
         self.told_set = 0       # 置き場に知らせた組
         self.began = int(self.state.get("began") or 0)      # この撮影を始めた時刻（ミリ秒）。組の名前を、前の撮影の分と混ぜないため
         self.titles = {int(number): str(name) for number, name in (self.state.get("titles") or {}).items()}     # 何組目か → 名前
+        self.coming = {int(number): str(name) for number, name in (self.state.get("coming") or {}).items()}     # 先に登録した名前。何組目か → 名前（終えても残す）
         self.closing = str(self.state.get("closing") or "")     # もうすぐ選べなくなると知らせている組（"old" 前の組、"all" 全部）
         self.picks = {}         # 人の見分け → {何組目か: (★の数, ベストの数, 最後に選んだ時刻か None)}
         self.only = bool(self.state.get("only"))    # 縮めた写真だけを送るか（モニター用を使わない）
@@ -113,7 +115,7 @@ class FarSender:
     def save(self):
         self.saved_at = time.monotonic()
         STATE_FILE.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on, "only": self.only, "set": self.set, "set_at": self.set_at,
-                                          "began": self.began, "titles": self.titles, "closing": self.closing,
+                                          "began": self.began, "titles": self.titles, "coming": self.coming, "closing": self.closing,
                                           "ending": self.ending, "old": self.old, "seen": time.time()}), "utf-8")
 
     # ---- ブラウザから ----
@@ -126,6 +128,7 @@ class FarSender:
             self.stars_rev, self.drop_stars, self.own_open = "", False, False
             self.queue, self.set, self.set_at, self.told_set, self.plain, self.big = {}, 1, 0, 0, 0, None
             self.began, self.titles, self.closing, self.picks = int(time.time() * 1000), {}, "", {}
+            self.name_from_coming()
             self.on = True
             self.save()
         self.wake.set()
@@ -139,8 +142,23 @@ class FarSender:
             self.waiting()
             self.set, self.set_at, self.sent = self.set + 1, int(time.time() * 1000), 0
             self.closing = ""
+            self.name_from_coming()
             self.save()
         self.wake.set()
+        return True
+
+    def name_from_coming(self):
+        """始まった組に、先に登録した名前を付ける。"""
+        if self.coming.get(self.set):
+            self.titles[self.set] = self.coming[self.set]
+
+    def book(self, group: int, name: str) -> bool:
+        """これからの組の名前を、先に登録する。空なら、登録をなくす。始まった組の名前は title で直す。"""
+        with self.lock:
+            if not (self.set if self.on else 0) < group <= COMING_MAX:
+                return False
+            self.coming[group] = " ".join(name.split())[:20]
+            self.save()
         return True
 
     def title(self, group: int, name: str) -> bool:
@@ -284,6 +302,7 @@ class FarSender:
                 "bestAddress": best if self.on else "", "bestCode": qr_path(best) if self.on else "",
                 "big": self.big if self.on else None,
                 "title": self.titles.get(self.set, ""), "oldTitle": self.titles.get(self.set - 1, ""), "closing": self.closing,
+                "coming": [self.coming.get(group, "") for group in range(1, COMING_MAX + 1)],
                 "picks": self.picked(self.set), "oldPicks": self.picked(self.set - 1) if self.set > 1 else None,
                 "ownAddress": own if self.on else "", "ownCode": qr_path(own) if self.on else "",
                 "limit": self.viewers[1] if self.viewers else None}
