@@ -49,6 +49,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  23. 「白とび」を押すと、写真の白く飛んだ所を赤いしま模様で示す（/view だけ。端末ごとに覚える。写真そのものは変えない）
  24. ★を付けた写真は、リモコンを止めても残す（新しい100枚まで。次に起動したときも見返せる）
  25. いつもは使わないボタン（遠くへ送る・自動停止・テスト・反転・映像の向き）は「その他」にまとめる
+ 26. カメラがつながるまで /wait-camera は返事を待つ（このiPhoneだけ）。ショートカットが、つながった時にa-Shellへ戻るために使う
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -122,6 +123,7 @@ MAX_SMALL = 1024 * 1024     # 軽い画面のために縮めた写真の上限
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
+WAIT_CAMERA_SECONDS = 50    # ショートカットが返事を待ちきれる長さ（60秒ほど）より短くする
 HOTSPOT_LINK = "shortcuts://run-shortcut?name=" + quote("テザリング")       # iPhoneで作っておくショートカットの名前
 # 映像1コマごとに付く情報の、カメラの向きの場所と、値ごとの映像を時計回りに回す角度
 # （Z5IIで確かめた。0は横、1は縦でボタンが上、2は縦でボタンが下）
@@ -1549,7 +1551,7 @@ PAGE = """<!DOCTYPE html>
   #shutter { position:fixed; inset:0; width:100%; height:100%; z-index:2; pointer-events:none; }
   [hidden] { display:none !important; }
   #status { position:fixed; z-index:4; left:50%; top:calc(16px + env(safe-area-inset-top));
-    transform:translateX(-50%); max-width:90%; padding:8px 18px; border-radius:20px;
+    transform:translateX(-50%); width:max-content; max-width:90%; padding:8px 18px; border-radius:20px;
     background:rgba(0,0,0,.7); border:1px solid rgba(255,255,255,.25); text-align:center; }
   /* カメラとの接続が切れたとき（off）。止まった古い映像を、今の映像と見間違えないように暗くする。ask: つなぎ直しの案内を出している */
   .off #live { opacity:.18; }
@@ -1569,6 +1571,7 @@ PAGE = """<!DOCTYPE html>
   #againEnd { background:none; color:#b9c0c9; }
   #askNow { position:fixed; z-index:5; left:50%; top:62%; transform:translateX(-50%); min-height:52px; padding:0 22px; border:0; border-radius:26px;
     background:#ffe11a; color:#201c00; font-weight:700; white-space:nowrap; }
+  .seek:not(.showing) #tools, .seek #photosBtn { visibility:hidden; }      /* つながるまで使えないボタン。文字とも重なる */
   .showing:not(.only) #askNow, .comparing #askNow { display:none; }
   #again i { font-style:normal; white-space:nowrap; }
   button { padding:0; color:inherit; font:inherit; cursor:pointer; }
@@ -1649,6 +1652,11 @@ PAGE = """<!DOCTYPE html>
   #farOld { margin-top:16px; padding-top:4px; border-top:1px solid #3a3a3c; }
   #far #farSets button { font-size:14px; }
   #farSets button.on { background:#ffe11a; color:#201c00; }
+  #farWhy { padding:10px 12px; border-radius:12px; background:#ffe11a; color:#201c00; font-weight:600; }
+  #farTabs { display:flex; gap:4px; margin:16px 0 12px; border-bottom:1px solid #3a3a3c; }
+  #far #farTabs button { flex:1; margin:0; border-radius:0; background:none; color:#b9c0c9; }
+  #far #farTabs button.on { color:#fff; box-shadow:inset 0 -3px #fff; }
+  #far #farTurn { margin-top:4px; }
   #farOnly.on { background:#ffe11a !important; color:#201c00; }
   #farKind button.on { background:#ffe11a; color:#201c00; }
   #farHint { margin-top:10px !important; }
@@ -1847,14 +1855,17 @@ PAGE = """<!DOCTYPE html>
 <dialog id="save" aria-labelledby="saveTitle"><h2 id="saveTitle">★の写真を保存・共有</h2><p id="saveNote" role="status"></p>
 <div id="saveGrid"></div><button id="saveAll"></button><button id="saveGo"></button><button id="saveEnd">閉じる</button></dialog>
 <dialog id="far" aria-labelledby="farTitle"><h2 id="farTitle">遠くへ送る</h2><p id="farNote" role="status"></p>
+<p id="farWhy" role="alert" hidden></p>
 <p id="farCount" hidden><b></b> 画面がつながっています<small></small></p>
-<div id="farOn"><div id="farKind"><button id="farLight">軽い画面（★だけ）</button><button id="farBest">軽い画面（ベストも）</button><button id="farGive">モニター用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
-<button id="farCopy">アドレスをコピー</button>
-<div id="farSets" hidden><label for="farTitle1">今の組の名前（見る人の画面にも出ます）</label><input id="farTitle1" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks1"></p>
+<div id="farOn"><button id="farTurn">次の組へ</button>
+<div id="farTabs"><button id="farTabShow">見せる</button><button id="farTabSet">組</button><button id="farTabStop">終わり</button></div>
+<div id="farPartShow"><div id="farKind"><button id="farLight">軽い画面（★だけ）</button><button id="farBest">軽い画面（ベストも）</button><button id="farGive">モニター用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
+<button id="farCopy">アドレスをコピー</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button></div>
+<div id="farPartSet"><div id="farSets" hidden><label for="farTitle1">今の組の名前（見る人の画面にも出ます）</label><input id="farTitle1" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks1"></p>
 <div id="farOld"><label for="farTitle0">前の組の名前</label><input id="farTitle0" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks0"></p>
 <button id="farSoonOld" aria-pressed="false">前の組はもうすぐ締め切ると知らせる</button><p>「軽い画面（ベストも）」に出ます。★だけの画面では、前の組を選べないので出ません。</p></div>
-<button id="farSoonAll" aria-pressed="false">全部もうすぐ締め切ると知らせる</button><p>「軽い画面」の両方に出ます。モニター用と確認用には出ません。</p></div>
-<button id="farTurn">次の組へ</button><button id="farOnly" aria-pressed="false">モニター用を使わない</button><button id="farStop">終える（ネットの写真を消す）</button></div>
+<button id="farSoonAll" aria-pressed="false">全部もうすぐ締め切ると知らせる</button><p>「軽い画面」の両方に出ます。モニター用と確認用には出ません。</p></div></div>
+<div id="farPartStop"><p>今日の撮影が全部終わったら押します。見ている人の画面からも写真が消えます。</p><button id="farStop">終える（ネットの写真を消す）</button></div></div>
 <div id="farOff"><button id="farGo">送り始める</button><button id="farNew">人に渡すアドレスを新しくする</button><button id="farNewAll">確認用のアドレスも新しくする</button></div>
 <button id="farEnd">閉じる</button></dialog>
 <dialog id="test" aria-labelledby="testTitle"><h2 id="testTitle"></h2>
@@ -1883,6 +1894,7 @@ document.body.classList.toggle('watch', location.pathname === '/watch');    // �
 if (location.pathname === '/watch') $('tools').prepend($('mirrorBtn'), $('turnBtn'), $('flipBtn'));     // 見る人の画面はボタンが少ないので、しまわずに出す
 const PHOTO_SECONDS = 4;            // 撮った写真を自動で見せる長さ
 let state = null, frameId = 0, photoId = null, noticeId = null;
+let farWhy = '';
 let notice = '', noticeUntil = 0, hideTimer = 0, sending = false;
 let look = 'iris';                  // この端末で選んだ、残り10秒からの動き
 try { if (localStorage.getItem('remoteLook') === 'edge') look = 'edge'; } catch {}
@@ -1890,6 +1902,11 @@ let shots = 1, gap = 2, delay = 0, countEnd = 0;        // countEnd: 撮る時�
 
 function draw() {
   const lost = !state;
+  const why = !lost && state.far && location.pathname !== '/watch' && state.far.why || '';
+  if (!lost && why !== farWhy) {         // 送れない理由は、変わった時に1回だけ知らせる
+    farWhy = why;
+    if (why) { notice = why; noticeUntil = Date.now() + 8000; setTimeout(draw, 8100); }
+  }
   let text = lost ? 'iPhoneとの接続が切れています' : state.message;
   if (!lost && Date.now() < noticeUntil) text = notice;
   if (!lost && state.shooting) text = '撮影中';
@@ -1932,6 +1949,7 @@ function draw() {
   if (!lost && state.far) {
     press('farBtn', state.far.on);
     $('farBtn').textContent = state.far.ending ? '遠くの写真を消去中' : state.far.bad ? '遠くへ送れません' + (state.far.waiting ? '（' + state.far.waiting + '枚）' : '')
+      : why ? '写真が大きすぎます'
       : state.far.on ? '遠くへ送信中' + (state.far.viewers == null ? '' : '　' + state.far.viewers + '画面' + (state.far.own ? '＋確認用' : '')) : '遠くへ送る';
   }
   if (!lost) {
@@ -1971,6 +1989,7 @@ function drawAgain(lost) {
   const off = !lost && !state.connected && !state.message.includes('断られました')
     && (askNow || state.message.includes('見つかりません') || (wasOn && Date.now() - offAt > 3000));
   document.body.classList.toggle('off', off);
+  document.body.classList.toggle('seek', !lost && !state.connected && (!wasOn || off));
   const mine = onPhone && location.pathname !== '/watch', ask = off && mine && !againClosed;
   document.body.classList.toggle('ask', ask);
   $('askNow').hidden = lost || !mine || ask || state.connected || !/探しています|見つかりません/.test(state.message);
@@ -3538,6 +3557,8 @@ function drawFar(info) {
   $('farOff').hidden = on;
   $('farGo').disabled = $('farNew').disabled = $('farNewAll').disabled = busy;
   $('farNote').textContent = info.note || '撮った写真をネットの置き場へ送り、離れた場所の画面に出します。アドレスを知っている人は、だれでも見られます。写真は「終える」を2回押すか、24時間たつと消えます。';
+  $('farWhy').textContent = info.why || '';
+  $('farWhy').hidden = !info.why;
   const count = $('farCount');
   count.hidden = !on || info.bad || info.viewers == null;
   count.querySelector('b').textContent = info.viewers;
@@ -3558,7 +3579,7 @@ function drawFar(info) {
   $('farTurn').hidden = !info.set;          // 前の版の far_send.py には、組がない
   if (on && info.set && !info.bad) $('farNote').textContent = info.set + '組目' + (info.title ? '「' + info.title + '」' : '') + '　' + info.note;
   $('farSets').hidden = info.title == null;         // 前の版の far_send.py には、組の名前がない
-  $('farNewAll').hidden = info.title == null;
+  $('farNewAll').hidden = $('farTabSet').hidden = info.title == null;
   if (info.title == null) return;
   $('farOld').hidden = info.set < 2;
   for (const [back, title, picks] of [[1, info.title, info.picks], [0, info.oldTitle, info.oldPicks]]) {
@@ -3572,6 +3593,14 @@ function drawFar(info) {
   $('farSoonOld').textContent = info.closing === 'old' ? '前の組の締め切りを知らせています' : '前の組はもうすぐ締め切ると知らせる';
   $('farSoonAll').textContent = info.closing === 'all' ? '締め切りを知らせています' : '全部もうすぐ締め切ると知らせる';
 }
+// 送っている間の中身は、3つに分けて1つだけ出す
+function showFarPart(part) {
+  for (const name of ['Show', 'Set', 'Stop']) {
+    $('farPart' + name).hidden = name !== part;
+    press('farTab' + name, name === part);
+  }
+}
+for (const name of ['Show', 'Set', 'Stop']) $('farTab' + name).onclick = () => showFarPart(name);
 function picksText(picks) {
   if (!picks || !picks.best && !picks.star) return '選んだ人はまだいません';
   const min = picks.ago == null ? null : Math.floor(picks.ago / 60);
@@ -3624,6 +3653,7 @@ $('farBtn').onclick = () => {
   $('farNewAll').textContent = '確認用のアドレスも新しくする';
   resetTurn();
   resetStop();
+  showFarPart('Show');
   $('farOn').hidden = $('farOff').hidden = $('farCount').hidden = true;
   $('farNote').textContent = '';
   $('far').showModal();
@@ -3797,6 +3827,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send(stars.text().encode(), "text/plain; charset=utf-8")
         elif url.path == "/api/far" and far:
             self._send(json.dumps(far.info()).encode(), "application/json")
+        elif url.path == "/wait-camera" and self.client_address[0] == "127.0.0.1":
+            # つながらなければ返事をせずに切る。ショートカットはそこで止まり、a-Shellへは戻らない
+            end = time.monotonic() + WAIT_CAMERA_SECONDS
+            while not shared.connected and time.monotonic() < end and not stop.wait(0.3):
+                pass
+            if shared.connected:
+                self._send(b"connected", "text/plain")
+            else:
+                self.close_connection = True
         elif url.path in ("/stop", "/stop-old"):
             # photo_receiver.py と同じ約束。止められるのは動いている機器自身だけで、
             # /stop-old は、起動したばかりなら止めない
