@@ -62,7 +62,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 #reportMode,#copyReport{width:100%;margin-top:8px}
 #copyStatus{color:#a7ffe8}
 </style>
-<main><header><div><strong><i>≋</i>Luma 4.7</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
+<main><header><div><strong><i>≋</i>Luma 4.8</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
 <input hidden id="file" multiple type="file" accept="image/jpeg,image/png,image/webp">
 <div id="batch" hidden>
 <div class="brow"><strong>一括補正</strong><span id="stats"></span><button id="jump">編集画面へ ↓</button><button id="fold">一覧を閉じる</button></div>
@@ -130,7 +130,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 <button id="copyReport" disabled>設定と結果をコピー</button>
 <small id="copyStatus" role="status"></small>
 <button id="bundle" class="primary" disabled>検証用ZIPを保存 ↓</button>
-<small>現在の補正画像・設定一覧・段階別CSV・位相と色差の領域別CSV・暗部CSV・境界CSV・残留縞マップ・処理時間・補正前後の比較用PNGを保存します。原画の一部を含みます（検出枠、未指定なら補正枠の中央から最大2048 × 2048 px）。</small>
+<small>現在の補正画像・設定一覧・段階別CSV・位相と色差の領域別CSV・暗部CSV・境界CSV・悪化領域の修復記録とマップ・残留縞マップ・処理時間・補正前後の比較用PNGを保存します。原画の一部を含みます（検出枠、未指定なら補正枠の中央から最大2048 × 2048 px）。</small>
 <small id="bundleStatus" role="status"></small></div></fieldset></aside></section>
 <footer>すべての処理はこの端末内で完結します。写真は外部に送信されません。</footer></main>
 <script>
@@ -1181,10 +1181,10 @@ function darkConsensus(parts,p){
 }
 // One weighted fit for all frequencies and both images. The same source
 // mask and coordinate basis are used for all six channel profiles.
-function tileFit(data,box,periods,dark,mask,mw,mh){
+function tileFit(data,box,periods,dark,mask,mw,mh,limit=13,opponent=false){
  const [l,t,r,b]=box,v=vertical,n=v?r-l:b-t,m=v?b-t:r-l;
  if(!periods.length||m<4||n<3*Math.max(...periods))return null;
- const count=Math.min(13,m),src=pixels.data,D=3+2*periods.length;
+ const count=Math.min(limit,m),src=pixels.data,D=3+2*periods.length;
  const A=Array.from({length:D},()=>new Float64Array(D+6));
  const basis=new Float64Array(D),samples=Array.from({length:6},()=>new Float64Array(count)),vals=new Float64Array(6);
  let valid=0;
@@ -1196,7 +1196,13 @@ function tileFit(data,box,periods,dark,mask,mw,mh){
    if(Y<4||Y>(dark?86:239)||src[k+3]<245)continue;
    if(mask&&mask[4*(Math.floor(y*mh/h)*mw+Math.floor(x*mw/w))+3])continue;
    if(edgeGain(src,k,x,y)<.68)continue;
-   for(let c=0;c<3;c++){samples[c][used]=src[k+c];samples[c+3][used]=data[k+c]}
+   if(opponent){
+    // Median of the difference: equal RGB shifts cannot affect the
+    // measured chroma even when the order of samples changes.
+    samples[0][used]=Y;samples[1][used]=src[k]-src[k+1];samples[2][used]=src[k+2]-src[k+1];
+    samples[3][used]=(data[k]+2*data[k+1]+data[k+2])/4;
+    samples[4][used]=data[k]-data[k+1];samples[5][used]=data[k+2]-data[k+1]
+   }else for(let c=0;c<3;c++){samples[c][used]=src[k+c];samples[c+3][used]=data[k+c]}
    used++
   }
   if(used<Math.min(count,4))continue;
@@ -1553,7 +1559,186 @@ async function local47(data,area,periods,mask,mw,mh,checkpoint,finish=false){
  diagnostics.local=[diagnostics.local,(finish?'仕上げ':'通常')+' 局所FFT ｜ '+[...counts].map(([p,c])=>p+' px '+c+'領域').join(' / ')+' ｜ 増加後の再補正 '+grown+'件 ｜ 50%重複・Hann合成 ｜ FFT再利用 '+stats.hits+'・微弱省略 '+stats.quiet+(rgbMode?' ｜ RGB色差保護 R−G '+stats[0]+' / B−G '+stats[1]+'件（悪化成分 '+stats.rollback+'件）':'')].filter(Boolean).join(' ｜ ');
 }
 
-async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
+// Validate the edits at fixed original sensor coordinates. Work in Y, R-G,
+// B-G so a rollback does not undo unrelated RGB or frequency improvements.
+const channels48=['輝度','R-G','B-G'];
+const dot48=(a,b)=>a[0]*b[0]+a[1]*b[1];
+const aligned48=(a,b)=>dot48(a,b)>.82*amp44(a)*amp44(b);
+function fit48(data,box,periods,mask,mw,mh){
+ const fits=tileFit(data,box,periods,false,mask,mw,mh,7,true);
+ if(!fits)return null;
+ return fits.map(({p,xy})=>{
+  const src=xy.slice(0,3),dst=xy.slice(3);
+  return [0,1,2].map(k=>({p,src:src[k],out:dst[k],delta:minus44(src[k],dst[k])}))
+ })
+}
+
+// Only bridge a gap if BOTH neighbours have removed the same band and
+// the source inside the gap agrees. Interpolate signed coefficients.
+function bridge48(rows,j,f,c){
+ const here=rows[j].fit[f][c],a=amp44(here.src);
+ if(a<.55||amp44(here.out)<.52*a||!aligned48(here.src,here.out))return;
+ function find(dir){
+  for(let k=1;k<=4;k++){
+   const item=rows[j+k*dir]?.fit?.[f]?.[c];
+   if(!item||!aligned48(item.src,here.src))break;
+   const b=amp44(item.src);
+   if(b<.35*a||b>2.8*a)break;
+   if(amp44(item.out)<.62*b&&aligned48(item.delta,here.src))return {k,d:item.delta}
+  }
+ }
+ const l=find(-1),r=find(1);
+ if(!l||!r||!aligned48(l.d,r.d))return;
+ const goal=l.d.map((x,i)=>(r.k*x+l.k*r.d[i])/(l.k+r.k));
+ const scale=Math.min(1,.85*a/amp44(goal));
+ const d=minus44(goal.map(x=>x*scale),here.delta);
+ if(amp44(minus44(here.out,d))<amp44(here.out)*.68)return d
+}
+
+async function repair48(data,grid,mask,mw,mh,checkpoint){
+ const {area:[L,T,R,B],cuts,tests,finish}=grid,v=vertical,src=pixels.data;
+ const bands=plan.list.filter(b=>b.on&&b.level).map(b=>b.p);
+ for(const p of [...tests,...(diagnostics.extra||[]),...(diagnostics.rescued||[])])
+  if(!bands.some(q=>Math.abs(q/p-1)<.05)&&!plan.list.some(b=>Math.abs(b.p/p-1)<.05&&(!b.on||!b.level)))bands.push(p);
+ const m=v?B-T:R-L,count=Math.min(224,Math.max(1,Math.round(m/28)));
+ const stats={finish,events:[],max:new Map(),accepted:0,rejected:0,skipped:0};
+ const low=$('lowLight').checked,words=new Uint32Array(data.buffer),original=new Uint32Array(src.buffer);
+ const groups=[],start=performance.now();
+ for(let i=1;i<cuts.length;i++){
+  const u=cuts[i-1],z=cuts[i],len=z-u;
+  const periods=bands.filter(p=>len>=4*p&&p>=4);
+  if(!periods.length)continue;
+  const rows=[];
+  for(let j=0;j<=count;j++){
+   if(!(j%8))await checkpoint();
+   const lo=Math.max(0,Math.round(m*(j-.5)/count)),hi=Math.min(m,Math.round(m*(j+.5)/count));
+   const box=v?[L+u,T+lo,L+z,T+hi]:[L+lo,T+u,L+hi,T+z];
+   let changed=false;
+   for(let y=box[1];y<box[3]&&!changed;y++){
+    for(let k=w*y+box[0],end=w*y+box[2];k<end;k++)if(words[k]!==original[k]){changed=true;break}
+   }
+   const fit=changed?fit48(data,box,periods,mask,mw,mh):null;
+   if(!fit)stats.skipped++;
+   rows.push({box,fit,lo,hi})
+  }
+  groups.push({rows,periods,u,len})
+ }
+ const measured=performance.now();
+ const stage=finish?'仕上げ':'通常';
+ const basis=new Map();
+ for(const {rows,periods,u,len} of groups){
+  const backup=new Uint32Array(len*Math.ceil(m/count));
+  for(let j=0;j<rows.length;j++){
+   const {fit,box}=rows[j];
+   if(!fit)continue;
+   const candidates=[],events=[];
+   for(let f=0;f<fit.length;f++)for(let c=0;c<3;c++){
+    const {src:s,out:o,p,delta}=fit[f][c];
+    const before=amp44(s),now=amp44(o),increase=now-before;
+    const key=p+'px '+channels48[c];
+    stats.max.set(key,Math.max(stats.max.get(key)||0,increase));
+    const grown=increase>(c===2 ? .065 : .09)+.025*before;
+    if(c&&rgb.selectedIndex===0)continue;
+    const bridge=c===0?bridge48(rows,j,f,c):null;
+    if(!grown&&!bridge)continue;
+    const event={box,p,c,before,now,after:now,kind:bridge?'隣接補間':'増加抑制',status:'見送り',
+     phase:before<.05||now<.05?'':Math.atan2(s[0]*o[1]-s[1]*o[0],dot48(s,o))*180/Math.PI};
+    stats.events.push(event);events.push({event,f,c});
+    // A local increase alone is not evidence for removing scene texture.
+    // Limit rollback to the periodic change introduced by the app.
+    const d=bridge||delta.map(x=>-x);
+    if(amp44(d)<.085||dot48(d,o)<=0)continue;
+    const scale=Math.min(bridge?1:.95,(c?3:5)/amp44(d),dot48(o,d)/dot48(d,d));
+    candidates.push({event,f,c,d:d.map(x=>x*scale),bridge:!!bridge})
+   }
+   rows[j].events=events;rows[j].candidates=candidates
+  }
+  for(let j=0;j<rows.length;j++){
+   if(!(j%3))await checkpoint();
+   const {fit,box,lo,hi,candidates}=rows[j];
+   if(!candidates?.length)continue;
+   let current=fit;
+   // Measure one candidate at a time. Rejected trials restore exact bytes.
+   for(const candidate of candidates){
+    await checkpoint();
+    const {event,f,c,d,bridge}=candidate;
+    if(amp44(current[f][c].out)<event.before+.02&&!bridge)continue;
+    const key=[event.p,len,u].join('/');
+    if(!basis.has(key)){
+     const pair=trig(event.p,len),a=2*Math.PI*((v?L:T)+u)/event.p;
+     basis.set(key,[...pair,Math.cos(a),Math.sin(a)])
+    }
+    const [cos,sin,ca,sa]=basis.get(key);
+    function project(a){
+     const x0=a[0]*ca+a[1]*sa,x1=a[1]*ca-a[0]*sa;
+     const wave=new Float32Array(len);
+     for(let k=0;k<len;k++)wave[k]=(x0*cos[k]+x1*sin[k])*Math.min(1,(k+.5)/24,(len-k-.5)/24);
+     return wave
+    }
+    const wave=project(d);
+    const adjacent=[j-1,j+1].map(index=>{
+     const peer=rows[index]?.candidates?.find(z=>z.c===c&&z.f===f&&z.event.status!=='却下');
+     return peer&&aligned48(d,peer.d)?project(peer.d):null
+    });
+    const stride=v?1:w,base=(v?(T+lo)*w+L+u:(T+u)*w+L+lo);
+    const lineStride=v?w:1;
+    // Retry a smaller step only when a strong candidate fails validation.
+    for(const strength of (amp44(d)>.35?[1,.5]:[1])){
+     for(let line=0;line<hi-lo;line++){
+      const offset=(line+.5)/(hi-lo)-.5,peer=adjacent[+(offset>0)];
+      const blend=peer ? .5-.5*Math.cos(Math.PI*offset):0;
+      const t=Math.min(1,(Math.min(line+.5,hi-lo-line-.5))/5);
+      const fade=peer?1:.5-.5*Math.cos(Math.PI*t);
+      for(let k=0,idx=base+line*lineStride;k<len;k++,idx+=stride){
+       backup[line*len+k]=words[idx];
+       const q=4*idx,x=L+(v?u+k:lo+line),y=T+(v?lo+line:u+k);
+       if(src[q+3]<245||(mask&&mask[4*(Math.floor(y*mh/h)*mw+Math.floor(x*mw/w))+3]))continue;
+       if(!bridge&&words[idx]===original[idx])continue;
+       const peak=Math.max(src[q],src[q+1],src[q+2]);
+       if(peak<4||peak>=248)continue;
+       let amount=strength*(peer?wave[k]*(1-blend)+peer[k]*blend:wave[k])*fade*edgeGain(src,q,x,y)*Math.min(1,(250-peak)/28,shadowWeight(peak,low));
+       if(c){
+        const channel=q+(c===2?2:0);
+        const edit=(data[channel]-src[channel])-(data[q+1]-src[q+1]);
+        if(edit*amount<=0)continue;
+        amount=clamp(amount,Math.abs(edit))
+       }
+       let seed=Math.imul(idx+Math.imul(f*3+c,0x9e3779b1),0x85ebca6b);
+       seed=Math.imul(seed^(seed>>>13),0xc2b2ae35);
+       const value=Math.floor(amount+(seed&65535)/65536);
+       if(!value)continue;
+       const shift=c?Math.floor(value/4+(seed>>>16)/65536):-value;
+       const r=data[q]+shift-(c===1?value:0),g=data[q+1]+shift,b=data[q+2]+shift-(c===2?value:0);
+       if(Math.min(r,g,b)<0||Math.max(r,g,b)>255)continue;
+       data[q]=r;data[q+1]=g;data[q+2]=b
+      }
+     }
+     const trial=fit48(data,box,periods,mask,mw,mh);
+     const useful=trial&&amp44(trial[f][c].out)<amp44(current[f][c].out)-.025;
+     const safe=useful&&trial.every((row,i)=>row.every((z,k)=>
+       amp44(z.out)<=Math.min(amp44(current[i][k].out),amp44(fit[i][k].out))+.045));
+     if(safe){current=trial;event.status='採用';event.strength=strength;stats.accepted++;break}
+     else{
+      for(let line=0;line<hi-lo;line++)for(let k=0,idx=base+line*lineStride;k<len;k++,idx+=stride)
+       words[idx]=backup[line*len+k];
+     }
+    }
+    if(!event.strength){event.status='却下';stats.rejected++}
+   }
+   for(const {event,f,c} of rows[j].events){
+    event.after=amp44(current[f][c].out);
+    const {src:s,out:o}=current[f][c];
+    event.finalPhase=event.before<.05||event.after<.05?'':Math.atan2(s[0]*o[1]-s[1]*o[0],dot48(s,o))*180/Math.PI
+   }
+  }
+ }
+ stats.timing=[measured-start,performance.now()-measured];
+ stats.note=stage+' 自動修復 ｜ 採用 '+stats.accepted+' / 却下 '+stats.rejected+' / 見送り '+(stats.events.length-stats.accepted-stats.rejected)+' ｜ 不変・測定外 '+stats.skipped+'領域';
+ stats.summary=stats.note+'\n修復前の最大増加（階調） '+[...stats.max].map(([k,a])=>k+' '+a.toFixed(3)).join(' / ');
+ (diagnostics.repairs??=[]).push(stats)
+}
+
+async function refine(d,mask,mw,mh,fade,checkpoint,extra=false,tick=()=>{}){
  const [L,T,R,B]=extra?targetBounds():bounds(),v=vertical,n=v?R-L:B-T,m=v?B-T:R-L;
  const darkLevel=+$('dark').value/100;
  const adaptive=$('adaptive').checked,phase=$('phase').checked;
@@ -1928,6 +2113,8 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
   for(let t=0;t<k;t++)sampleLines.push(lo+Math.floor((t+.5)*span/k))
  }
  const accepted=[],data=d.data,mono=channels.length===1;
+ const indices=new Int32Array(n);
+ tick(label+'・参照と初期測定');
  const backup=enabled&&current.energy?new Uint32Array(sampleLines.length*n):null;
  const sampleBytes=backup?new Uint8Array(backup.buffer):null;
  const words=new Uint32Array(data.buffer);
@@ -1944,7 +2131,7 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
   const heatmap=final?heat.getContext('2d'):null;
   const image=final?heatmap.createImageData(mw,mh):null;
   const layers=final?accepted:[current.rows],limit=final?m:sampleLines.length;
-  let changed=false,last=-1,indices=new Int32Array(n),used=0,pairs;
+  let changed=false,last=-1,used=0,pairs;
   // Replay only passes with a nonzero contribution at this coordinate.
   const passMask=final?new Uint16Array(n):null;
   for(let line=0;line<limit;line++){
@@ -2111,6 +2298,7 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
  }).join(' / ');
  diagnostics[extra?'finish':'regular']=(extra?'仕上げ':'通常追加')+' 各回の振幅低減率 ｜ '+(history.join(' / ')||'なし');
  if(extra&&!passes){report.textContent='仕上げ 0回 ｜ '+reason+'。通常補正を維持しました。';return}
+ tick(label+'・試行と周期別判定');
  await applyRows(true);
  if(extra){
   report.textContent=(discovered?'再解析候補 '+discovered+' px ｜ ':'')+'仕上げ '+passes+'回 ｜ '+reason+' ｜ 対象内の周期成分が仕上げ前から '+(100*(1-Math.sqrt(current.energy/initialEnergy))).toFixed(1)+'% 減（推定）';
@@ -2134,7 +2322,7 @@ function verification(){
   brushLog.set(key,(brushLog.get(key)||0)+1)
  }
  return [
- 'Luma 4.7 ｜ 検証用',
+ 'Luma 4.8 ｜ 検証用',
  '画像 '+nameBase.replace(/[\r\n]/g,' ')+'_luma.'+($('format').selectedIndex?'jpg':'png'),
  '解像度 '+w+' × '+h+' px ｜ '+selected($('format')),
  '範囲（左上 x, y, 幅, 高さ / px）',
@@ -2153,7 +2341,7 @@ function verification(){
  ...Array.from(brushLog,([key,count])=>key+' × '+count),
  '解析結果（書き出し前の推定値）',
  $('measure').textContent,finishResult,$('result').textContent,
- automatic?'実測波形 ｜ '+plan.why:'',diagnostics.colour,diagnostics.protect,diagnostics.local,diagnostics.checks,diagnostics.normalTrack,diagnostics.finishTrack,diagnostics.regularBands,diagnostics.finishBands,diagnostics.regular,diagnostics.finish,diagnostics.channels,diagnostics.time
+ automatic?'実測波形 ｜ '+plan.why:'',diagnostics.colour,diagnostics.protect,diagnostics.local,...(diagnostics.repairs||[]).map(r=>r.summary),diagnostics.checks,diagnostics.normalTrack,diagnostics.finishTrack,diagnostics.regularBands,diagnostics.finishBands,diagnostics.regular,diagnostics.finish,diagnostics.channels,diagnostics.time
  ].filter(Boolean).join('\n')
 }
 function refreshReport(){
@@ -2207,7 +2395,7 @@ function draw(fast=false){
  const times=fast===true?(diagnostics.times||[]).filter(z=>z[0]!=='仕上げ'):[];
  let stamp=started;
  const tick=name=>{const now=performance.now();times.push([fast===true?'仕上げ':'通常',name,(now-stamp).toFixed(1)]);stamp=now};
- diagnostics=fast===true?{grids:diagnostics.grids?.filter(g=>!g.finish),local:diagnostics.local,rescued:diagnostics.rescued,protect:diagnostics.protect,stages:diagnostics.stages?.filter(s=>!['出力','仕上げ後'].includes(s.name))||[],normalTrack:diagnostics.normalTrack,regularBands:diagnostics.regularBands,regular:diagnostics.regular,colour:diagnostics.colour}:{stages:[]};
+ diagnostics=fast===true?{repairs:diagnostics.repairs?.filter(r=>!r.finish),grids:diagnostics.grids?.filter(g=>!g.finish),local:diagnostics.local,rescued:diagnostics.rescued,protect:diagnostics.protect,stages:diagnostics.stages?.filter(s=>!['出力','仕上げ後'].includes(s.name))||[],normalTrack:diagnostics.normalTrack,regularBands:diagnostics.regularBands,regular:diagnostics.regular,colour:diagnostics.colour}:{stages:[]};
  diagnostics.times=times;
  if(fast!==true&&fftTime){times.push(['通常','直近のFFT検出',fftTime.toFixed(1)])}
  fineGuard=$('guard').checked;
@@ -2239,6 +2427,16 @@ function draw(fast=false){
  const strength=single?(bands[0].on?bands[0].level/100:0):1,shadow=+$('dark').value/100;
  const mw=paint.width,mh=paint.height,mask=strokes.length?pc.getImageData(0,0,mw,mh).data:null;
  tick('画像準備・方式選択');
+ async function checkRepairs(finish){
+  const grid=diagnostics.grids?.at(-1);
+  if(!grid||grid.finish!==finish)return;
+  $('progressText').textContent='周期ごとに補正結果を検証中…';
+  await repair48(b,grid,mask,mw,mh,checkpoint);
+  const [measure,trial]=diagnostics.repairs.at(-1).timing;
+  const label=finish?'仕上げ':'通常';
+  times.push([label,'自動修復・領域測定',measure.toFixed(1)],[label,'自動修復・候補の再測定と反映',trial.toFixed(1)]);
+  stamp=performance.now()
+ }
  const view=$('show').checked?oc.createImageData(mw,mh):null;
  let changed=0;
  const factor=-power.value/100,adaptive=auto&&$('adaptive').checked;
@@ -2296,7 +2494,7 @@ function draw(fast=false){
   await checkpoint()
  }
  tick('試験計測・プレビュー');
- await refine(d,mask,mw,mh,fade,checkpoint);tick('通常追加');
+ await refine(d,mask,mw,mh,fade,checkpoint,false,tick);tick('通常追加・反映または停止');
  if(auto)stage43('通常追加後',b);
  if(auto&&rgb.selectedIndex===2){
   diagnostics.colour=await balanceColour(b,mask,mw,mh,checkpoint);
@@ -2311,12 +2509,12 @@ function draw(fast=false){
  }
  if(auto&&$('refine').checked&&$('method').value==='auto'){
   await local47(b,bounds(),plan.list.filter(z=>z.on&&z.level).map(z=>z.p),mask,mw,mh,checkpoint);
-  tick('局所FFT・増加成分の再補正')
+  tick('局所FFT・増加成分の再補正');await checkRepairs(false)
  }
  }
  if(boosted){
-  const ok=await refine(d,mask,mw,mh,fade,checkpoint,true);
-  tick('高精度仕上げ');finishResult=$('boostInfo').textContent;
+  const ok=await refine(d,mask,mw,mh,fade,checkpoint,true,tick);
+  tick('高精度仕上げ・反映または停止');finishResult=$('boostInfo').textContent;
   if(!ok){boosted=false;restoreBoxes()}
   else $('measure').textContent=$('measure').textContent.replace(/^通常補正時 ｜ /,'').replace(/^/,'通常補正時 ｜ ')
  }
@@ -2334,7 +2532,7 @@ function draw(fast=false){
   if(boosted)tick('仕上げ後の計測・保護');
   if(boosted&&$('method').value==='auto'){
    await local47(b,targetBounds(),periods,mask,mw,mh,checkpoint,true);
-   tick('局所FFT・増加成分の再補正')
+   tick('局所FFT・増加成分の再補正');await checkRepairs(true)
   }
  }
  if(auto)for(const q of diagnostics.rescued||[])if(!diagnostics.periods.some(t=>Math.abs(t/q-1)<.05))diagnostics.periods.push(q);
@@ -2359,7 +2557,7 @@ function draw(fast=false){
   diagnostics.channels=channelReport(b,periods);
   if(sampleRect&&String(sampleRect)!==String(bounds()))diagnostics.channels+='\n'+channelReport(b,periods,sampleRect,'検出枠')
  }
- $('colourInfo').textContent=[diagnostics.colour,diagnostics.protect,diagnostics.finishTrack||diagnostics.normalTrack,diagnostics.checks].filter(Boolean).join(' ｜ ');
+ $('colourInfo').textContent=[...(diagnostics.repairs||[]).map(r=>r.note),diagnostics.colour,diagnostics.protect,diagnostics.finishTrack||diagnostics.normalTrack,diagnostics.checks].filter(Boolean).join(' ｜ ');
  changed=0;
  const sourceWords=new Uint32Array(a.buffer),outputWords=new Uint32Array(b.buffer);
  for(let t=0;t<outputWords.length;t++)changed+=+(outputWords[t]!==sourceWords[t]);
@@ -2815,6 +3013,31 @@ function detail44(fit){
  const rel=(a,b)=>amp44(a)<.05||amp44(b)<.05?'':((degrees(a)-degrees(b)+540)%360-180).toFixed(2);
  return [...xy.map(a=>amp44(a).toFixed(4)),rel(xy[0],xy[1]),rel(xy[2],xy[1]),rel(xy[2],xy[0])]
 }
+function repairReport48(){
+ const rows=[['段階','x','y','幅','高さ','周期_px','成分','原画','修復前','修復後','修復前増加量','修復前位相差_deg','修復後位相差_deg','候補','判定','適用倍率']];
+ const scale=Math.min(900/w,1240/h),map=document.createElement('canvas');
+ map.width=Math.max(600,Math.ceil(w*scale)+40);map.height=Math.ceil(h*scale)+98;
+ const g=map.getContext('2d');
+ g.fillStyle='#14151f';g.fillRect(0,0,map.width,map.height);
+ g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.8   /   自動修復の判定（通常・仕上げ）',20,30);
+ g.drawImage(dst,20,46,w*scale,h*scale);
+ const colors=['#58dfb8','#ffb546','#ff536b'],boxes=[];
+ for(const r of diagnostics.repairs||[])for(const e of r.events){
+  const [x,y,X,Y]=e.box;
+  rows.push([r.finish?'仕上げ':'通常',x,y,X-x,Y-y,e.p,channels48[e.c],
+   ...[e.before,e.now,e.after,e.now-e.before].map(x=>x.toFixed(4)),e.phase===''?'':e.phase.toFixed(2),e.finalPhase===undefined?(e.phase===''?'':e.phase.toFixed(2)):e.finalPhase===''?'':e.finalPhase.toFixed(2),e.kind,e.status,e.strength||0]);
+  boxes.push({x,y,X,Y,rank:e.after>e.before+.08?2:e.status==='採用'?0:1})
+ }
+ g.globalAlpha=.62;
+ for(const {x,y,X,Y,rank} of boxes.sort((a,b)=>a.rank-b.rank)){
+  g.fillStyle=colors[rank];g.fillRect(20+x*scale,46+y*scale,(X-x)*scale,Math.max(1,(Y-y)*scale))
+ }
+ g.globalAlpha=1;g.font='15px sans-serif';
+ ['採用','却下・見送り','修復後も原画より増加（>0.08）'].forEach((s,i)=>{
+  g.fillStyle=colors[i];g.fillText('■ '+s,20+i*140,map.height-18)
+ });
+ return {map,csv:csv44(rows)}
+}
 async function evidence44(data,id){
  const header=['種類','x','y','幅','高さ','周期_px','有効サンプル位置数','段階','R','G','B','R-G','B-G','輝度','位相_R-G_deg','位相_B-G_deg','位相_B-R_deg'];
  const boundary=[header],dark=[header],regions=[header],periods=diagnostics.periods||[widthPx()];
@@ -2823,7 +3046,7 @@ async function evidence44(data,id){
  const map=document.createElement('canvas');map.width=cw+40;map.height=ch+120;
  const g=map.getContext('2d');
  g.fillStyle='#12151e';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.7   /   残留縞の推定振幅',20,29);
+ g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.8   /   残留縞の推定振幅',20,29);
  g.drawImage(dst,20,46,cw,ch);
  const tint=z=>'hsl('+Math.round(205-193*Math.min(1,z/6))+' 92% 58%)';
  for(let i=0;i<6;i++){
@@ -2897,7 +3120,7 @@ $('bundle').onclick=async()=>{
   const ctx=crop.getContext('2d');
   const extract=canvas=>{ctx.clearRect(0,0,W,H);ctx.drawImage(canvas,x,y,W,H,0,0,W,H);return encode(crop)};
   const jpg=$('format').selectedIndex===1;
-  const text=verification()+'\nregions.csv と dark.csv は原画と同じ座標の中央値から、背景の二次曲線と各周期を同時推定。暗部は原画の輝度4〜86、強い輪郭を除外。振幅は階調。位相は cos(2πx/P−φ) の角度差、振幅0.05未満は空欄。横縞のxはy。マップは領域別の輝度・R−G・B−Gの最大振幅（被写体を含む）。boundaries.csv は通常・仕上げの従来の解析境界とその前後（Δはpx）を幅8pxで測定。原画と最終出力の比較。局所FFTの対象境界なしの場合は見出しのみ。timings.csv は待ち時間を含む。'+'\n比較用切り出し（圧縮前 x, y, 幅, 高さ） '+[x,y,W,H].join(', ')+' px';
+  const text=verification()+'\nregions.csv と dark.csv は原画と同じ座標の中央値から、背景の二次曲線と各周期を同時推定。暗部は原画の輝度4〜86、強い輪郭を除外。振幅は階調。位相は cos(2πx/P−φ) の角度差、振幅0.05未満は空欄。横縞のxはy。マップは領域別の輝度・R−G・B−Gの最大振幅（被写体を含む）。boundaries.csv は通常・仕上げの従来の解析境界とその前後（Δはpx）を幅8pxで測定。原画と最終出力の比較。局所FFTの対象境界なしの場合は見出しのみ。repairs.csv と repairs.png は通常・仕上げ各段階での局所修復（明るさ・色差の最終配合前）。位相差は各時点と原画との差。修復用の測定は画素ごとの輝度・色差の中央値から複数周期を同時推定。領域の模様も含み、未測定箇所は対象外。timings.csv は待ち時間を含む。'+'\n比較用切り出し（圧縮前 x, y, 幅, 高さ） '+[x,y,W,H].join(', ')+' px';
   const csv=['段階,範囲,周期_px,R,G,B',...(diagnostics.stages||[]).map(z=>[z.name,z.label,z.p,...z.rgb.map(v=>v.toFixed(4))].join(','))].join('\r\n');
   const start=performance.now(),times=diagnostics.times.slice();
   const data=out.getImageData(0,0,w,h).data;
@@ -2905,16 +3128,17 @@ $('bundle').onclick=async()=>{
   if(id!==generation)throw Error('設定を変更したため中止しました');
   times.push(['検証','領域と暗部・マップ作成',(performance.now()-start).toFixed(1)]);
   const encStart=performance.now();
-  const files=await Promise.all([encode(dst,jpg?'image/jpeg':'image/png'),extract(src),extract(dst),encode(info.map)]);
+  const repair=repairReport48();
+  const files=await Promise.all([encode(dst,jpg?'image/jpeg':'image/png'),extract(src),extract(dst),encode(info.map),encode(repair.map)]);
   if(id!==generation||jpg!==($('format').selectedIndex===1))throw Error('設定が変わりました。再度保存してください。');
   const entries=[[nameBase.replace(/[\\/:*?"<>|]/g,'_')+'_luma.'+(jpg?'jpg':'png'),files[0]],['before.png',files[1]],['after.png',files[2]],['settings.txt',new Blob([text])],['stages.csv',new Blob(['\uFEFF',csv])]];
   times.push(['検証','画像エンコード',(performance.now()-encStart).toFixed(1)]);
-  entries.push(['regions.csv',info.regions],['dark.csv',info.dark],['boundaries.csv',info.boundary],['residual.png',files[3]],['timings.csv',csv44([['操作','処理','時間_ms'],...times])]);
+  entries.push(['regions.csv',info.regions],['dark.csv',info.dark],['boundaries.csv',info.boundary],['residual.png',files[3]],['repairs.csv',repair.csv],['repairs.png',files[4]],['timings.csv',csv44([['操作','処理','時間_ms'],...times])]);
   const zip=await zipPart(entries.map(([entry,output])=>({entry,output})),0,true);
   if(id!==generation||jpg!==($('format').selectedIndex===1))throw Error('設定が変わりました。再度保存してください。');
-  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma47.zip';
+  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma48.zip';
   document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
-  status.textContent='10ファイルをZIPにまとめました。'
+  status.textContent='12ファイルをZIPにまとめました。'
  }catch(e){status.textContent=e===cancelled?'設定を変更したため中止しました':e.message}
  finally{packing=false;$('bundle').disabled=$('save').disabled||$('reportMode').selectedIndex===1}
 };
