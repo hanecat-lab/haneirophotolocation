@@ -62,7 +62,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 #reportMode,#copyReport{width:100%;margin-top:8px}
 #copyStatus{color:#a7ffe8}
 </style>
-<main><header><div><strong><i>≋</i>Luma 4.2</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
+<main><header><div><strong><i>≋</i>Luma 4.3</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
 <input hidden id="file" multiple type="file" accept="image/jpeg,image/png,image/webp">
 <div id="batch" hidden>
 <div class="brow"><strong>一括補正</strong><span id="stats"></span><button id="jump">編集画面へ ↓</button><button id="fold">一覧を閉じる</button></div>
@@ -119,7 +119,10 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 <select id="reportMode" aria-label="コピーする設定"><option>現在の設定</option><option disabled>直前の書き出し時の設定</option></select>
 <textarea id="reportText" aria-label="検証用の設定と解析結果" readonly rows="9" spellcheck="false"></textarea>
 <button id="copyReport" disabled>設定と結果をコピー</button>
-<small id="copyStatus" role="status"></small></div></fieldset></aside></section>
+<small id="copyStatus" role="status"></small>
+<button id="bundle" class="primary" disabled>検証用ZIPを保存 ↓</button>
+<small>現在の補正画像・設定一覧・段階別RGB振幅CSV・補正前後の比較用PNGを保存します。原画の一部を含みます（検出枠、未指定なら補正枠の中央から最大2048 × 2048 px）。</small>
+<small id="bundleStatus" role="status"></small></div></fieldset></aside></section>
 <footer>すべての処理はこの端末内で完結します。写真は外部に送信されません。</footer></main>
 <script>
 const $=id=>document.getElementById(id),src=$('before'),dst=$('after'),ctx=src.getContext('2d',{willReadFrequently:true}),out=dst.getContext('2d'),axis=$('axis'),power=$('power'),range=$('span');
@@ -249,7 +252,7 @@ function suppressFlat(signal,wave,p){
  for(let i=0;i<signal.length;i++)sum[i+1]=sum[i]+signal[i]*signal[i];
  for(let i=0;i<signal.length;i++)if(sum[Math.min(signal.length,i+p)]-sum[Math.max(0,i-p)]<p*.000002)wave[i]=0
 }
-let plan=null;
+let plan=null,trialSettings="";
 $('phase').onchange=$('adaptive').onchange=$('method').onchange=()=>{field=null;draw()};
 // Fold complete cycles at absolute sensor positions. Odd and even cycles
 // must independently support the same shape and harmonic phase.
@@ -311,11 +314,11 @@ function choosePlan(){
   }
   return shape
  });
- const measured=mode!=='harmonic'&&templates.some(Boolean)&&(mode==='wave'||list.length>bands.length);
+ const measured=mode!=='harmonic'&&templates.some(Boolean);
  const why=mode==='harmonic'?'倍音方式を指定':!folds.some(Boolean)?'4周期未満':!templates.some(Boolean)?'主周期または奇偶波形の一致不足':measured?'実測波形を採用':'未登録の倍音なし';
  legacy.why=why+' ｜ 奇偶一致度 '+folds.map(f=>f?f.agreement.toFixed(3):'−').join('/');
  if(!measured&&(!orders.length||(mode==='auto'&&list.length===bands.length)))return legacy;
- return {list,why:legacy.why,templates:measured?templates:[],label:(measured?'実測波形':'倍音補正')+(names?' ｜ 検出した倍音 '+names:'')}
+ return {list,compare:measured&&mode==='auto'?legacy:null,why:legacy.why,templates:measured?templates:[],label:(measured?'実測波形':'倍音補正')+(names?' ｜ 検出した倍音 '+names:'')}
 }
 // Replace the fundamental fit only where the local signal agrees with the
 // measured template. Use the local amplitude, never the reference brightness.
@@ -947,6 +950,150 @@ function channelReport(data,periods,area=bounds(),title="補正枠"){
  }
  return results.length?[title+'内12本の平均振幅 R/G/B（階調、原画 → 出力、被写体を含む）',...results].join('\n'):''
 }
+// The same scanlines and fixed periods are used at each stage, including
+// the trial correction. Values include subject texture, not just flicker.
+function sampleBands(area,periods,read){
+ const [l,t,r,b]=area,n=vertical?r-l:b-t,m=vertical?b-t:r-l;
+ const output=[];
+ if(m<=0||n<=0)return output;
+ const rows=Array.from({length:12},(_,j)=>{
+  const off=Math.floor((j+.5)*m/12),line=new Uint8ClampedArray(n*3);
+  for(let i=0;i<n;i++){
+   const x=l+(vertical?i:off),y=t+(vertical?off:i),k=4*(y*w+x);
+   if(typeof read==='function')read(line,3*i,k,x,y);
+   else{line[3*i]=read[k];line[3*i+1]=read[k+1];line[3*i+2]=read[k+2]}
+  }
+  return line
+ });
+ for(const p of periods){
+  const len=Math.round(Math.floor(n/p)*p);
+  if(len<3*p)continue;
+  const [cs,sn]=trig(p,len),rgb=[0,0,0];
+  for(const line of rows)for(let c=0;c<3;c++){
+   let x=0,y=0;
+   for(let i=0;i<len;i++){
+    const z=line[i*3+c]-128;x+=z*cs[i];y+=z*sn[i]
+   }
+   rgb[c]+=2*Math.hypot(x,y)/len/12
+  }
+  output.push({p,rgb})
+ }
+ return output
+}
+function areaList(){
+ const areas=[['補正枠',bounds()]];
+ if(sampleRect&&String(sampleRect)!==String(bounds()))areas.push(['検出枠',sampleRect]);
+ return areas
+}
+function stage43(name,data){
+ if(!diagnostics.stages)return;
+ const periods=plan.list.filter(b=>b.on&&b.level).map(b=>b.p);
+ for(const [label,area] of areaList()){
+  for(const {p,rgb} of sampleBands(area,periods,data))
+   diagnostics.stages.push({name,label,p,rgb})
+ }
+}
+function chooseField(candidate){
+ const make=z=>!z.templates.length&&z.list.length===1&&!+$('tol').value?localField():harmonicField(z.list,z.templates);
+ const measured=make(candidate);
+ if(!candidate.compare)return [candidate,measured];
+ const classic=make(candidate.compare),src=pixels.data;
+ const periods=candidate.list.filter(b=>b.on&&b.level).map(b=>b.p);
+ const [L,T,R,B]=bounds(),mw=paint.width,mh=paint.height;
+ const mask=strokes.length?pc.getImageData(0,0,mw,mh).data:null;
+ const adaptive=$('adaptive').checked,low=$('lowLight').checked,powerK=-power.value/100,shadow=+$('dark').value/100;
+ function trial(f){
+  return (line,i,k,x,y)=>{
+   const pair=f[vertical?y:x],u=pair[2],j=vertical?x:y;
+   const peak=Math.max(src[k],src[k+1],src[k+2]);
+   let weight=Math.min(1,shadowWeight(peak,low),(255-peak)/24)*(1+(shadow-1)*Math.max(0,Math.min(1,(90-peak)/55)));
+   if(low)weight=Math.min(1,weight);
+   if(x<L||y<T||x>=R||y>=B)weight=0;
+   if(rect)weight*=Math.max(0,Math.min(1,Math.min(x-L+1,R-x,y-T+1,B-y)/Math.max(1,Math.min(R-L,B-T)*.06)));
+   if(mask)weight*=1-mask[4*(Math.floor(y*mh/h)*mw+Math.floor(x*mw/w))+3]/255;
+   weight*=edgeGain(src,k,x,y);
+   if(adaptive)weight*=.75+.25*Math.min(1,1.6*((1-u)*pair[0].weight[j]+u*pair[1].weight[j]));
+   for(let c=0;c<3;c++){
+    const q=rgb.selectedIndex===1?c:0;
+    const wave=(1-u)*pair[0].waves[q][j]+u*pair[1].waves[q][j];
+    const level=f===classic&&bands.length===1&&!+$('tol').value?bands[0].level/100:1;
+    line[i+c]=src[k+c]*(1+weight*level*Math.expm1(powerK*Math.max(-.45,Math.min(.45,wave))))
+   }
+  }
+ }
+ let scores=[0,0],size=0;
+ for(const [,area] of areaList()){
+  const before=sampleBands(area,periods,src);
+  size+=3*before.length;
+  [classic,measured].forEach((f,k)=>{
+   sampleBands(area,periods,trial(f)).forEach(({rgb},i)=>rgb.forEach((value,c)=>{
+    const diff=(value-before[i].rgb[c])/(.5+before[i].rgb[c]);
+    scores[k]+=diff+2*Math.max(0,diff)
+   }))
+  })
+ }
+ const use=scores[1]<scores[0]-.0001*size;
+ const winner=use?candidate:candidate.compare;
+ const why='試験補正スコア（低い方を優先） 従来 / 実測 '+scores.map(x=>(x/Math.max(1,size)).toFixed(4)).join(' / ')+' ｜ '+(use?'実測波形':'従来方式')+'を採用 ｜ '+candidate.why.split(' ｜ ').at(-1);
+ return [{...winner,why},use?measured:classic]
+}
+// Search several strips across the detection rectangle. The coordinates
+// along the sensor axis stay fixed, so phases are directly comparable.
+function darkConsensus(parts,p){
+ const votes=[];
+ for(const profile of parts){
+  if(profile.length<4*p)continue;
+  const len=Math.round(Math.floor(profile.length/p)*p);
+  const f=toneFit(profile,0,len,...trig(p,len));
+  if(f.repeat>.60&&f.purity>.035&&Math.hypot(f.a,f.b)>.004)votes.push(f)
+ }
+ let cluster=[];
+ for(const a of votes){
+  const near=votes.filter(b=>samePhase(a,b));
+  if(near.length>cluster.length)cluster=near
+ }
+ if(cluster.length<2)return null;
+ let a=0,b=0;
+ for(const f of cluster){const norm=Math.hypot(f.a,f.b);a+=f.a/norm;b+=f.b/norm}
+ return {a,b,count:cluster.length}
+}
+function protectChannels(data,area,mask,mw,mh,periods){
+ const [l,t,r,b]=area,source=pixels.data;
+ if(r<=l||b<=t||!periods.length)return '';
+ const before=sampleBands(area,periods,source),after=sampleBands(area,periods,data);
+ const fade=Math.max(1,Math.min(r-l,b-t)*.07);
+ function change(i,x,y,c,strength){
+  if(mask&&mask[4*(Math.floor(y*mh/h)*mw+Math.floor(x*mw/w))+3])return data[i+c];
+  const f=Math.max(0,Math.min(1,(x-l+1)/fade,(r-x)/fade,(y-t+1)/fade,(b-y)/fade));
+  return data[i+c]+f*strength*clamp(source[i+c]-data[i+c],Math.min(12,3+.06*source[i+c]))
+ }
+ function cost(vals,c){
+  let loss=0;
+  for(let j=0;j<vals.length;j++){
+   const a=before[j].rgb[c],d=vals[j].rgb[c]-a;
+   loss+=(Math.max(0,d-.025)*5+d)/(a+.5)
+  }
+  return loss
+ }
+ const factors=[0,0,0],best=factors.map((_,c)=>cost(after,c));
+ const risk=factors.map((_,c)=>after.some((z,j)=>z.rgb[c]>before[j].rgb[c]*1.025+.035));
+ if(!risk.some(Boolean))return '';
+ for(const strength of [.25,.5,.75,1]){
+  const trial=sampleBands(area,periods,(line,j,i,x,y)=>{
+   for(let c=0;c<3;c++)line[j+c]=change(i,x,y,c,strength)
+  });
+  for(let c=0;c<3;c++)if(risk[c]){
+   const score=cost(trial,c);
+   if(score<best[c]-.002){best[c]=score;factors[c]=strength}
+  }
+ }
+ if(factors.some(Boolean))for(let y=t;y<b;y++)for(let x=l;x<r;x++){
+  const i=4*(y*w+x);
+  for(let c=0;c<3;c++)if(factors[c])data[i+c]=change(i,x,y,c,factors[c])
+ }
+ return '原画側への戻し量（上限付き） R/G/B '+factors.map(z=>z*100+'%').join('/')
+}
+
 let diagnostics={};
 
 async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
@@ -1098,17 +1245,24 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
   const pair={cos,sin};duals.set(key,pair);return pair
  }
  const source=sampleRect||[0,0,w,h],origin=source[v?0:1],offset=v?L:T;
- const darkPeriods=new Set();
+ const darkPeriods=new Set(),guideStats=[];
+ const partCount=Math.min(6,Math.floor((v?source[3]-source[1]:source[2]-source[0])/24));
  const guides=channels.map(c=>{
   if(!low)return [];
   const dark=phase?analyze(c,period,source,81,pixels.data,true,excluded,86):null;
   const bright=analyze(c,period,source,81,pixels.data,false,excluded);
+  const parts=dark?Array.from({length:partCount},(_,i)=>{
+   const box=source.slice(),axis=v?1:0,step=(box[axis+2]-box[axis])/partCount;
+   box[axis+2]=box[axis]+Math.floor((i+1)*step);box[axis]+=Math.floor(i*step);
+   return analyze(c,period,box,15,pixels.data,true,excluded,86)
+  }):[];
   return targets.map(band=>{
    const p=band.p;
    if(dark&&dark.length>=4*p){
     const len=Math.round(Math.floor(dark.length/p)*p);
-    const fit=toneFit(dark,0,len,...trig(p,len));
-    if(fit.repeat>.68&&fit.purity>.045&&Math.hypot(fit.a,fit.b)>.005){
+    const consensus=darkConsensus(parts,p),fit=consensus||toneFit(dark,0,len,...trig(p,len));
+    guideStats.push(p+' px '+(consensus?consensus.count+'/'+partCount+'領域一致':fit.repeat>.68&&fit.purity>.045&&Math.hypot(fit.a,fit.b)>.005?'枠全体で一致':'一致不足'));
+    if(consensus||fit.repeat>.68&&fit.purity>.045&&Math.hypot(fit.a,fit.b)>.005){
      const t=2*Math.PI*origin/p,co=Math.cos(t),si=Math.sin(t);
      darkPeriods.add(p);
      return {dark:true,x:fit.a*co-fit.b*si,y:fit.b*co+fit.a*si}
@@ -1288,6 +1442,7 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
  let matches=0;
  for(const s of strips)for(const refs of s.refs)for(const r of refs)if(r.anchor)matches++;
  diagnostics[tracking]=label+' 暗部参照 ｜ '+(darkPeriods.size?[...darkPeriods].join(' / ')+' px、位相一致 '+matches+' 窓':'十分な反復なし');
+ if(guideStats.length)diagnostics[tracking]+=' ｜ '+guideStats.join('、');
  let baseline=0;
  for(const s of strips)for(const refs of s.refs)for(const r of refs)baseline+=4*(r.x*r.x+r.y*r.y)/(r.len*r.len);
  if(!baseline){report.textContent='測定できる周期成分がありません。';return}
@@ -1488,7 +1643,7 @@ function verification(){
   brushLog.set(key,(brushLog.get(key)||0)+1)
  }
  return [
- 'Luma 4.2 ｜ 検証用',
+ 'Luma 4.3 ｜ 検証用',
  '画像 '+nameBase.replace(/[\r\n]/g,' ')+'_luma.'+($('format').selectedIndex?'jpg':'png'),
  '解像度 '+w+' × '+h+' px ｜ '+selected($('format')),
  '範囲（左上 x, y, 幅, 高さ / px）',
@@ -1507,14 +1662,16 @@ function verification(){
  ...Array.from(brushLog,([key,count])=>key+' × '+count),
  '解析結果（書き出し前の推定値）',
  $('measure').textContent,finishResult,$('result').textContent,
- automatic?'実測波形 ｜ '+plan.why:'',diagnostics.colour,diagnostics.checks,diagnostics.normalTrack,diagnostics.finishTrack,diagnostics.regularBands,diagnostics.finishBands,diagnostics.regular,diagnostics.finish,diagnostics.channels,diagnostics.time
+ automatic?'実測波形 ｜ '+plan.why:'',diagnostics.colour,diagnostics.protect,diagnostics.checks,diagnostics.normalTrack,diagnostics.finishTrack,diagnostics.regularBands,diagnostics.finishBands,diagnostics.regular,diagnostics.finish,diagnostics.channels,diagnostics.time
  ].filter(Boolean).join('\n')
 }
 function refreshReport(){
  const previous=$('reportMode').selectedIndex===1;
  $('copyStatus').textContent='';
  $('reportText').value=previous?lastExport:(!pixels||$('save').disabled?'':verification());
- $('copyReport').disabled=!$('reportText').value
+ $('copyReport').disabled=!$('reportText').value;
+ $('bundle').disabled=packing||previous||$('save').disabled||!pixels;
+ if(!packing)$('bundleStatus').textContent=previous?'現在の設定を選ぶとZIPを保存できます。':''
 }
 $('reportMode').onchange=refreshReport;
 $('format').onchange=()=>{$('reportMode').selectedIndex=0;refreshReport()};
@@ -1553,7 +1710,7 @@ function queueSlider(){
 $('panel').addEventListener('change',e=>{if(sliderTimer&&e.target.type==='range')draw()});
 function draw(fast=false){
  const started=performance.now();
- diagnostics=fast===true?{normalTrack:diagnostics.normalTrack,regularBands:diagnostics.regularBands,regular:diagnostics.regular,colour:diagnostics.colour}:{};
+ diagnostics=fast===true?{protect:diagnostics.protect,stages:diagnostics.stages?.filter(s=>!['出力','仕上げ後'].includes(s.name))||[],normalTrack:diagnostics.normalTrack,regularBands:diagnostics.regularBands,regular:diagnostics.regular,colour:diagnostics.colour}:{stages:[]};
  fineGuard=$('guard').checked;
  $('reportMode').selectedIndex=0;finishResult='';
  $('confidence').disabled=true;
@@ -1570,10 +1727,15 @@ function draw(fast=false){
  const gain=manualProfile.map(arr=>arr.map(x=>Math.exp(-x*power.value/100)-1)),v=vertical,d=fast===true?out.getImageData(0,0,w,h):new ImageData(new Uint8ClampedArray(pixels.data),w,h),a=pixels.data,b=d.data;
  const [L,T,R,B]=bounds(),fade=Math.max(1,Math.min(R-L,B-T)*.06);
  const auto=base.value==='auto'&&known,low=auto&&$('lowLight').checked;
- if(auto&&!field)plan=choosePlan();
+ const key=[power.value,$('dark').value,fineGuard,$('adaptive').checked,rect,strokes.length,strokes.at(-1)?.points[0]].join('|');
+ if(auto&&(!field||($('method').value==='auto'&&key!==trialSettings))){
+  trialSettings=key;
+  const candidate=choosePlan();
+  [plan,field]=chooseField(candidate)
+ }
  $('methodInfo').textContent=auto?'使用方式 ｜ '+plan.label:'「自動 ｜ 同じ周期の縞だけ」で使用できます。';
  const single=auto&&!plan.templates.length&&plan.list.length===1&&+$('tol').value===0;
- if(auto&&!field)field=single?localField():harmonicField(plan.list,plan.templates);
+ 
  const strength=single?(bands[0].on?bands[0].level/100:0):1,shadow=+$('dark').value/100;
  const mw=paint.width,mh=paint.height,mask=strokes.length?pc.getImageData(0,0,mw,mh).data:null;
  const view=$('show').checked?oc.createImageData(mw,mh):null;
@@ -1626,12 +1788,22 @@ function draw(fast=false){
 
  }
  }
+ if(auto){stage43('原画',a);stage43('基本補正',b)}
  if(auto&&w*h>1000000&&!busy&&!residual){
   out.putImageData(d,0,0);$('progressText').textContent='プレビュー表示中 ｜ 残留縞を解析中…';
   await checkpoint()
  }
  await refine(d,mask,mw,mh,fade,checkpoint);
- if(auto&&rgb.selectedIndex===2)diagnostics.colour=await balanceColour(b,mask,mw,mh,checkpoint);
+ if(auto)stage43('通常追加後',b);
+ if(auto&&rgb.selectedIndex===2){
+  diagnostics.colour=await balanceColour(b,mask,mw,mh,checkpoint);
+  stage43('色差補正後',b);
+  const limits=bounds();
+  const area=sampleRect?limits.map((z,i)=>i<2?Math.max(z,sampleRect[i]):Math.min(z,sampleRect[i])):limits;
+  const note=protectChannels(b,area,mask,mw,mh,plan.list.filter(z=>z.on&&z.level).map(z=>z.p));
+  diagnostics.protect=note?'通常 '+note:'';
+  stage43('通常確定',b)
+ }
  }
  if(boosted){
   const ok=await refine(d,mask,mw,mh,fade,checkpoint,true);
@@ -1640,11 +1812,19 @@ function draw(fast=false){
   else $('measure').textContent=$('measure').textContent.replace(/^通常補正時 ｜ /,'').replace(/^/,'通常補正時 ｜ ')
  }
  if(auto){
+  if(boosted)stage43('仕上げ後',b);
   const periods=[...plan.list.filter(z=>z.on&&z.level).map(z=>z.p),...(diagnostics.extra||[])];
+  if(rgb.selectedIndex===2&&boosted){
+   const limits=boosted?targetBounds():bounds();
+   const intersection=sampleRect?limits.map((v,i)=>i<2?Math.max(v,sampleRect[i]):Math.min(v,sampleRect[i])):limits;
+   const note=protectChannels(b,intersection,mask,mw,mh,periods);
+   if(note)diagnostics.protect=[diagnostics.protect,'仕上げ '+note].filter(Boolean).join(' ｜ ');
+  }
+  stage43('出力',b);
   diagnostics.channels=channelReport(b,periods);
   if(sampleRect&&String(sampleRect)!==String(bounds()))diagnostics.channels+='\n'+channelReport(b,periods,sampleRect,'検出枠')
  }
- $('colourInfo').textContent=[diagnostics.colour,diagnostics.finishTrack||diagnostics.normalTrack,diagnostics.checks].filter(Boolean).join(' ｜ ');
+ $('colourInfo').textContent=[diagnostics.colour,diagnostics.protect,diagnostics.finishTrack||diagnostics.normalTrack,diagnostics.checks].filter(Boolean).join(' ｜ ');
  changed=0;
  const sourceWords=new Uint32Array(a.buffer),outputWords=new Uint32Array(b.buffer);
  for(let t=0;t<outputWords.length;t++)changed+=+(outputWords[t]!==sourceWords[t]);
@@ -1780,7 +1960,7 @@ $('save').onclick=()=>{let jpg=$('format').selectedIndex,filename=nameBase+'_lum
  const type=jpg?'image/jpeg':'image/png';
  const done=blob=>{if(!blob)return alert('保存できませんでした');
  lastExport=exportReport;$('reportMode').options[1].disabled=false;
- if(exportGeneration===generation)$('reportMode').selectedIndex=1;
+ if(exportGeneration===generation&&exportReport===verification())$('reportMode').selectedIndex=0;
  refreshReport();
  let a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=filename;a.textContent="保存できない場合は画像を開く";a.style.color="#c2b4ff";let link=$("link");if(link.firstChild)URL.revokeObjectURL(link.firstChild.href);let alt=a.cloneNode(true);alt.removeAttribute("download");alt.target="_blank";link.replaceChildren(alt);document.body.append(a);a.click();a.remove()};
  if(w*h<=4000000){let raw=atob(dst.toDataURL(type,.95).split(',')[1]),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);done(new Blob([bytes],{type}))}else if(typeof OffscreenCanvas==='function'&&OffscreenCanvas.prototype.convertToBlob){
@@ -2028,10 +2208,38 @@ const crcTable=Uint32Array.from({length:256},(_,j)=>{
  for(let k=0;k<8;k++)j=(j>>>1)^((j&1)?0xedb88320:0);
  return j
 });
-async function zipPart(part,index){
+let packing=false;
+$('bundle').onclick=async()=>{
+ if(packing||$('save').disabled)return;
+ packing=true;$('bundle').disabled=true;
+ const status=$('bundleStatus'),id=generation;
+ status.textContent='検証用ZIPを準備中…';
+ try{
+  const encode=(canvas,type='image/png')=>new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(Error('画像の保存に失敗しました')),type,.95));
+  const [l,t,r,b]=sampleRect||bounds(),W=Math.min(2048,r-l),H=Math.min(2048,b-t);
+  const x=l+Math.floor((r-l-W)/2),y=t+Math.floor((b-t-H)/2);
+  const crop=document.createElement('canvas');crop.width=W;crop.height=H;
+  const ctx=crop.getContext('2d');
+  const extract=canvas=>{ctx.clearRect(0,0,W,H);ctx.drawImage(canvas,x,y,W,H,0,0,W,H);return encode(crop)};
+  const jpg=$('format').selectedIndex===1;
+  const text=verification()+'\n比較用切り出し（圧縮前 x, y, 幅, 高さ） '+[x,y,W,H].join(', ')+' px';
+  const csv=['段階,範囲,周期_px,R,G,B',...(diagnostics.stages||[]).map(z=>[z.name,z.label,z.p,...z.rgb.map(v=>v.toFixed(4))].join(','))].join('\r\n');
+  const files=await Promise.all([encode(dst,jpg?'image/jpeg':'image/png'),extract(src),extract(dst)]);
+  if(id!==generation||jpg!==($('format').selectedIndex===1))throw Error('設定が変わりました。再度保存してください。');
+  const entries=[[nameBase.replace(/[\\/:*?"<>|]/g,'_')+'_luma.'+(jpg?'jpg':'png'),files[0]],['before.png',files[1]],['after.png',files[2]],['settings.txt',new Blob([text])],['stages.csv',new Blob(['\uFEFF',csv])]];
+  const zip=await zipPart(entries.map(([entry,output])=>({entry,output})),0,true);
+  if(id!==generation||jpg!==($('format').selectedIndex===1))throw Error('設定が変わりました。再度保存してください。');
+  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma43.zip';
+  document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+  status.textContent='5ファイルをZIPにまとめました。'
+ }catch(e){status.textContent=e.message}
+ finally{packing=false;$('bundle').disabled=$('save').disabled||$('reportMode').selectedIndex===1}
+};
+
+async function zipPart(part,index,bundle=false){
  let blocks=[],directory=[],offset=0,dirLength=0;
  for(const i of part){
-  let name=new TextEncoder().encode(String(items.indexOf(i)+1).padStart(4,'0')+'_'+i.f.name.replace(/\.[^.]+$/,'').replace(/[\\/:*?"<>|]/g,'_')+'_luma.'+(i.output.type==='image/png'?'png':'jpg'));
+  let name=new TextEncoder().encode(bundle?i.entry:String(items.indexOf(i)+1).padStart(4,'0')+'_'+i.f.name.replace(/\.[^.]+$/,'').replace(/[\\/:*?"<>|]/g,'_')+'_luma.'+(i.output.type==='image/png'?'png':'jpg'));
   let bytes=new Uint8Array(await i.output.arrayBuffer()),crc=-1;
   for(let j=0;j<bytes.length;j++)crc=(crc>>>8)^crcTable[(crc^bytes[j])&255];
   let local=new Uint8Array(30+name.length),d=new DataView(local.buffer);
@@ -2040,10 +2248,11 @@ async function zipPart(part,index){
   let central=new Uint8Array(46+name.length),v=new DataView(central.buffer);
   v.setUint32(0,0x02014b50,true);v.setUint16(4,20,true);central.set(local.subarray(4,30),6);v.setUint32(42,offset,true);central.set(name,46);
   blocks.push(local,i.output);directory.push(central);offset+=local.length+bytes.length;dirLength+=central.length;
-  $('progress').value++
+  if(!bundle)$('progress').value++
  }
  let end=new DataView(new ArrayBuffer(22));end.setUint32(0,0x06054b50,true);end.setUint16(8,part.length,true);end.setUint16(10,part.length,true);end.setUint32(12,dirLength,true);end.setUint32(16,offset,true);
  let zip=new Blob([...blocks,...directory,end],{type:'application/zip'}),a=document.createElement('a');
+ if(bundle)return zip;
  a.href=URL.createObjectURL(zip);a.download='Luma-'+index+'.zip';a.textContent=a.download+'（'+part.length+'枚）';$('archives').append(a)
 }
 $('zip').onclick=async()=>{
