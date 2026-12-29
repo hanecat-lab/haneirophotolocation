@@ -62,7 +62,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 #reportMode,#copyReport{width:100%;margin-top:8px}
 #copyStatus{color:#a7ffe8}
 </style>
-<main><header><div><strong><i>≋</i>Luma 4.1</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
+<main><header><div><strong><i>≋</i>Luma 4.2</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
 <input hidden id="file" multiple type="file" accept="image/jpeg,image/png,image/webp">
 <div id="batch" hidden>
 <div class="brow"><strong>一括補正</strong><span id="stats"></span><button id="jump">編集画面へ ↓</button><button id="fold">一覧を閉じる</button></div>
@@ -536,7 +536,7 @@ function boostUI(){
  $('defaultTarget').disabled=!focusArea||boosted;
  $('target').disabled=boosted;
  $('target').textContent=selecting==='target'?'選択を中止':'場所を指定';
- if(!boosted)$('boostInfo').textContent=selecting==='target'?'写真をドラッグして追加補正する場所を囲みます。':!known||base.value!=='auto'?'周期を検出し「同じ周期の縞だけ」を選んでください。':'対象内から残った縞を探し、改善が小さくなると自動停止します（最大10回）。除外ブラシを保護します。'
+ if(!boosted)$('boostInfo').textContent=selecting==='target'?'写真をドラッグして追加補正する場所を囲みます。':!known||base.value!=='auto'?'周期を検出し「同じ周期の縞だけ」を選んでください。':'暗部の縞を手がかりに対象内を再解析。複数の周期を同時に推定し、周期ごとに改善を判定します（最大10回）。除外ブラシを保護します。'
 }
 $('defaultTarget').onclick=()=>{focusArea=null;mode(false)};
 $('boost').onclick=()=>{
@@ -750,7 +750,20 @@ function localField(){
   return [cols[Math.floor(j)],cols[Math.ceil(j)],j%1]
  })
 }
-function analyze(channel,width,area,limit=151,data=pixels.data,low=$('lowLight').checked,exclude=null){
+// 8-bit RGB and the weighted brightness both lie on a quarter-step grid.
+const logTone=Float64Array.from({length:1021},(_,i)=>Math.log(Math.max(1,i)/4));
+function stripMedian(a,start,count){
+ if(count>16)return a.subarray(start,start+count).sort()[count>>1];
+ // The inner sampling loop usually has 11 values. Avoid allocating
+ // a view and entering the general-purpose sort for every column.
+ for(let j=start+1;j<start+count;j++){
+  const v=a[j];let k=j;
+  while(k>start&&a[k-1]>v){a[k]=a[k-1];k--}
+  a[k]=v
+ }
+ return a[start+(count>>1)]
+}
+function analyze(channel,width,area,limit=151,data=pixels.data,low=$('lowLight').checked,exclude=null,ceiling=243){
  const [left,top,right,bottom]=area||bounds(),W=right-left,H=bottom-top;
  const v=vertical,n=v?W:H,m=v?H:W,k=Math.min(limit,m),r=Math.floor(width/2),a=data;
  const logs=new Float32Array(n),sum=new Float64Array(n+1),samples=new Float32Array(n*k),counts=new Uint16Array(n);
@@ -767,7 +780,7 @@ function analyze(channel,width,area,limit=151,data=pixels.data,low=$('lowLight')
   const floor=low?Math.min(13,2+1.5*noise/(pairs+1)):13;
   for(let i=0;i<n;i++){
    const l=logs[i];
-   logs[i]=l>floor&&l<243?Math.log(l):0;
+   logs[i]=l>floor&&l<ceiling?logTone[l*4]:0;
    sum[i+1]=sum[i]+logs[i];
   }
   let valid=0;
@@ -781,8 +794,7 @@ function analyze(channel,width,area,limit=151,data=pixels.data,low=$('lowLight')
  const profile=new Float32Array(n);
  for(let i=0;i<n;i++){
   let c=counts[i];if(c<Math.min(k,5))continue;
-  let s=samples.subarray(i*k,i*k+c).sort();
-  profile[i]=Math.max(-.45,Math.min(.45,s[c>>1]));
+  profile[i]=Math.max(-.45,Math.min(.45,stripMedian(samples,i*k,c)));
  }
  return profile;
 }
@@ -822,6 +834,7 @@ async function balanceColour(data,mask,mw,mh,checkpoint){
  const idx=(i,j)=>4*((v?t+j:t+i)*w+(v?l+i:l+j));
  const alpha=(i,j)=>mask?mask[4*(Math.floor((v?t+j:t+i)*mh/h)*mw+Math.floor((v?l+i:l+j)*mw/w))+3]/255:0;
  const rows=[],samples=new Float32Array(11),other=new Float32Array(11);
+ let hasColour=false;
  for(let k=0;k<count;k++){
   await checkpoint();
   const u=new Float32Array(n),z=new Float32Array(n),valid=new Uint8Array(n);
@@ -830,15 +843,17 @@ async function balanceColour(data,mask,mw,mh,checkpoint){
    for(let q=0;q<11;q++){
     const j=Math.floor((k+(q+.5)/11)*step),p=idx(i,j),R=data[p],G=data[p+1],B=data[p+2],y=(R+2*G+B)/4;
     if(y<14||Math.max(R,G,B)>241||data[p+3]<240||alpha(i,j))continue;
+    if(R!==G||G!==B)hasColour=true;
     samples[used]=(R-G)/y;other[used++]=(B-G)/y
    }
    if(used>=5){
-    u[i]=samples.subarray(0,used).sort()[used>>1];
-    z[i]=other.subarray(0,used).sort()[used>>1];valid[i]=1
+    u[i]=stripMedian(samples,0,used);
+    z[i]=stripMedian(other,0,used);valid[i]=1
    }
   }
   rows.push({signal:[u,z],valid,waves:[new Float32Array(n),new Float32Array(n)]})
  }
+ if(!hasColour)return '色差補正なし（無彩色）';
  let support=0;
  for(const band of active){
   const p=band.p,len=Math.round(4*p),hop=Math.round(p),lag=Math.round(p/2),[cs,sn]=trig(p,len);
@@ -906,8 +921,8 @@ function verifyTone(p,profiles,n){
  return hits>=Math.max(3,Math.ceil(profiles.length*.33))?'':'位相・反復の一致不足 '+hits+'/'+profiles.length
 }
 // Fixed sample locations and complete cycles make before/after comparable.
-function channelReport(data,periods){
- const [l,t,r,b]=bounds(),n=vertical?r-l:b-t,m=vertical?b-t:r-l;
+function channelReport(data,periods,area=bounds(),title="補正枠"){
+ const [l,t,r,b]=area,n=vertical?r-l:b-t,m=vertical?b-t:r-l;
  const results=[];
  for(const p of periods){
   const len=Math.round(Math.floor(n/p)*p);
@@ -930,7 +945,7 @@ function channelReport(data,periods){
   });
   results.push(p+' px ｜ '+values.join(' → '))
  }
- return results.length?['補正枠内12本の平均振幅 R/G/B（階調、原画 → 出力、被写体を含む）',...results].join('\n'):''
+ return results.length?[title+'内12本の平均振幅 R/G/B（階調、原画 → 出力、被写体を含む）',...results].join('\n'):''
 }
 let diagnostics={};
 
@@ -1036,24 +1051,88 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
   }
   return pair
  }
- // Project the brighter reference in absolute image coordinates.
+ // Dual basis for the target pair in a simultaneous least-squares fit.
+ // Project out the mean and the other frequencies, then invert the
+ // remaining 2x2 Gram matrix. Cache coefficients, never image values.
+ const duals=new Map();
+ function joint(len,q,band,c){
+  const key=[len,q,band.p,c].join('/');
+  if(duals.has(key))return duals.get(key);
+  const raw=basis(len,q),orth=[];
+  function remove(a){
+   const z=a.slice();
+   for(const u of orth){
+    let dot=0;
+    for(let i=0;i<len;i++)dot+=z[i]*u[i];
+    for(let i=0;i<len;i++)z[i]-=dot*u[i]
+   }
+   return z
+  }
+  function add(a){
+   const z=remove(a);
+   let norm=0;
+   for(let i=0;i<len;i++)norm+=z[i]*z[i];
+   if(norm<len*.001)return;
+   norm=Math.sqrt(norm);
+   for(let i=0;i<len;i++)z[i]/=norm;
+   orth.push(z)
+  }
+  add(new Float64Array(len).fill(1));
+  for(const other of targets){
+   if(other===band||other.channels&&!other.channels.includes(c))continue;
+   const p=other.p;
+   if(len/p<1||len*Math.abs(1/p-1/q)<.8)continue;
+   const pair=basis(len,p);
+   add(pair.cos);add(pair.sin)
+  }
+  const cos=remove(raw.cos),sin=remove(raw.sin);
+  let a=0,b=0,d=0;
+  for(let i=0;i<len;i++){a+=cos[i]*cos[i];b+=cos[i]*sin[i];d+=sin[i]*sin[i]}
+  const det=a*d-b*b;
+  if(det<len*len*.05)return raw;
+  const scale=len/(2*det);
+  for(let i=0;i<len;i++){
+   const x=cos[i],y=sin[i];
+   cos[i]=scale*(d*x-b*y);sin[i]=scale*(a*y-b*x)
+  }
+  const pair={cos,sin};duals.set(key,pair);return pair
+ }
  const source=sampleRect||[0,0,w,h],origin=source[v?0:1],offset=v?L:T;
+ const darkPeriods=new Set();
  const guides=channels.map(c=>{
   if(!low)return [];
-  const u=analyze(c,period,source,81,pixels.data,false,excluded);
-  return targets.map(({p})=>{
-   let x=0,y=0,e=0;
-   for(let i=0;i<u.length;i++){
-    const t=2*Math.PI*(i+origin)/p;
-    x+=u[i]*Math.cos(t);y+=u[i]*Math.sin(t);e+=u[i]*u[i]
+  const dark=phase?analyze(c,period,source,81,pixels.data,true,excluded,86):null;
+  const bright=analyze(c,period,source,81,pixels.data,false,excluded);
+  return targets.map(band=>{
+   const p=band.p;
+   if(dark&&dark.length>=4*p){
+    const len=Math.round(Math.floor(dark.length/p)*p);
+    const fit=toneFit(dark,0,len,...trig(p,len));
+    if(fit.repeat>.68&&fit.purity>.045&&Math.hypot(fit.a,fit.b)>.005){
+     const t=2*Math.PI*origin/p,co=Math.cos(t),si=Math.sin(t);
+     darkPeriods.add(p);
+     return {dark:true,x:fit.a*co-fit.b*si,y:fit.b*co+fit.a*si}
+    }
    }
-   return 2*(x*x+y*y)>.07*e*u.length?{x,y}:null
+   let x=0,y=0,e=0;
+   for(let i=0;i<bright.length;i++){
+    const t=2*Math.PI*(i+origin)/p;
+    x+=bright[i]*Math.cos(t);y+=bright[i]*Math.sin(t);e+=bright[i]*bright[i]
+   }
+   return 2*(x*x+y*y)>.07*e*bright.length?{x,y}:null
   })
  });
+ const tag=extra?'finishBands':'regularBands',label=extra?'仕上げ':'通常追加';
+ const tracking=extra?'finishTrack':'normalTrack';
+ const active=new Set(targets),stopped=new Set(),tried=new Map();
+ const tapers=new Map();
  function measure(data,initial=false){
   let energy=0,detail=0;
+  const energies=new Map(targets.map(b=>[b,0]));
   const rows=strips.map(({area,refs})=>channels.map((c,ci)=>{
-   const original=analyze(c,period,area,11,data,low,excluded),wave=new Float32Array(n),leftover=new Float32Array(n);
+   const wave=new Float32Array(n),leftover=new Float32Array(n),parts=new Map();
+   if(!initial&&!refs[ci].length)return {wave,leftover,parts};
+   const original=analyze(c,period,area,11,data,low,excluded);
    if(initial)refs[ci]=[];
    if(extra&&!initial){
     // Monitor high-frequency changes on the same sampled profiles.
@@ -1077,16 +1156,17 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
     const p=band.p,len=Math.min(n,Math.round(5*p)),hop=Math.round(p);
     let windows=refs[ci];
     if(initial){
+     const steps=tolerance?(extra?4:2):0;
+     const precomputed=Array.from({length:steps*2+1},(_,i)=>joint(len,Math.max(3,p*(1+(i-steps)*tolerance/(steps||1))),band,c));
      for(let start=0;;start=Math.min(n-len,start+hop)){
       // Use a common centre for phase comparisons even when periods differ.
       const mid=start+len/2;
       let x=0,y=0,e=0,local=p,best=0;
-      const steps=tolerance?(extra?4:2):0;
       for(let j=-steps;j<=steps;j++){
        const q=Math.max(3,p*(1+j*tolerance/(steps||1)));
        if(targets.some(other=>other!==band&&Math.abs(other.p-q)<Math.abs(p-q)))continue;
        let a=0,b=0;
-       const {cos,sin}=basis(len,q);
+       const {cos,sin}=precomputed[j+steps];
        for(let i=start;i<start+len;i++){
         a+=u[i]*cos[i-start];b+=u[i]*sin[i-start];
         if(!j)e+=u[i]*u[i]
@@ -1096,25 +1176,28 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
       }
       const purity=2*(x*x+y*y)/(len*e+1e-12);
       const guide=guides[ci][targets.indexOf(band)];
-      let match=false;
+      let match=false,anchor=null;
       if(guide){
        const t=2*Math.PI*(mid+offset)/p,co=Math.cos(t),si=Math.sin(t);
        const gx=guide.x*co+guide.y*si,gy=guide.y*co-guide.x*si;
-       match=(x*gx+y*gy)>.9*Math.hypot(x,y)*Math.hypot(gx,gy)
+       const norm=Math.hypot(gx,gy);
+       match=(x*gx+y*gy)>.9*Math.hypot(x,y)*norm;
+       if(match&&guide.dark)anchor=[gx/norm,gy/norm]
       }
       // Reject windows driven by a single bright boundary.
       let repetitions=0;
-      if(low&&purity>.085){
+      const threshold=anchor ? .036:match ? .085:.16;
+      if(low&&purity>threshold){
+       const pair=basis(len,local);
        for(let k=0;k<Math.floor(len/p);k++){
         let proj=0;
         for(let i=start+Math.round(k*p);i<start+Math.round((k+1)*p);i++){
-         const t=2*Math.PI*(i-mid)/local;
-         proj+=u[i]*(x*Math.cos(t)+y*Math.sin(t))
+         proj+=u[i]*(x*pair.cos[i-start]+y*pair.sin[i-start])
         }
         if(proj>.25*(x*x+y*y)*p/len)repetitions++
        }
       }
-      if((!low||repetitions>=3)&&purity>(match ? .085 : .16)&&2*Math.hypot(x,y)/len>.003){
+      if((!low||repetitions>=3)&&purity>threshold&&2*Math.hypot(x,y)/len>(anchor ? .0018 : .003)){
        let verified=true;
        if(fresh){
         let a=0,b=0;
@@ -1124,25 +1207,30 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
         }
         verified=a*x+b*y>.8*Math.hypot(a,b)*Math.hypot(x,y)
        }
-       if(verified)windows.push({band,start,len,x,y,purity,local,mid,match})
+       if(verified)windows.push({band,start,len,x,y,purity,local,mid,match,anchor,fit:joint(len,local,band,c),raw:basis(len,local)})
       }
       if(start===n-len)break
      }
      continue
     }
-    const taper=new Float32Array(len);
-    for(let j=0;j<len;j++)taper[j]=Math.sin(Math.PI*(j+.5)/len)**2;
+    if(!windows.some(r=>r.band===band))continue;
+    if(!tapers.has(len)){
+     const t=new Float32Array(len);
+     for(let j=0;j<len;j++)t[j]=Math.sin(Math.PI*(j+.5)/len)**2;
+     tapers.set(len,t)
+    }
+    const taper=tapers.get(len);
     const weights=new Float32Array(n),sum=new Float32Array(n),res=new Float32Array(n);
     for(const ref of windows){
      if(ref.band!==band)continue;
      const {start,len,x,y,purity,local,mid}=ref;
      let a=0,b=0;
-     const {cos,sin}=basis(len,local);
+     const {cos,sin}=ref.raw,fit=ref.fit;
      for(let i=start;i<start+len;i++){
-      a+=u[i]*cos[i-start];b+=u[i]*sin[i-start]
+      a+=u[i]*fit.cos[i-start];b+=u[i]*fit.sin[i-start]
      }
      const remaining=Math.hypot(a,b),amp=2*remaining/len;
-     energy+=amp*amp;
+     energy+=amp*amp;energies.set(band,energies.get(band)+amp*amp);
      // Measured quadrature gives the residual phase per overlapping window.
      const originalAmp=Math.hypot(x,y);
      const agreement=(a*x+b*y)/(remaining*originalAmp+1e-12);
@@ -1155,8 +1243,13 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
       const mix=.22*Math.min(1,.025/amp);
       a=(1-mix)*a+mix*x*fraction;b=(1-mix)*b+mix*y*fraction
      }
-     const gain=aligned&&amp>.002&&remaining<=1.03*originalAmp?
-      Math.min(extra ? .95 : 1,(extra?1.32:1)*regionGain*ref.support*(.45+.3*Math.min(1,amp/.025))*Math.min(1,purity*(ref.match?3:2))*band.level/100*Math.min(1,power.value/100)):0;
+     const tracked=ref.anchor&&aligned&&ref.support>.5&&(a*ref.anchor[0]+b*ref.anchor[1])>.8*remaining;
+     if(tracked){
+      const mix=.38*Math.min(1,.03/(amp+1e-12));
+      a+=(ref.anchor[0]*remaining-a)*mix;b+=(ref.anchor[1]*remaining-b)*mix
+     }
+     const gain=active.has(band)&&aligned&&amp>(tracked ? .0012 : .002)&&remaining<=1.03*originalAmp?
+      Math.min(extra ? .95 : 1,(extra?1.32:1)*regionGain*ref.support*(.45+.3*Math.min(1,amp/.025))*Math.min(1,purity*(tracked?8:ref.match?3:2))*band.level/100*Math.min(1,power.value/100)):0;
      for(let i=start;i<start+len;i++){
       const k=taper[i-start];
       const signal=2*(a*cos[i-start]+b*sin[i-start])/len;
@@ -1164,13 +1257,14 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
      }
     }
     for(let i=0;i<n;i++){
-     if(low&&evidence[Math.min(n,i+hop)]-evidence[Math.max(0,i-hop)]<p*.000002)continue;
-     const den=Math.max(.2,weights[i]);wave[i]+=sum[i]/den;leftover[i]+=res[i]/den
+     if(low&&evidence[Math.min(n,i+hop)]-evidence[Math.max(0,i-hop)]<p*.000002){sum[i]=0;continue}
+     const den=Math.max(.2,weights[i]);sum[i]/=den;wave[i]+=sum[i];leftover[i]+=res[i]/den
     }
+    parts.set(band,sum)
    }
-   return {wave,leftover}
+   return {wave,leftover,parts}
   }));
-  return {energy,rows,detail}
+  return {energy,rows,detail,energies}
  }
  await checkpoint();
  measure(pixels.data,true);
@@ -1191,12 +1285,16 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
   }
   s.refs[c]=refs.filter(r=>r.support>.2)
  }));
+ let matches=0;
+ for(const s of strips)for(const refs of s.refs)for(const r of refs)if(r.anchor)matches++;
+ diagnostics[tracking]=label+' 暗部参照 ｜ '+(darkPeriods.size?[...darkPeriods].join(' / ')+' px、位相一致 '+matches+' 窓':'十分な反復なし');
  let baseline=0;
  for(const s of strips)for(const refs of s.refs)for(const r of refs)baseline+=4*(r.x*r.x+r.y*r.y)/(r.len*r.len);
  if(!baseline){report.textContent='測定できる周期成分がありません。';return}
  let current=measure(d.data),passes=0;
  const initialEnergy=current.energy,initialDetail=current.detail;
- let reason='変化なし';
+ const startEnergy=current.energies;
+ let reason='変化なし',small=0;
  const maxPasses=extra?10:5,history=[];
  const enabled=(extra||$('refine').checked)&&+power.value>0;
  // Trial only the exact scanlines consumed by analyze(...,11).
@@ -1210,12 +1308,12 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
  const backup=enabled&&current.energy?new Uint32Array(sampleLines.length*n):null;
  const sampleBytes=backup?new Uint8Array(backup.buffer):null;
  const words=new Uint32Array(data.buffer);
- function copySamples(restore){
+ function copySamples(restore,buffer=backup){
   let q=0;
   for(const j of sampleLines){
    let idx=v?(T+j)*w+L:T*w+L+j;
    for(let i=0;i<n;i++,idx+=v?1:w){
-    if(restore)words[idx]=backup[q++];else backup[q++]=words[idx]
+    if(restore)words[idx]=buffer[q++];else buffer[q++]=words[idx]
    }
   }
  }
@@ -1223,22 +1321,32 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
   const heatmap=final?heat.getContext('2d'):null;
   const image=final?heatmap.createImageData(mw,mh):null;
   const layers=final?accepted:[current.rows],limit=final?m:sampleLines.length;
-  let changed=false;
+  let changed=false,last=-1,indices=new Int32Array(n),used=0,pairs;
   for(let line=0;line<limit;line++){
    if((line&15)===0)await checkpoint();
    const j=final?line:sampleLines[line];
    const pos=Math.max(0,Math.min(count-1,(j+.5)/step-.5)),f=pos%1;
    const lo=Math.floor(pos),hi=Math.ceil(pos),a=current.rows[lo],b=current.rows[hi];
-   const pairs=layers.map(rows=>[rows[lo],rows[hi]]);
-   for(let i=0;i<n;i++){
+   // Interpolation endpoints stay constant over a strip. Skip empty
+   // columns for every line between these endpoints.
+   const key=lo*count+hi;
+   if(last!==key){
+    pairs=layers.map(rows=>[rows[lo],rows[hi]]);
+    last=key;used=0;
+    for(let i=0;i<n;i++){
+     let active=false;
+     for(let q=0;q<channels.length&&!active;q++){
+      if(final&&(a[q].leftover[i]||b[q].leftover[i]))active=true;
+      for(let k=0;k<pairs.length&&!active;k++)
+       if(pairs[k][0][q].wave[i]||pairs[k][1][q].wave[i])active=true
+     }
+     if(active)indices[used++]=i
+    }
+   }
+   for(let slot=0;slot<used;slot++){
+    const i=indices[slot];
     let z=0;
     if(final)for(let q=0;q<channels.length;q++)z=Math.max(z,Math.abs((1-f)*a[q].leftover[i]+f*b[q].leftover[i]));
-    let active=z>0;
-    for(let t=0;!active&&t<pairs.length;t++){
-     const pair=pairs[t];
-     for(let q=0;q<channels.length;q++)if(pair[0][q].wave[i]||pair[1][q].wave[i]){active=true;break}
-    }
-    if(!active)continue;
     const x=L+(v?i:j),y=T+(v?j:i),idx=4*(y*w+x),mi=4*(Math.floor(y*mh/h)*mw+Math.floor(x*mw/w));
     const peak=Math.max(pixels.data[idx],pixels.data[idx+1],pixels.data[idx+2]);
     if(extra&&mask&&mask[mi+3]&&mask[mi])continue;
@@ -1246,11 +1354,24 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
     // shadows. Allow a larger step only on supported residuals.
     const dark=extra&&low?Math.min(1,Math.max(0,(36-peak)/24)):0;
     const cap=.04+.065*dark;
+    const shadowBoost=adaptive&&darkPeriods.size?1+.24*dark:1;
     const k=edgeGain(pixels.data,idx,x,y)*(mask?1-mask[mi+3]/255:1)*Math.min(1,shadowWeight(peak,low)*(1+dark),(255-peak)/24,(rect||(extra&&focusArea))?Math.min(x-L+1,R-x,y-T+1,B-y)/fade:1);
     if(!k)continue;
     if(final&&z){
      image.data[mi]=255;image.data[mi+1]=112;
      image.data[mi+3]=Math.max(image.data[mi+3],Math.min(210,z*9000)*k)
+    }
+    if(mono){
+     const factor=-k*(1+dark*(darkLevel-1));
+     const before=words[idx>>2];
+     for(let t=0;t<pairs.length;t++){
+      const pair=pairs[t],wave=(1-f)*pair[0][0].wave[i]+f*pair[1][0].wave[i];
+      if(!wave)continue;
+      const gain=Math.exp(factor*Math.max(-cap,Math.min(cap,wave*shadowBoost)));
+      data[idx]*=gain;data[idx+1]*=gain;data[idx+2]*=gain
+     }
+     if(before!==words[idx>>2])changed=true;
+     continue
     }
     const before=words[idx>>2];
     const rgbBase=final?data:sampleBytes,offset=final?idx:4*(line*n+i);
@@ -1260,9 +1381,8 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
      for(let q=0;q<channels.length;q++){
       const wave=(1-f)*pair[0][q].wave[i]+f*pair[1][q].wave[i];
       if(!wave)continue;
-      const gain=Math.exp(-k*(1+dark*(darkLevel-1))*Math.max(-cap,Math.min(cap,wave)));
+      const gain=Math.exp(-k*(1+dark*(darkLevel-1))*Math.max(-cap,Math.min(cap,wave*shadowBoost)));
       data[idx+q]*=gain;
-      if(mono){data[idx+1]*=gain;data[idx+2]*=gain}
      }
      if(extra&&!mono){
      // Limit cumulative hue shifts relative to the normal correction.
@@ -1288,12 +1408,39 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
  }
  if(backup){
   copySamples(false);
+  const trial=targets.length>1?new Uint32Array(backup.length):null;
   await checkpoint();
   while(passes<maxPasses&&current.energy){
    if(extra)$('progressText').textContent='高精度仕上げ ｜ '+(passes+1)+'回目を検証中…';
-   if(!await applyRows(false)){reason='画素変化なし';break}
-   await checkpoint();
-   const next=measure(data);
+   if(trial)copySamples(false,trial);
+   let next=null;
+   while(active.size){
+    if(!await applyRows(false)){reason='画素変化なし';break}
+    await checkpoint();
+    const candidate=measure(data);
+    const reject=[];
+    for(const band of active){
+     const before=current.energies.get(band),after=candidate.energies.get(band);
+     if(!before||after>=before*.998)reject.push(band)
+    }
+    if(!reject.length){
+     const harm=[...stopped].some(b=>candidate.energies.get(b)>current.energies.get(b)*1.01+1e-10);
+     if(harm)reason='停止済み周期の増加を防止';else next=candidate;
+     break
+    }
+    for(const b of reject){active.delete(b);stopped.add(b)}
+    if(!active.size){reason='周期別に改善が止まりました';break}
+    // Retry from the same pixels without the rejected components.
+    copySamples(true,trial);
+    for(const row of current.rows)for(const item of row){
+     item.wave.fill(0);
+     for(const b of active){
+      const part=item.parts.get(b);
+      if(part)for(let i=0;i<n;i++)item.wave[i]+=part[i]
+     }
+    }
+   }
+   if(!next)break;
    if(!Number.isFinite(next.energy)||next.energy>=current.energy*(extra ? .99 : .98)){
     reason='改善が小さいため停止';break
    }
@@ -1303,12 +1450,19 @@ async function refine(d,mask,mw,mh,fade,checkpoint,extra=false){
    // Only wave data is needed for full-size replay.
    accepted.push(current.rows.map(row=>row.map(({wave})=>({wave}))));
    history.push((100*(1-Math.sqrt(next.energy/current.energy))).toFixed(1)+'%');
+   for(const b of active)tried.set(b,(tried.get(b)||0)+1);
+   small=next.energy>current.energy*.9801?small+1:0;
    current=next;passes++;
+   if(small>=2){reason='振幅の改善が2回連続1%未満';break}
    if(!current.energy||current.energy<initialEnergy*.0004){reason='残留成分が微小';break}
    if(passes===maxPasses)reason='上限到達'
   }
   copySamples(true)
  }
+ diagnostics[tag]=label+' 周期別（局所振幅） ｜ '+targets.map(b=>{
+  const before=startEnergy.get(b),after=current.energies.get(b);
+  return b.p+' px '+(!before?'測定対象なし':(tried.get(b)||0)+'回採用 '+(100*(1-Math.sqrt(after/before))).toFixed(1)+'%低減'+(stopped.has(b)?'（改善不足で停止）':''))
+ }).join(' / ');
  diagnostics[extra?'finish':'regular']=(extra?'仕上げ':'通常追加')+' 各回の振幅低減率 ｜ '+(history.join(' / ')||'なし');
  if(extra&&!passes){report.textContent='仕上げ 0回 ｜ '+reason+'。通常補正を維持しました。';return}
  await applyRows(true);
@@ -1334,7 +1488,7 @@ function verification(){
   brushLog.set(key,(brushLog.get(key)||0)+1)
  }
  return [
- 'Luma 4.1 ｜ 検証用',
+ 'Luma 4.2 ｜ 検証用',
  '画像 '+nameBase.replace(/[\r\n]/g,' ')+'_luma.'+($('format').selectedIndex?'jpg':'png'),
  '解像度 '+w+' × '+h+' px ｜ '+selected($('format')),
  '範囲（左上 x, y, 幅, 高さ / px）',
@@ -1353,7 +1507,7 @@ function verification(){
  ...Array.from(brushLog,([key,count])=>key+' × '+count),
  '解析結果（書き出し前の推定値）',
  $('measure').textContent,finishResult,$('result').textContent,
- automatic?'実測波形 ｜ '+plan.why:'',diagnostics.colour,diagnostics.checks,diagnostics.regular,diagnostics.finish,diagnostics.channels
+ automatic?'実測波形 ｜ '+plan.why:'',diagnostics.colour,diagnostics.checks,diagnostics.normalTrack,diagnostics.finishTrack,diagnostics.regularBands,diagnostics.finishBands,diagnostics.regular,diagnostics.finish,diagnostics.channels,diagnostics.time
  ].filter(Boolean).join('\n')
 }
 function refreshReport(){
@@ -1398,7 +1552,8 @@ function queueSlider(){
 }
 $('panel').addEventListener('change',e=>{if(sliderTimer&&e.target.type==='range')draw()});
 function draw(fast=false){
- diagnostics=fast===true?{regular:diagnostics.regular,colour:diagnostics.colour}:{};
+ const started=performance.now();
+ diagnostics=fast===true?{normalTrack:diagnostics.normalTrack,regularBands:diagnostics.regularBands,regular:diagnostics.regular,colour:diagnostics.colour}:{};
  fineGuard=$('guard').checked;
  $('reportMode').selectedIndex=0;finishResult='';
  $('confidence').disabled=true;
@@ -1428,7 +1583,12 @@ function draw(fast=false){
  for(let y=T;y<B;y++){
  if((y&15)===0)await checkpoint();
  for(let x=L,t=4*(y*w+L);x<R;x++,t+=4){
- let i=v?x:y,peak=Math.max(a[t],a[t+1],a[t+2]);
+ let i=v?x:y;
+ if(auto&&!view&&!mask&&gain.length===1){
+  const pair=field[v?y:x];
+  if(!pair[0].waves[0][i]&&!pair[1].waves[0][i])continue
+ }
+ let peak=Math.max(a[t],a[t+1],a[t+2]);
  let k=Math.min(1,shadowWeight(peak,low),(255-peak)/24);
  k*=1+(shadow-1)*Math.max(0,Math.min(1,(90-peak)/55));
  if(low)k=Math.min(k,1);
@@ -1479,14 +1639,20 @@ function draw(fast=false){
   if(!ok){boosted=false;restoreBoxes()}
   else $('measure').textContent=$('measure').textContent.replace(/^通常補正時 ｜ /,'').replace(/^/,'通常補正時 ｜ ')
  }
- diagnostics.channels=auto?channelReport(b,[...plan.list.filter(z=>z.on&&z.level).map(z=>z.p),...(diagnostics.extra||[])]):'';
- $('colourInfo').textContent=[diagnostics.colour,diagnostics.checks].filter(Boolean).join(' ｜ ');
+ if(auto){
+  const periods=[...plan.list.filter(z=>z.on&&z.level).map(z=>z.p),...(diagnostics.extra||[])];
+  diagnostics.channels=channelReport(b,periods);
+  if(sampleRect&&String(sampleRect)!==String(bounds()))diagnostics.channels+='\n'+channelReport(b,periods,sampleRect,'検出枠')
+ }
+ $('colourInfo').textContent=[diagnostics.colour,diagnostics.finishTrack||diagnostics.normalTrack,diagnostics.checks].filter(Boolean).join(' ｜ ');
  changed=0;
- for(let t=0;t<b.length;t+=4)if(b[t]!==a[t]||b[t+1]!==a[t+1]||b[t+2]!==a[t+2])changed++;
+ const sourceWords=new Uint32Array(a.buffer),outputWords=new Uint32Array(b.buffer);
+ for(let t=0;t<outputWords.length;t++)changed+=+(outputWords[t]!==sourceWords[t]);
  changeCount=changed;$('result').textContent=changed?'枠内で画素値が変わった割合　'+(100*changed/((R-L)*(B-T))).toFixed(1)+'%':'変化なし。補正の強さや適用範囲を確認してください。';
  $('confidence').disabled=!auto;
  if(mapping){if(auto)paintConfidence();else mapping=false;updateView()}
  if(view&&fast!==true)oc.putImageData(view,0,0);out.putImageData(d,0,0);$('save').disabled=false;
+ diagnostics.time=(fast===true?'仕上げ処理':'補正処理')+'時間（描画待ち含む） '+Math.round(performance.now()-started)+' ms';
  refreshReport();const message=$('boostInfo').textContent;boostUI();if(!boosted&&fast===true)$('boostInfo').textContent=message;$('progressText').textContent='';
  }catch(error){
   if(error!==cancelled&&id===generation){
