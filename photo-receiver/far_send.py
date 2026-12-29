@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 ADDRESS_FILE = HERE / "far_view.txt"
 STATE_FILE = HERE / "far_view_state.json"
 TIMEOUT = 20
+BIG_TIMEOUT = 60            # 元の大きさの写真を送る時。別の列で送るので、長く待ってもほかを止めない
 BEAT_SECONDS = 15           # つながっていることを、これだけの間隔で知らせる（見る側は45秒で「切れた」と出す）
 IDLE_SECONDS = 3            # 撮り終わってこれだけ写真が来なければ、もう来ないと知らせる（カメラが写真を渡すまで、少し間が空く）
 SMALL_SECONDS = 8           # 縮めた写真ができるのを待つ長さ
@@ -56,7 +57,8 @@ class FarSender:
         self.address, self.photos, self.plan, self.stop = address, photos, plan, stop
         self.file_of, self.on_stars = file_of, on_stars
         self.url = urlsplit(address)
-        self.link = None
+        self.lane = threading.local()       # 接続は列ごとに持つ（知らせと縮めた写真の列、元の大きさの写真の列）
+        self.big_lock = threading.Lock()    # 元の大きさの写真を送っている間、持っている
         self.stars_rev = ""     # 最後に受け取った★の版
         self.drop_stars = False     # 置き場の★も消すよう頼まれたか
         self.wake = threading.Event()
@@ -73,6 +75,7 @@ class FarSender:
         self.viewers = None     # 見ている画面の (数, 上限)。まだ分からなければ None
         self.own_open = False   # 確認用の画面がつながっているか
         self.fails = 0          # 続けて失敗した回数
+        self.big_fails = 0      # 元の大きさの写真の列で、続けて失敗した回数
         self.denied = False
         self.beat_at, self.saved_at = 0.0, 0.0
         self.told, self.told_busy = None, False     # 最後に知らせた中身と、途中かどうか
@@ -119,7 +122,7 @@ class FarSender:
             if self.on or self.ending:
                 return self.on
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
-            self.sent, self.fails, self.denied, self.told, self.viewers = 0, 0, False, None, None
+            self.sent, self.fails, self.big_fails, self.denied, self.told, self.viewers = 0, 0, 0, False, None, None
             self.stars_rev, self.drop_stars, self.own_open = "", False, False
             self.queue, self.set, self.set_at, self.told_set, self.plain, self.big = {}, 1, 0, 0, 0, None
             self.began, self.titles, self.closing, self.picks = int(time.time() * 1000), {}, "", {}
@@ -190,16 +193,20 @@ class FarSender:
                 photo["small"], photo["plain"] = data if good else b"", not good
         self.wake.set()
 
-    def next_photo(self):
-        """今送れる写真の (番号, 写真, 縮めた方か)。縮めた写真を全部先に、同じなら新しい方から。なければ None。"""
-        waiting, now = self.waiting(), time.monotonic()
-        for number, photo in waiting:
-            if photo["small"] and not photo["sent"]:
-                return number, photo, True
-        for number, photo in waiting:
-            if (photo["sent"] or photo["plain"] or now - photo["at"] > SMALL_SECONDS or now - self.page_at > PAGE_SECONDS):
-                return number, photo, False
+    def next_photo(self, small: bool):
+        """今送れる写真の (番号, 写真)。small なら縮めた方、でなければ元の大きさの方。新しい方から。なければ None。"""
+        now = time.monotonic()
+        for number, photo in self.waiting():
+            if (photo["small"] and not photo["sent"] if small else
+                    photo["sent"] or photo["plain"] or now - photo["at"] > SMALL_SECONDS or now - self.page_at > PAGE_SECONDS):
+                return number, photo
         return None
+
+    def first(self, photo: dict) -> bool:
+        """写真を送れたことを記す。縮めた方も元の方も、まだ送れていなかったなら True。"""
+        with self.queue_lock:
+            new, photo["sent"] = not photo["sent"], True
+        return new
 
     def finish(self) -> bool:
         with self.lock:
@@ -247,7 +254,7 @@ class FarSender:
 
     def brief(self) -> dict:
         """いつも画面に出す分。"""
-        return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1 and (self.on or self.ending),
+        return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1 and (self.on or self.ending) or self.big_fails > 1 and self.on,
                 "waiting": len(self.waiting()) if self.on else 0,
                 "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open, "set": self.set, "only": self.only}
 
@@ -262,7 +269,7 @@ class FarSender:
         elif not self.on:
             note = "" if not self.old else ("前のアドレスの画面には、電波が戻ったら知らせます" if self.fails > 1
                                             else "前のアドレスの画面に知らせています")
-        elif self.fails > 1:
+        elif self.fails > 1 or self.big_fails > 1:
             note = f"送れていません（まだの写真 {waiting}枚）。電波が戻ったら送ります"
         elif waiting:
             note = f"送っています（あと{waiting}枚）"
@@ -282,23 +289,31 @@ class FarSender:
                 "limit": self.viewers[1] if self.viewers else None}
 
     # ---- 送る ----
-    def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json", room: str = "") -> bytes:
+    @property
+    def link(self):
+        return getattr(self.lane, "link", None)
+
+    @link.setter
+    def link(self, link):
+        self.lane.link = link
+
+    def call(self, method: str, path: str, body: bytes = b"", kind: str = "application/json", room: str = "", timeout: int = TIMEOUT) -> bytes:
         """1回分のやり取り。しばらく使わない間に切れた接続なら、つなぎ直して1度だけやり直す。"""
         while True:
             fresh = self.link is None
             try:
                 if fresh:
-                    self.link = (http.client.HTTPConnection(self.url.netloc, timeout=TIMEOUT)
+                    self.link = (http.client.HTTPConnection(self.url.netloc, timeout=timeout)
                                  if self.url.scheme == "http" else
-                                 http.client.HTTPSConnection(self.url.netloc, timeout=TIMEOUT,
+                                 http.client.HTTPSConnection(self.url.netloc, timeout=timeout,
                                                              context=ssl.create_default_context()))
                 self.link.request(method, f"/api/{room or self.room}{path}", body,
                                   {"Authorization": "Bearer " + self.key, "Content-Type": kind})
                 answer = self.link.getresponse()
                 text = answer.read()
-            except (OSError, http.client.HTTPException):
+            except (OSError, http.client.HTTPException) as err:
                 self.close()
-                if fresh:
+                if fresh or isinstance(err, TimeoutError):
                     raise
                 continue
             if answer.status in (403, 413, 415):
@@ -361,6 +376,8 @@ class FarSender:
     def step(self):
         """今やることを1つだけする。"""
         if self.ending:
+            if self.big_lock.locked():      # 送っている途中の写真が、消した後に届かないように待つ
+                return
             self.beat(left=0, total=0, busy=False)      # 終える直前に付いた★も、消す前に受け取る
             self.call("DELETE", "")
             with self.lock:
@@ -375,7 +392,7 @@ class FarSender:
             if not self.old and not self.on:
                 self.close()
             return
-        waiting = self.next_photo()
+        waiting = self.next_photo(True)
         left, total, shoot_at, look, busy, battery, trouble = self.plan()
         group = self.set
         now, news = time.monotonic(), (left, total, shoot_at, battery, trouble, group, self.closing,
@@ -386,28 +403,7 @@ class FarSender:
         # カウントダウンの始まりは、たまった写真より先に知らせる
         counting = shoot_at is not None and shoot_at - now > 1 and (self.told is None or shoot_at != self.told[2])
         if waiting and not counting and group in (1, self.told_set):       # 組が替わったことは、写真より先に知らせる
-            number, photo, small = waiting       # たまっているときは、新しい写真から見せる
-            data, of = photo["small"] if small else photo["data"], photo["set"]
-            # この写真で終わりか。縮めた写真を送れた後で元の写真も送るのは、モニター用を使う時だけ
-            last = small and self.only
-            kind = "&light=1" + "&last=1" * last if small else "&late=1" * photo["sent"]
-            if not small and photo["sent"] and self.only:       # 待つ間に、モニター用を使わないことにした
-                return self.forget(number)
-            began = time.monotonic()
-            try:
-                self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}&set={of}{kind}", data, "image/jpeg")
-            except Denied as err:
-                if err.args[0] == 403:
-                    raise
-                print(f"この写真は送れません（{len(data) / 1024:.0f}KB）", flush=True)
-            else:
-                self.sent += of == self.set and not photo["sent"]
-                self.plain += not small and not photo["sent"]
-                print(f"遠くへ{'縮めて' * small}送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
-            if small:
-                photo["sent"], photo["small"] = True, b""
-            if last or not small:
-                self.forget(number)
+            self.send_photo(*waiting, True)       # たまっているときは、新しい写真から見せる
             self.beat_at = time.monotonic()
         elif (news != self.told or now - self.beat_at > BEAT_SECONDS
                 or self.told_busy and not busy or self.drop_stars or self.viewers != self.big_of):
@@ -426,9 +422,67 @@ class FarSender:
         elif self.old:      # 送っている間は、ほかにすることがない時に
             self.leave_old()
 
+    def send_photo(self, number: int, photo: dict, small: bool):
+        # この写真で終わりか。縮めた写真を送れた後で元の写真も送るのは、モニター用を使う時だけ
+        last = small and self.only
+        if not small and photo["sent"] and self.only:       # 待つ間に、モニター用を使わないことにした
+            return self.forget(number)
+        data = photo["small"] if small else photo["data"]
+        kind = "&light=1" + "&last=1" * last if small else "&late=1" * photo["sent"]
+        began = time.monotonic()
+        try:
+            self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}&set={photo['set']}{kind}", data, "image/jpeg",
+                      timeout=TIMEOUT if small else BIG_TIMEOUT)
+        except Denied as err:
+            if err.args[0] == 403:
+                raise
+            print(f"この写真は送れません（{len(data) / 1024:.0f}KB）", flush=True)
+            if small:
+                photo["sent"] = True
+        else:
+            if self.first(photo):
+                self.sent += photo["set"] == self.set
+                self.plain += not small
+            print(f"遠くへ{'縮めて' * small}送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
+        if small:
+            photo["small"] = b""
+        if last or not small:
+            self.forget(number)
+
+    def deny(self):
+        self.denied = True
+        with self.lock:
+            self.on = self.ending = False
+            self.save()
+
+    def run_big(self):
+        """元の大きさの写真だけを送る列。遅い電波で詰まっても、つながっている知らせと縮めた写真を止めない。"""
+        while not self.stop.is_set():
+            pause = 0.3
+            with self.big_lock:
+                # 組が替わったことは、写真より先に知らせる。on は big_lock を持ってから見る（終える時に、消した後で送らない）
+                waiting = self.on and self.set in (1, self.told_set) and self.next_photo(False)
+                if waiting:
+                    try:
+                        self.send_photo(*waiting, False)
+                        self.big_fails = 0
+                    except Denied:
+                        self.deny()
+                    except (OSError, http.client.HTTPException) as err:
+                        self.big_fails += 1
+                        if self.big_fails == 2:
+                            print(f"元の大きさの写真を遠くへ送れません（{type(err).__name__}）。続けて試します", flush=True)
+                        pause = RETRY_SECONDS[min(self.big_fails, len(RETRY_SECONDS)) - 1]
+                elif not self.on:
+                    self.close()
+                    pause = 1
+            self.stop.wait(pause)
+        self.close()
+
     def run(self):
         if self.on:
             self.done = {number for number, _ in self.photos()}
+        threading.Thread(target=self.run_big, daemon=True).start()
         while not self.stop.is_set():
             if not (self.on or self.ending or self.old) or self.denied:
                 self.wake.wait(1)
@@ -439,10 +493,7 @@ class FarSender:
                 self.fails = 0
                 pause = 0.3
             except Denied:
-                self.denied = True
-                with self.lock:
-                    self.on = self.ending = False
-                    self.save()
+                self.deny()
                 continue
             except (OSError, http.client.HTTPException) as err:
                 self.fails += 1
