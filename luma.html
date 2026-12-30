@@ -111,7 +111,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 }
 .tile .why{display:block;font-size:11px;line-height:1.4;color:#ffe2a2;overflow-wrap:anywhere}
 </style>
-<main><header><div><strong><i>≋</i>Luma 4.23</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
+<main><header><div><strong><i>≋</i>Luma 4.24</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
 <input hidden id="file" multiple type="file" accept="image/jpeg,image/png,image/webp">
 <div id="batch" hidden>
 <div class="brow"><strong>一括補正</strong><span id="stats"></span><button id="jump">編集画面へ ↓</button><button id="fold">一覧を閉じる</button></div>
@@ -4093,7 +4093,7 @@ function verification(){
   brushLog.set(key,(brushLog.get(key)||0)+1)
  }
  return [
- 'Luma 4.23 ｜ 検証用',
+ 'Luma 4.24 ｜ 検証用',
  '画像 '+nameBase.replace(/[\r\n]/g,' ')+'_luma.'+($('format').selectedIndex?'jpg':'png'),
  '解像度 '+w+' × '+h+' px ｜ '+selected($('format')),
  '範囲（左上 x, y, 幅, 高さ / px）',
@@ -4852,6 +4852,218 @@ $('heldLocal').onclick=()=>{$('engine').value='local';$('engine').onchange()};
 $('heldRange').onclick=()=>{$('rangePanel').open=true;$('both').onclick()};
 $('engine').onchange=()=>{if(selecting==='target')mode(false);field=null;ui418();draw()};
 $('smooth418').onchange=$('tune418').onchange=$('strong419').onchange=$('protect420').onchange=()=>draw();
+// 4.24: wide stripes whose spacing grows along the photo. A shutter curtain
+// speeds up while it crosses the sensor, so a light that flickers at a steady
+// rate leaves stripes evenly spaced in time, not in pixels: t = sqrt(x + c).
+// Rows that only repeat the same columns cannot prove a period, therefore the
+// wave must explain most of the background across the whole width.
+const LAWS424=[[Infinity,0],[.12,0],[.255,0],[.5,0],[.12,1],[.255,1],[.5,1]];
+let longKey='';
+const periodKey=()=>vertical+':'+(+bands[0]?.p||0).toFixed(2);
+const time424=(x,c,rev)=>{
+ const u=rev?1-x:x;
+ const t=c===Infinity?u:(Math.sqrt(u+c)-Math.sqrt(c))/(Math.sqrt(1+c)-Math.sqrt(c));
+ return rev?1-t:t
+};
+// Median colour of each strip in N columns, on every other pair of lines.
+function strips424(v,data=pixels.data,offset=0,N=480,K=24){
+ const n=v?w:h,m=v?h:w,out=[];
+ for(let j=0;j<K;j++){
+  const lo=Math.floor(j*m/K),hi=Math.floor((j+1)*m/K),step=Math.max(2,Math.floor((hi-lo)/21)),lines=[];
+  for(let q=lo+offset*(step>>1);q<hi;q+=step){
+   const line=new Float32Array(3*N);
+   for(let i=0;i<N;i++){
+    const a=Math.floor(i*n/N),b=Math.max(a+1,Math.floor((i+1)*n/N));
+    let r=0,g=0,z=0;
+    for(let x=a;x<b;x++){const k=4*(v?q*w+x:x*w+q);r+=data[k];g+=data[k+1];z+=data[k+2]}
+    line[3*i]=r/(b-a);line[3*i+1]=g/(b-a);line[3*i+2]=z/(b-a)
+   }
+   lines.push(line)
+  }
+  const value=new Float32Array(3*N),column=new Float32Array(lines.length),mid=lines.length>>1;
+  for(let i=0;i<3*N;i++){for(let k=0;k<lines.length;k++)column[k]=lines[k][i];column.sort();value[i]=column[mid]}
+  out.push({value})
+ }
+ // Trust smooth background only; outlines of people and stands are skipped.
+ const gap=Math.round(N/60),reach=Math.round(N/120);
+ for(const s of out){
+  const {value}=s,y=i=>{i=Math.max(0,Math.min(N-1,i))*3;return (value[i]+value[i+1]+value[i+2])/3},raw=new Float32Array(N);
+  for(let i=0;i<N;i++){
+   const top=Math.max(value[3*i],value[3*i+1],value[3*i+2]);
+   raw[i]=top>=245||y(i)<=6?0:Math.min(1,(1.5/(Math.abs(y(i)-.5*(y(i-gap)+y(i+gap)))+.01))**2)
+  }
+  s.weight=raw.map((_,i)=>{let z=1;for(const d of [-reach,-(reach>>1),0,reach>>1,reach])z=Math.min(z,raw[Math.max(0,Math.min(N-1,i+d))]);return z});
+  s.support=s.weight.reduce((a,b)=>a+b,0)/N
+ }
+ return Object.assign(out,{N,K,m,n,v})
+}
+// Weighted least squares with several right-hand sides.
+function solve424(A,W,Y,ridge=0,free=5){
+ const p=A.length,c=Y.length,n=W.length,M=Array.from({length:p},()=>new Float64Array(p+c));
+ for(let i=0;i<n;i++){
+  const z=W[i];if(!z)continue;
+  for(let a=0;a<p;a++){
+   const u=z*A[a][i],row=M[a];
+   for(let b=0;b<=a;b++)row[b]+=u*A[b][i];
+   for(let k=0;k<c;k++)row[p+k]+=u*Y[k][i]
+  }
+ }
+ for(let a=0;a<p;a++){for(let b=a+1;b<p;b++)M[a][b]=M[b][a];M[a][a]+=1e-6*n+(a>=free?ridge*n:0)}
+ for(let a=0;a<p;a++){
+  const d=M[a][a];for(let j=a;j<p+c;j++)M[a][j]/=d;
+  for(let b=0;b<p;b++)if(b!==a){const u=M[b][a];if(u)for(let j=a;j<p+c;j++)M[b][j]-=u*M[a][j]}
+ }
+ return Y.map((_,k)=>M.map(row=>row[p+k]))
+}
+const trend424=N=>[0,1,2,3,4].map(k=>Float64Array.from({length:N},(_,i)=>Math.cos(k*Math.acos((2*i+1)/N-1))));
+const column424=(s,N,mix)=>Float64Array.from({length:N},(_,i)=>mix[0]*s.value[3*i]+mix[1]*s.value[3*i+1]+mix[2]*s.value[3*i+2]);
+const wave424=(N,cycles,law)=>[Math.cos,Math.sin].map(f=>Float64Array.from({length:N},(_,i)=>f(2*Math.PI*cycles*time424((i+.5)/N,...law))));
+// Background-only fit once per strip, reused for every trial.
+function base424(strips,mix){
+ const {N}=strips,T=trend424(N);
+ return strips.filter(s=>s.support>.5).map(s=>{
+  const y=column424(s,N,mix),b=solve424(T,s.weight,[y])[0];
+  return {s,y,rest:y.map((v,i)=>v-T.reduce((a,t,k)=>a+t[i]*b[k],0))}
+ })
+}
+function test424(base,T,cycles,law,robust=1){
+ const N=T[0].length,A=[...T,...wave424(N,cycles,law)],z=[];
+ let before=0,after=0;
+ for(const {s,rest} of base){
+  let W=s.weight,b;
+  for(let round=0;round<=robust;round++){
+   b=solve424(A,W,[rest])[0];
+   if(round<robust)W=s.weight.map((v,i)=>{
+    let e=rest[i];for(let k=0;k<A.length;k++)e-=A[k][i]*b[k];
+    return v*Math.min(1,(2/(Math.abs(e)+.01))**2)
+   })
+  }
+  const flat=robust?solve424(T,W,[rest])[0]:null;
+  let p=0,q=0,sum=0;
+  for(let i=0;i<N;i++){
+   const v=W[i];if(!v)continue;
+   let e=rest[i],o=rest[i];
+   for(let k=0;k<A.length;k++)e-=A[k][i]*b[k];
+   if(flat)for(let k=0;k<5;k++)o-=T[k][i]*flat[k];
+   p+=v*o*o;q+=v*e*e;sum+=v
+  }
+  before+=p/sum;after+=q/sum;z.push([b[5],b[6]])
+ }
+ const mean=[0,1].map(k=>z.reduce((a,v)=>a+v[k],0)/z.length),amp=z.reduce((a,v)=>a+mag418(v),0)/z.length;
+ const explained=1-after/Math.max(1e-6,before),r=mag418(mean)/Math.max(1e-6,amp);
+ return {cycles,law,explained,r,amp,mean,score:explained*r}
+}
+async function long424(v,checkpoint){
+ const strips=strips424(v),{N}=strips,T=trend424(N),n=strips.n;
+ let best=null;
+ for(const mix of [[1/3,1/3,1/3],[0,.5,.5]]){
+  const base=base424(strips,mix);
+  if(base.length<8)continue;
+  for(const law of LAWS424){
+   await checkpoint();
+   let top=null;
+   for(let c=3;c<=12;c+=.2){const z=test424(base,T,c,law,0);if(!top||z.score>top.score)top=z}
+   const centre=top.cycles;top=null;
+   for(const d of [-.15,-.1,-.05,0,.05,.1,.15]){const z=test424(base,T,centre+d,law);if(!top||z.score>top.score)top=z}
+   if(!best||top.score>best.score)best={...top,mix,base}
+  }
+ }
+ if(!best)return {note:'背景の測れる範囲が不足'};
+ const {law,cycles,base,mix}=best;
+ // The left and right halves must show the same wave on their own.
+ const wave=wave424(N,cycles,law),half=[0,1].map(side=>{
+  const A=[...T,...wave.flatMap(f=>[0,1].map(k=>f.map((z,i)=>(k?i>=N/2:i<N/2)?z:0)))],sum=[0,0];
+  for(const {s,rest} of base){const b=solve424(A,s.weight,[rest],.002)[0];sum[0]+=b[5+side]/base.length;sum[1]+=b[7+side]/base.length}
+  return dot418(sum,best.mean)/mag418(best.mean)**2*(dot418(sum,best.mean)>.7*mag418(sum)*mag418(best.mean)?1:0)
+ });
+ const ok=cycles>=3.15&&cycles<=11.9&&best.explained>=.48&&best.r>=.9&&best.amp>=.8&&Math.min(...half)>=.3;
+ const note=(n/cycles).toFixed(0)+' px相当・'+cycles.toFixed(2)+'本'+(law[0]===Infinity?'・等間隔':'・間隔が'+(law[1]?'左（上）':'右（下）')+'へ広がる')+' 説明率 '+best.explained.toFixed(2)+' 一致 '+best.r.toFixed(2)+(ok?'（採用）':'（不採用）');
+ if(!ok)return {note};
+ // One RGB wave for the photo. A colour without a steady wave stays untouched.
+ const fits=base.map(({s})=>{
+  const Y=[0,1,2].map(c=>column424(s,N,[0,1,2].map(k=>+(k===c))));
+  return solve424([...T,...wave],s.weight,Y).map(b=>[b[5],b[6]])
+ });
+ let rgbWave=[0,1,2].map(c=>{
+  const list=fits.map(f=>f[c]),z=[0,1].map(k=>median417(list.map(a=>a[k]))),size=list.reduce((a,b)=>a+mag418(b),0)/list.length;
+  const r=mag418([0,1].map(k=>list.reduce((a,b)=>a+b[k],0)/list.length))/Math.max(1e-6,size);
+  return scale418(z,unit418((r-.5)/.3))
+ });
+ const norm=mag418(grey418(rgbWave));
+ if(norm<.3)return {note:note.replace('（採用）','（不採用）')};
+ rgbWave=rgbWave.map(z=>scale418(z,1/norm));
+ const g={...geometry418(n/cycles,v),bands:null},y=[grey418(rgbWave),[0,0],[0,0],[0,0]];
+ const model={long:true,law,cycles,p:n/cycles,template:[rgbWave,...[1,2,3].map(()=>[[0,0],[0,0],[0,0]])],y,dir:scale418(y[0],1/mag418(y[0])),levels:[1,0,0,0],fitR:best.explained,checkR:best.r,score:best.score,used:base.length,held:base.length};
+ return {g,model:Object.assign(model,field424(strips,model)),note}
+}
+// Amplitude per strip, changing linearly across the photo.
+function measure424(strips,model){
+ const {N}=strips,T=trend424(N),[c,s]=wave424(N,model.cycles,model.law),mix=[.25,.5,.25];
+ const unit=c.map((z,i)=>model.dir[0]*z+model.dir[1]*s[i]);
+ const A=[...T,unit.map((z,i)=>z*(1-(i+.5)/N)),unit.map((z,i)=>z*(i+.5)/N)];
+ return strips.map(z=>{
+  if(z.support<.35)return null;
+  const pair=solve424(A,z.weight,[column424(z,N,mix)],.004)[0].slice(5);
+  const whole=solve424([...T,unit],z.weight,[column424(z,N,mix)])[0][5];
+  return {pair,whole,weight:unit418((z.support-.35)/.3)}
+ })
+}
+function field424(strips,model){
+ const {K,N,m,n}=strips,cells=measure424(strips,model);
+ const rows=Array.from({length:K},(_,j)=>{
+  const sum=[0,0];let mass=0;
+  cells.forEach((z,i)=>{
+   if(!z)return;
+   const k=z.weight*Math.exp(-.5*((i-j)/1.4)**2);mass+=k;
+   for(const e of [0,1])sum[e]+=k*Math.max(0,.6*z.pair[e]+.4*z.whole)
+  });
+  return sum.map(z=>Math.min(14,z/Math.max(.25,mass)))
+ });
+ // Things darker than the lit background receive less of the light.
+ const light=strips.map(({value,weight})=>{
+  const lum=i=>(value[3*i]+2*value[3*i+1]+value[3*i+2])/4,list=[];
+  for(let i=0;i<N;i++)if(weight[i]>.5)list.push(lum(i));
+  const ref=list.length>N*.2?median417(list):0;
+  return Float32Array.from({length:N},(_,i)=>ref?Math.min(1,Math.max(0,lum(i)/(.7*ref))):1)
+ });
+ const soft=blur418(Float32Array.from({length:N*K},(_,i)=>light[Math.floor(i/N)][i%N]),N,K,N/90,false);
+ const wave=[0,1,2].map(c=>Float32Array.from({length:n},(_,i)=>{
+  const a=2*Math.PI*model.cycles*time424((i+.5)/n,...model.law),[p,q]=model.template[0][c];
+  return p*Math.cos(a)+q*Math.sin(a)
+ }));
+ const at=(s,q)=>{
+  const y=Math.max(0,Math.min(K-1,(q+.5)*K/m-.5)),j=Math.floor(y),d=j<K-1?1:0,f=y-j,x=s/n;
+  const X=Math.max(0,Math.min(N-1.001,(s+.5)*N/n-.5)),i=Math.floor(X),u=X-i;
+  const a=(1-f)*(rows[j][0]*(1-x)+rows[j][1]*x)+f*(rows[j+d][0]*(1-x)+rows[j+d][1]*x);
+  const L=k=>(1-u)*soft[k*N+i]+u*soft[k*N+Math.min(N-1,i+1)];
+  return a*((1-f)*L(j)+f*L(j+d))
+ };
+ return {wave,at}
+}
+// Compare source and output on two line sets, with weights from the source.
+async function audit424(g,model,buf,checkpoint){
+ const events=[],[l,t,r,b]=bounds();
+ const sets=[0,1].map(offset=>{
+  const a=strips424(g.v,pixels.data,offset),d=strips424(g.v,buf,offset);
+  d.forEach((z,i)=>{z.weight=a[i].weight;z.support=a[i].support});
+  return [measure424(a,model),measure424(d,model),a]
+ });
+ await checkpoint();
+ const {K,m,n}=sets[0][2];
+ let gain=0,loss=0,rise=0,drift=0;
+ const one=z=>({projection:z.whole,amp:Math.abs(z.whole),red:0,blue:0});
+ for(let j=0;j<K;j++){
+  const [[a,d],[c,e]]=sets.map(z=>[z[0][j],z[1][j]]);
+  if(!a||!c||!d||!e)continue;
+  const lo=Math.floor(j*m/K),hi=Math.floor((j+1)*m/K),x=g.v?0:lo,y=g.v?lo:0,X=g.v?n:hi,Y=g.v?hi:n;
+  if(X<=l||Y<=t||x>=r||y>=b)continue;
+  const z=Math.abs(a.whole)-Math.abs(d.whole),check=Math.abs(c.whole)-Math.abs(e.whole);
+  gain+=Math.max(0,Math.min(z,check));loss+=Math.max(0,-Math.max(z,check));
+  rise+=Math.max(0,-z)+Math.max(0,-check);drift+=Math.abs(z)+Math.abs(check);
+  events.push({x,y,X,Y,a:one(a),c:one(c),d:one(d),e:one(e),confirmed:d.whole*e.whole>0&&Math.abs(e.whole)>=.25})
+ }
+ return {events,gain,loss,red:0,blue:0,rough:0,rise:rise/Math.max(.01,drift)}
+}
 async function render418(id,checkpoint,tick,started){
  let seed=+bands[0]?.p||widthPx(),g=geometry418(seed);
  const src=pixels.data;
@@ -4862,14 +5074,18 @@ async function render418(id,checkpoint,tick,started){
  const key=cacheKey();
  let model=null,reason='',colorNote='',stats={count:0};
  const [l,t,r,b]=bounds(),size=(r-l)*(b-t);
- if(!known||!bands.length)reason='主周期を検出できません。範囲を囲むか解析幅を指定してください。';
- else if(!bands[0].on||!+bands[0].level||!+power.value)reason='主周期または補正の強さがオフです。';
+ const wide=tolerance>0&&(!known||!bands.length||autoScan===scanKey()||longKey===periodKey());
+ if(!wide&&(!known||!bands.length))reason='主周期を検出できません。範囲を囲むか解析幅を指定してください。';
+ else if(!+power.value||known&&bands.length&&(!bands[0].on||!+bands[0].level))reason='主周期または補正の強さがオフです。';
  else{
   renderWork('全体位相固定 ｜ 離れた場所で周期と位相を照合中…');
   const hit=cache418.get(src);
   if(hit?.key===key&&(hit.model||hit.turn||!turn))({model,g,notes:info.candidates}=hit);
   else{
-   let found=await select418(tolerance,checkpoint);
+   let found=known&&bands.length?await select418(tolerance,checkpoint):{notes:''};
+   // With a single column a period is only repeated, never confirmed.
+   const weak=wide&&found.model&&found.g.cols===1;
+   if(weak)found={notes:found.notes.replace('（採用）','')};
    info.candidates=found.notes;
    if(!found.model&&turn){
     renderWork('全体位相固定 ｜ もう一方の向きで縞を照合中…');
@@ -4892,7 +5108,32 @@ async function render418(id,checkpoint,tick,started){
      }
     }
    }
-   if(found.model){
+   if(!found.model&&wide){
+    renderWork('全体位相固定 ｜ 間隔が変わる広い縞を照合中…');
+    const notes=[],all=[];
+    for(const v of axis.selectedIndex?[vertical]:[vertical,1-vertical]){
+     const z=await long424(v,checkpoint);
+     notes.push((v?'縦縞 ':'横縞 ')+z.note);if(z.model)all.push(z)
+    }
+    if(id!==generation)throw cancelled;
+    info.candidates=[info.candidates,'広い縞 '+notes.join(' ／ ')].filter(Boolean).join(' ／ ');
+    const top=all.sort((a,b)=>b.model.score-a.model.score)[0];
+    if(top){
+     const untouched=photoState()===baselineEdit,{p}=top.model;
+     if(longKey!==periodKey()||vertical!==top.g.v){
+      vertical=top.g.v;bands=[{p:+p.toFixed(2),on:true,level:100}];coherent=known=true;
+      range.max=Math.max(3,Math.floor(top.g.n/2));range.value=p;
+      longKey=periodKey();autoScan=scanKey();directionLabel(true);showBands();$('size').value=widthPx()+' px'
+     }
+     profile=null;
+     $('status').textContent='広い縞を検出　平均 '+p.toFixed(1)+' px（'+(top.model.law[0]===Infinity?'等間隔':'間隔が少しずつ変わる縞')+'）';
+     if(untouched)baselineEdit=photoState();
+     ({model,g}=top);tick('位相固定・広い縞の照合');
+     cache418.set(src,{key:cacheKey(),model,g,notes:info.candidates})
+    }
+   }
+   if(model);
+   else if(found.model){
     ({model,g}=found);
     tick('位相固定・周期と共通波形');
     renderWork('全体位相固定 ｜ 強さと縞のない場所を確認中…');
@@ -4902,7 +5143,7 @@ async function render418(id,checkpoint,tick,started){
    }else cache418.set(src,{key,model:null,turn,g,notes:info.candidates})
   }
   seed=info.seed=g.seed;
-  if(!model)reason=info.candidates?'離れた場所で位相の一致が不足しています。縞のある範囲を選ぶか、従来の補正をお試しください。':'周期18px以上で、複数の離れた場所を測れる写真が必要です。従来の補正もお試しください。'
+  if(!model)reason=!known?'縞の周期を検出できません。縞がない写真の可能性もあります。':info.candidates?'離れた場所で位相の一致が不足しています。縞のある範囲を選ぶか、従来の補正をお試しください。':'周期18px以上で、複数の離れた場所を測れる写真が必要です。従来の補正もお試しください。'
  }
  const image=new ImageData(new Uint8ClampedArray(src),w,h),buf=image.data;
  if(model){
@@ -4912,10 +5153,11 @@ async function render418(id,checkpoint,tick,started){
   stats=await paint418(g,model,buf,colour,checkpoint);
   tick('位相固定・補正');
   renderWork('全体位相固定 ｜ 別の行・列で残留縞と色差を検証中…');
-  let audit=await audit418(g,model,buf,checkpoint);
+  const audits=model.long?audit424:audit418;
+  let audit=await audits(g,model,buf,checkpoint);
   tick('位相固定・別行検証');
   let appliedAdjust=null;
-  if(stats.count&&$('strong419').checked){
+  if(stats.count&&!model.long&&$('strong419').checked){
    renderWork('全体位相固定 ｜ 強い縞の明るさと色差を再測定中…');
    const adjust=await calibrate419(g,model,buf,smoothing,checkpoint);
    tick('位相固定・強い縞の再測定');
@@ -4946,11 +5188,11 @@ async function render418(id,checkpoint,tick,started){
   const limit=Math.max(.08,.01*audit.events.length);
   if(colour&&rgb.selectedIndex===2&&(audit.red< -limit||audit.blue< -limit)){
    buf.set(src);stats=await paint418(g,model,buf,false,checkpoint);
-   audit=await audit418(g,model,buf,checkpoint);
+   audit=await audits(g,model,buf,checkpoint);
    info.accepted=false;appliedAdjust=null;colour=false;
    colorNote='色差の増加を検出したため明るさのみ適用。'
   }
-  if(stats.count&&$('protect420').checked&&+$('yMix').value>0){
+  if(stats.count&&!model.long&&$('protect420').checked&&+$('yMix').value>0){
    renderWork('全体位相固定 ｜ 主周期の明暗の反転を確認中…');
    const limiter=await limit420(g,model,buf,smoothing,checkpoint);
    info.limit={count:limiter.count,accepted:false};
@@ -4981,7 +5223,7 @@ async function render418(id,checkpoint,tick,started){
   if(reason){
    if(info.limit)info.limit.accepted=false;
    info.accepted=false;colorNote='';buf.set(src);stats={count:0};
-   audit=await audit418(g,model,buf,checkpoint)
+   audit=await audits(g,model,buf,checkpoint)
   }
   Object.assign(info,{model,audit});
   if(reason||colorNote)tick('位相固定・差し戻し検証')
@@ -4989,7 +5231,7 @@ async function render418(id,checkpoint,tick,started){
  if(id!==generation)throw cancelled;
  const periods=model?model.levels.flatMap((z,i)=>z?[+(model.p/(i+1)).toFixed(3)]:[]):[seed];
  const label=model?'全体位相固定 ｜ '+(+seed.toFixed(1))+' → '+(+model.p.toFixed(3))+' px ｜ 平滑化 '+smoothing+' px':'全体位相固定 ｜ 判定保留';
- const note=model?'位相一致度 '+model.fitR.toFixed(3)+' ／ 別領域 '+model.checkR.toFixed(3)+' ｜ 採用 '+model.used+'領域・確認 '+model.held+'領域 ｜ '+periods.join(' / ')+' px':'';
+ const note=model?.long?'広い縞 '+model.cycles.toFixed(2)+'本 ｜ 背景の濃淡の説明率 '+model.fitR.toFixed(2)+' ／ 一致度 '+model.checkR.toFixed(2)+' ｜ '+model.used+'帯で確認':model?'位相一致度 '+model.fitR.toFixed(3)+' ／ 別領域 '+model.checkR.toFixed(3)+' ｜ 採用 '+model.used+'領域・確認 '+model.held+'領域 ｜ '+periods.join(' / ')+' px':'';
  const a=info.audit;
  info.status=reason?'原画を維持 ｜ '+reason:colorNote||'固定波形で補正';
  info.report=a?'主周期の投影を再測定 '+a.events.length+'領域 ｜ 低減合計 '+a.gain.toFixed(2)+' ／ 増加 '+a.loss.toFixed(2)+' ｜ 縞に沿った補正量の変動比 '+a.rough.toFixed(3):'';
@@ -5393,7 +5635,7 @@ async function identifyPhoto(file){
  }catch{return ''}
 }
 function photoState(){
- const s=snapshot();delete s.name;delete s.phaseP;
+ const s=snapshot();delete s.name;delete s.phaseP;delete s.long424;
  return JSON.stringify({...s,format:$('format').selectedIndex,linked:$('linked').checked,
   diam:$('diam').value,soft:$('soft').value,density:$('density').value})
 }
@@ -5600,7 +5842,7 @@ function card(i){
  label.append(i.box,i.tag);i.why=document.createElement('small');i.why.className='why';el.append(btn,label,i.why);strip.append(el)
 }
 function snapshot(){
- return {name:active?.f.name,w,h,engine:$('engine').value,engineSaved:true,phaseP:fixed418()&&!held&&diagnostics.phase?.model?.p||null,smooth418:$('smooth418').value,tune418:$('tune418').checked,strong419:$('strong419').checked,protect420:$('protect420').checked,yMix:$('yMix').value,cMix:$('cMix').value,focusArea,boosted,guard:$('guard').checked,phase:$('phase').checked,adaptive:$('adaptive').checked,method:$('method').value,lowLight:$('lowLight').checked,refine:$('refine').checked,optimize:$('optimize').checked,trackBands:$('trackBands').checked,lightModel:$('lightModel').checked,qualitySelect:$('qualitySelect').checked,harmonicCheck:$('harmonicCheck').checked,jointCheck:$('jointCheck').checked,reviewCheck:$('reviewCheck').checked,axis:vertical,direction:axis.selectedIndex,rgb:rgb.selectedIndex,power:power.value,tol:$('tol').value,dark:$('dark').value,bands:structuredClone(bands),known,coherent,period:widthPx(),sampleRect,rect,base:base.value,strokes:structuredClone(strokes)}
+ return {name:active?.f.name,w,h,engine:$('engine').value,engineSaved:true,long424:!!diagnostics.phase?.model?.long,phaseP:fixed418()&&!held&&diagnostics.phase?.model?.p||null,smooth418:$('smooth418').value,tune418:$('tune418').checked,strong419:$('strong419').checked,protect420:$('protect420').checked,yMix:$('yMix').value,cMix:$('cMix').value,focusArea,boosted,guard:$('guard').checked,phase:$('phase').checked,adaptive:$('adaptive').checked,method:$('method').value,lowLight:$('lowLight').checked,refine:$('refine').checked,optimize:$('optimize').checked,trackBands:$('trackBands').checked,lightModel:$('lightModel').checked,qualitySelect:$('qualitySelect').checked,harmonicCheck:$('harmonicCheck').checked,jointCheck:$('jointCheck').checked,reviewCheck:$('reviewCheck').checked,axis:vertical,direction:axis.selectedIndex,rgb:rgb.selectedIndex,power:power.value,tol:$('tol').value,dark:$('dark').value,bands:structuredClone(bands),known,coherent,period:widthPx(),sampleRect,rect,base:base.value,strokes:structuredClone(strokes)}
 }
 function applySettings(s,mask,exact=false){
  cancelAnimationFrame(scanJob);scanJob=0;
@@ -5623,7 +5865,7 @@ function applySettings(s,mask,exact=false){
  mode(false);visibility();
  if(!exact)detect();
  else{
-  known=s.known;coherent=s.coherent;bands=structuredClone(s.bands);range.max=Math.max(3,(s.axis?w:h)/2);range.value=s.period;
+  known=s.known;coherent=s.coherent;bands=structuredClone(s.bands);if(s.long424)longKey=periodKey();range.max=Math.max(3,(s.axis?w:h)/2);range.value=s.period;
   $('status').textContent=known?'設定周期　'+s.period+' px':'周期未検出';showBands();refresh()
  }
  rebuild()
@@ -5780,7 +6022,7 @@ function optimizationReport49(){
  map.width=Math.max(610,Math.ceil(w*scale)+40);map.height=Math.ceil(h*scale)+98;
  const g=map.getContext('2d');
  g.fillStyle='#14151f';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.23   /   補正で増加した周期成分（最適化前の最大値）',20,30);
+ g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.24   /   補正で増加した周期成分（最適化前の最大値）',20,30);
  g.drawImage(dst,20,46,w*scale,h*scale);
  const boxes=[];
  for(const stage of diagnostics.optimized||[])for(const e of stage.events){
@@ -5807,7 +6049,7 @@ function repairReport48(){
  map.width=Math.max(600,Math.ceil(w*scale)+40);map.height=Math.ceil(h*scale)+98;
  const g=map.getContext('2d');
  g.fillStyle='#14151f';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.23   /   自動修復の判定（通常・仕上げ）',20,30);
+ g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.24   /   自動修復の判定（通常・仕上げ）',20,30);
  g.drawImage(dst,20,46,w*scale,h*scale);
  const colors=['#58dfb8','#ffb546','#ff536b'],boxes=[];
  for(const r of diagnostics.repairs||[])for(const e of r.events){
@@ -5834,7 +6076,7 @@ async function evidence44(data,id){
  const map=document.createElement('canvas');map.width=cw+40;map.height=ch+120;
  const g=map.getContext('2d');
  g.fillStyle='#12151e';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.23   /   残留縞の推定振幅',20,29);
+ g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.24   /   残留縞の推定振幅',20,29);
  g.drawImage(dst,20,46,cw,ch);
  const tint=z=>'hsl('+Math.round(205-193*Math.min(1,z/6))+' 92% 58%)';
  for(let i=0;i<6;i++){
@@ -5893,7 +6135,7 @@ async function evidence44(data,id){
  }
  if(diagnostics.phase){
   g.globalAlpha=1;g.fillStyle='#12151e';g.fillRect(0,0,map.width,map.height);
-  g.fillStyle='#fff';g.font='bold 18px sans-serif';g.fillText('Luma 4.23   /   主周期の残留縞・全体位相固定',20,29);
+  g.fillStyle='#fff';g.font='bold 18px sans-serif';g.fillText('Luma 4.24   /   主周期の残留縞・全体位相固定',20,29);
   g.drawImage(dst,20,46,cw,ch);map418(g,diagnostics.phase,20,46,cw,ch);
   g.font='16px sans-serif';g.fillStyle='#ffad65';g.fillText('橙　同位相',20,ch+74);
   g.fillStyle='#76bbff';g.fillText('青　逆位相',155,ch+74);
@@ -5995,7 +6237,7 @@ $('bundle').onclick=async()=>{
   setWork('bundle','検証用ZIPを作成中…');
   const zip=await zipPart(entries.map(([entry,output])=>({entry,output})),0,true);
   if(id!==generation||jpg!==($('format').selectedIndex===1))throw Error('設定が変わりました。再度保存してください。');
-  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma423_'+(fixed418()?'fixed':'local')+'.zip';
+  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma424_'+(fixed418()?'fixed':'local')+'.zip';
   document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
   status.textContent=entries.length+'ファイルをZIPにまとめました。'
  }catch(e){status.textContent=e===cancelled?'設定を変更したため中止しました':e.message}
