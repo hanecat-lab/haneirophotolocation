@@ -111,7 +111,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 }
 .tile .why{display:block;font-size:11px;line-height:1.4;color:#ffe2a2;overflow-wrap:anywhere}
 </style>
-<main><header><div><strong><i>≋</i>Luma 4.25</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
+<main><header><div><strong><i>≋</i>Luma 4.26</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
 <input hidden id="file" multiple type="file" accept="image/jpeg,image/png,image/webp">
 <div id="batch" hidden>
 <div class="brow"><strong>一括補正</strong><span id="stats"></span><button id="jump">編集画面へ ↓</button><button id="fold">一覧を閉じる</button></div>
@@ -4093,7 +4093,7 @@ function verification(){
   brushLog.set(key,(brushLog.get(key)||0)+1)
  }
  return [
- 'Luma 4.25 ｜ 検証用',
+ 'Luma 4.26 ｜ 検証用',
  '画像 '+nameBase.replace(/[\r\n]/g,' ')+'_luma.'+($('format').selectedIndex?'jpg':'png'),
  '解像度 '+w+' × '+h+' px ｜ '+selected($('format')),
  '範囲（左上 x, y, 幅, 高さ / px）',
@@ -4192,7 +4192,7 @@ function geometry418(seed,v=vertical){
 // 0 = template, 2 = amplitude, 4 = no-signal check, 5 and 7 = output checks.
 // Use identical weights from the source on both sides of a comparison.
 function profile418(g,lo,hi,offset,data=null){
- const {n,index,stride,rad,lag}=g,src=pixels.data;
+ const {n,index,stride,rad,lag}=g,src=g.src||pixels.data;
  const len=2*rad+1,margin=lag+rad+1;
  const weight=new Float64Array(n),raw=new Float64Array(3*n);
  const out=data?new Float64Array(3*n):null;
@@ -4236,7 +4236,7 @@ function profile418(g,lo,hi,offset,data=null){
  }
  return {raw,out,weight}
 }
-function basis418(g,p){
+function basis418(g,p,drift=null){
  const {n,width,lag,rad}=g,omega=2*Math.PI/p;
  const table=new Float64Array(n*10),response=[];
  for(let f=1;f<=4;f++){
@@ -4246,7 +4246,7 @@ function basis418(g,p){
  for(let i=0;i<n;i++){
   const u=i*10;table[u]=1;table[u+1]=i/width;
   for(let f=1;f<=4;f++){
-   const k=i*omega*f;table[u+2*f]=Math.cos(k);table[u+2*f+1]=Math.sin(k)
+   const k=(i*omega-(drift?drift(i):0))*f;table[u+2*f]=Math.cos(k);table[u+2*f+1]=Math.sin(k)
   }
  }
  return {table,response}
@@ -4319,42 +4319,87 @@ async function phase418(g,tolerance,checkpoint){
  }
  if(tiles.length<4)return null;
  const scored=new Map();
- async function test(p){
+ // Measure all training tiles once per period; zones only regroup them.
+ async function measure(p){
   if(scored.has(p))return scored.get(p);
   await checkpoint();
-  const basis=basis418(g,p),samples=[];
+  const basis=basis418(g,p),list=[];
   for(const tile of tiles)if(tile.train){
    const f=fit418(g,basis,tile.profile,tile.start);
-   if(f.support>.5&&mag418(f.y[0])>.5)samples.push(f)
+   if(f.support>.5&&mag418(f.y[0])>.5)list.push({...tile,...f})
   }
+  scored.set(p,list);return list
+ }
+ const inside=(z,j)=>!z||j>=z[0]&&j<z[1];
+ async function test(p,zone){
+  const samples=(await measure(p)).filter(f=>inside(zone,f.j));
   const d=direction418(samples.map(f=>f.y[0]));
-  const result={...d,p,samples,score:samples.length<2?0:d.r*Math.min(1,Math.sqrt(samples.length/6))};
-  scored.set(p,result);return result
+  return {...d,p,samples,score:samples.length<2?0:d.r*Math.min(1,Math.sqrt(samples.length/6))}
  }
  const radius=seed*tolerance/100,step=Math.max(.1,radius/12);
- let best=await test(seed);
- for(let i=1;i*step<=radius+.00001;i++)for(const sign of [-1,1]){
-  const p=seed+i*step*sign;
-  if(p<18||p*3.5>n)continue;
-  const res=await test(p);
-  if(res.score>best.score)best=res
+ const checksFor=(basis,zone)=>{
+  const checks=[];
+  for(const tile of tiles)if(!tile.train&&inside(zone,tile.j)){
+   const f=fit418(g,basis,tile.profile,tile.start);
+   if(f.support>.5&&mag418(f.y[0])>.5)checks.push({...tile,...f})
+  }
+  return checks
+ };
+ async function attempt(zone,need,count){
+  let best=await test(seed,zone);
+  for(let i=1;i*step<=radius+.00001;i++)for(const sign of [-1,1]){
+   const p=seed+i*step*sign;
+   if(p<18||p*3.5>n)continue;
+   const res=await test(p,zone);
+   if(res.score>best.score)best=res
+  }
+  if(zone&&best.r<need-.05)return null;
+  const center=best.p,delta=Math.max(.1,step/8);
+  for(let i=-8;i<=8;i++){
+   const p=Math.round((center+i*delta)*10)/10;
+   if(p<18||p*3.5>n||Math.abs(p-seed)>radius+1e-6||Math.abs(p-center)>step+.051)continue;
+   const res=await test(p,zone);if(res.score>best.score)best=res
+  }
+  const judge=(best,basis)=>{
+   const {axis,samples}=best,agrees=f=>dot418(f.y[0],axis)>.81915*mag418(f.y[0]);
+   const picked=samples.filter(agrees),checks=checksFor(basis,zone),held=checks.filter(agrees),d=direction418(checks.map(f=>f.y[0]));
+   const ok=!(best.r<need||picked.length<count||held.length<count||d.r<need||dot418(axis,d.axis)<.82||
+    held.length<checks.length*.5||!held.some(t=>t.i!==held[0].i||Math.abs(t.j-held[0].j)>=2))&&
+    (!zone||new Set(held.map(t=>t.i)).size>=3);
+   return {best,basis,picked,held,d,ok}
+  };
+  let out=judge(best,basis418(g,best.p));
+  if(cols<4||best.r<need-.1)return out.ok?out:null;
+  // The spacing may drift slightly across the photo. Follow it with one
+  // smooth curve, only when tiles that did not shape it agree better.
+  const U=i=>2*(i+.5)/cols-1,A=Array.from({length:cols},(_,i)=>{
+   const list=best.samples.filter(f=>f.i===i),q=direction418(list.map(f=>f.y[0]));
+   const turn=Math.atan2(best.axis[0]*q.axis[1]-best.axis[1]*q.axis[0],dot418(best.axis,q.axis));
+   return {u:U(i),turn,k:list.length>1&&q.r>.6&&Math.abs(turn)<1.75?list.length*q.r:0}
+  }).filter(z=>z.k);
+  if(A.length<Math.max(4,cols*.6))return out.ok?out:null;
+  const curve=solve424([A.map(()=>1),A.map(z=>z.u),A.map(z=>z.u*z.u)],A.map(z=>z.k),[A.map(z=>z.turn)],.02,1)[0];
+  const lo=A[0].u,hi=A[A.length-1].u;
+  const drift=x=>{const u=Math.max(lo,Math.min(hi,2*(x+.5)/n-1));return curve[0]+curve[1]*u+curve[2]*u*u};
+  const basis=basis418(g,best.p,drift),samples=[];
+  await checkpoint();
+  for(const tile of tiles)if(tile.train&&inside(zone,tile.j)){
+   const f=fit418(g,basis,tile.profile,tile.start);
+   if(f.support>.5&&mag418(f.y[0])>.5)samples.push({...tile,...f})
+  }
+  const bent=judge({...direction418(samples.map(f=>f.y[0])),p:best.p,samples},basis);
+  if(bent.ok&&(!out.ok||bent.d.r>out.d.r+.03)){bent.drift=drift;out=bent}
+  return out.ok?out:null
  }
- const center=best.p,delta=Math.max(.1,step/8);
- for(let i=-8;i<=8;i++){
-  const p=Math.round((center+i*delta)*10)/10;
-  if(p<18||p*3.5>n||Math.abs(p-seed)>radius+1e-6||Math.abs(p-center)>step+.051)continue;
-  const res=await test(p);if(res.score>best.score)best=res
+ let result=await attempt(null,.60,4),zone=null;
+ // One light may reach only part of the photo. Half of the rows is enough,
+ // but then the agreement has to be clearly better.
+ if(!result&&cols>=4&&rows>=12)for(const k of [0,.25,.5]){
+  const z=[Math.round(k*rows),Math.round((k+.5)*rows)],found=await attempt(z,.75,10);
+  if(found&&(!result||found.d.r>result.d.r)){result=found;zone=z}
  }
- const {p,axis,samples}=best,basis=basis418(g,p);
- const agrees=f=>dot418(f.y[0],axis)>.81915*mag418(f.y[0]);
- const picked=samples.filter(agrees),checks=[];
- for(const tile of tiles)if(!tile.train){
-  const f=fit418(g,basis,tile.profile,tile.start);
-  if(f.support>.5&&mag418(f.y[0])>.5)checks.push({...tile,...f})
- }
- const held=checks.filter(agrees),d=direction418(checks.map(f=>f.y[0]));
- if(best.r<.60||picked.length<4||held.length<4||d.r<.60||dot418(axis,d.axis)<.82||
-    held.length<checks.length*.5||!held.some(t=>t.i!==held[0].i||Math.abs(t.j-held[0].j)>=2))return null;
+ if(!result)return null;
+ const {best,basis,picked,held,d,drift}=result,{p}=best;
  const strength=picked.map(f=>mag418(f.y[0]));
  const coherence=[],levels=[];
  const template=[0,1,2,3].map(f=>{
@@ -4374,11 +4419,11 @@ async function phase418(g,tolerance,checkpoint){
  // Mean held-out amplitude along the common waveform. Every measurable
  // tile counts, so a period must hold widely and not just strongly.
  let gain=0,total=0;
- for(const tile of tiles)if(!tile.train){
+ for(const tile of tiles)if(!tile.train&&inside(zone,tile.j)){
   const f=fit418(g,basis,tile.profile,tile.start);
   if(f.support>.5){total++;gain+=dot418(f.y[0],dir)}
  }
- return {score:d.r*gain/Math.max(1,total),p,template,y,dir,basis,coherence,levels,fitR:best.r,checkR:d.r,used:picked.length,held:held.length}
+ return {score:d.r*gain/Math.max(1,total),zone,drift:!!drift,p,template,y,dir,basis,coherence,levels,fitR:best.r,checkR:d.r,used:picked.length,held:held.length}
 }
 // Enabled bands and their first three integer fractions. Candidates whose
 // +-4% search ranges mostly overlap are tested once.
@@ -4395,16 +4440,19 @@ function seeds418(tolerance,bands){
  }
  return list
 }
-async function select418(tolerance,checkpoint,list=bands,v=vertical){
+async function select418(tolerance,checkpoint,list=bands,v=vertical,src=null,skip=0,seeds=seeds418(tolerance,list)){
  const notes=[];
  let best=null;
- for(const seed of seeds418(tolerance,list)){
-  const g={...geometry418(seed,v),bands:list};
+ for(const seed of seeds){
+  if(skip&&Math.abs(seed/skip-1)<.045)continue;
+  const g={...geometry418(seed,v),bands:list,src};
   if(seed<18||g.n<3.5*seed||g.m<96||g.rows*g.cols<4)continue;
   const model=await phase418(g,tolerance,checkpoint);
   notes.push({seed,model});
   if(model&&(!best||model.score>best.model.score))best={g,model}
  }
+ // Periods that also held are the ones worth a second look later.
+ if(best)best.model.also=notes.filter(z=>z.model&&z.model!==best.model).map(z=>z.seed);
  return {...best,notes:notes.map(({seed,model})=>+seed.toFixed(1)+(model?' → '+(+model.p.toFixed(1))+' px 一致 '+model.checkR.toFixed(2)+'・評価 '+model.score.toFixed(2)+(model===best.model?'（採用）':''):' px 不一致')).join(' / ')}
 }
 // The untouched result of the automatic scan. Manual periods, restored
@@ -4685,7 +4733,7 @@ async function limit420(g,model,buf,smoothing,checkpoint){
 }
 
 async function paint418(g,model,buf,colour,checkpoint,adjust=model.extra||null,limit=null){
- const src=pixels.data,{wave,at}=model;
+ const src=g.src||pixels.data,{wave,at}=model;
  const [L,T,R,B]=bounds(),fade=Math.max(1,Math.min(R-L,B-T)*.06);
  const mw=paint.width,mh=paint.height,mask=strokes.length?pc.getImageData(0,0,mw,mh).data:null;
  const level=+power.value*.01*bands[0].level*.01,shadow=+$('dark').value/100;
@@ -4786,7 +4834,7 @@ async function audit418(g,model,buf,checkpoint){
  }
  // Project the applied luminance change in consecutive 8-line strips.
  let jump=0,total=0;
- const src=pixels.data,{table}=model.basis;
+ const src=g.src||pixels.data,{table}=model.basis;
  for(let i=0;i<cols;i++){
   await checkpoint();
   const start=origin418(n,width,cols,i);
@@ -5115,6 +5163,40 @@ async function audit424(g,model,buf,checkpoint){
  }
  return {events,gain,loss,red:0,blue:0,rough:0,rise:rise/Math.max(.01,drift)}
 }
+async function tune419(g,model,src,buf,colour,smoothing,checkpoint,stats,audit){
+ const adjust=await calibrate419(g,model,buf,smoothing,checkpoint),{events}=adjust;
+ if(!events.length)return {events,stats,audit};
+ const before=adjust.check(buf,'before');
+ buf.set(src);
+ const candidate=await paint418(g,model,buf,colour,checkpoint,adjust);
+ const test=await audit418(g,model,buf,checkpoint),after=adjust.check(buf,'after');
+ // Compare on held-out lines after masking and 8-bit rounding. Bound
+ // channel regressions, edge changes and abrupt changes along stripes.
+ const delta=after.map((v,c)=>before[c]-v);
+ const benefit=delta[0]+.25*(delta[1]+delta[2]);
+ const safe=benefit>.01&&delta.every((d,c)=>d>=-.01-.01*before[c])&&
+  test.gain-test.loss>=audit.gain-audit.loss-.01*(1+audit.gain)&&
+  test.red>=audit.red-.05&&test.blue>=audit.blue-.05&&
+  test.rough<=1.2*audit.rough+.003&&candidate.detail<=1.25*stats.detail+.01;
+ if(safe)return {events,adjust,stats:candidate,audit:test};
+ buf.set(src);
+ return {events,stats:await paint418(g,model,buf,colour,checkpoint),audit}
+}
+// 4.26: another lamp can flicker at its own rate. Measure what is left after
+// the first correction and keep a second wave only if separate lines improve.
+async function second418(g,model,buf,colour,smoothing,tolerance,checkpoint){
+ const seeds=[...new Set([...bands.filter(z=>z.on&&+z.level&&z.p>=18).map(z=>+z.p),...model.also||[]])];
+ const src=buf.slice(),found=await select418(tolerance,checkpoint,bands,g.v,src,model.p,seeds);
+ if(!found.model||found.g.cols<2||found.model.score<.15)return null;
+ const next=found.g,wave=found.model;
+ Object.assign(wave,await strength418(next,wave,smoothing,checkpoint));
+ let stats=await paint418(next,wave,buf,colour,checkpoint);
+ let audit=await audit418(next,wave,buf,checkpoint);
+ if(stats.count&&$('strong419').checked)({stats,audit}=await tune419(next,wave,src,buf,colour,smoothing,checkpoint,stats,audit));
+ const limit=Math.max(.08,.01*audit.events.length);
+ if(!stats.count||audit.gain<=2*audit.loss+.05||audit.rise>.4||audit.rough>.45||colour&&rgb.selectedIndex===2&&(audit.red< -limit||audit.blue< -limit)){buf.set(src);return null}
+ return {model:wave,g:next,audit,notes:found.notes}
+}
 async function render418(id,checkpoint,tick,started){
  let seed=+bands[0]?.p||widthPx(),g=geometry418(seed);
  const src=pixels.data;
@@ -5136,6 +5218,19 @@ async function render418(id,checkpoint,tick,started){
    // Stripes cross the short side of an uncropped photo. Finish every check in
    // that direction before a weak match in the other one can win.
    const natural=+(h>w),lead=!axis.selectedIndex&&w!==h?natural:vertical;
+   const label=v=>v?'縦縞':'横縞';
+   const adopt=z=>{
+    const untouched=photoState()===baselineEdit;
+    info.turned=label(vertical)+' → '+label(z.vertical);
+    ({vertical,bands,coherent}=z);
+    range.max=Math.max(3,Math.floor(z.n/2));range.value=z.period;
+    profile=null;directionLabel(true);showBands();autoScan=scanKey();
+    $('size').value=widthPx()+' px';
+    $('status').textContent='FFT 推定周期　'+range.value+' px（向きを自動で切り替え ｜ '+info.turned+'）';
+    // An automatic correction is not an edit to remember for this photo.
+    if(untouched)baselineEdit=photoState()
+   };
+   if(turn&&vertical!==lead){const z=scanOther418();if(z)adopt(z)}
    let found=known&&bands.length?await select418(tolerance,checkpoint):{notes:''};
    // With a single column a period is only repeated, never confirmed.
    const weak=wide&&found.model&&(found.g.cols===1||vertical!==lead&&found.model.score<.5);
@@ -5157,18 +5252,9 @@ async function render418(id,checkpoint,tick,started){
     if(other){
      const second=await select418(tolerance,checkpoint,other.bands,other.vertical);
      if(id!==generation)throw cancelled;
-     const label=v=>v?'縦縞':'横縞';
      info.candidates=label(vertical)+' '+(found.notes||'対象外')+' ／ '+label(other.vertical)+' '+(second.notes||'対象外');
      if(second.model&&(other.vertical===lead||second.model.score>=.5)&&!(second.g.cols===1)){
-      found=second;info.turned=label(vertical)+' → '+label(other.vertical);
-      const untouched=photoState()===baselineEdit;
-      ({vertical,bands,coherent}=other);
-      range.max=Math.max(3,Math.floor(other.n/2));range.value=other.period;
-      profile=null;directionLabel(true);showBands();autoScan=scanKey();
-      $('size').value=widthPx()+' px';
-      $('status').textContent='FFT 推定周期　'+range.value+' px（向きを自動で切り替え ｜ '+info.turned+'）';
-      // An automatic correction is not an edit to remember for this photo.
-      if(untouched)baselineEdit=photoState()
+      found=second;adopt(other)
      }
     }
    }
@@ -5217,30 +5303,11 @@ async function render418(id,checkpoint,tick,started){
   let appliedAdjust=null;
   if(stats.count&&!model.long&&$('strong419').checked){
    renderWork('全体位相固定 ｜ 強い縞の明るさと色差を再測定中…');
-   const adjust=await calibrate419(g,model,buf,smoothing,checkpoint);
-   tick('位相固定・強い縞の再測定');
-   info.cal=adjust.events;
-   if(info.cal.length){
-    const before=adjust.check(buf,'before');
-    renderWork('全体位相固定 ｜ 強さを調整して別の行・列で比較中…');
-    buf.set(src);
-    const candidate=await paint418(g,model,buf,colour,checkpoint,adjust);
-    const test=await audit418(g,model,buf,checkpoint),after=adjust.check(buf,'after');
-    // Compare on held-out lines after masking and 8-bit rounding. Bound
-    // channel regressions, edge changes and abrupt changes along stripes.
-    const delta=after.map((v,c)=>before[c]-v);
-    const benefit=delta[0]+.25*(delta[1]+delta[2]);
-    const safe=benefit>.01&&delta.every((d,c)=>d>=-.01-.01*before[c])&&
-     test.gain-test.loss>=audit.gain-audit.loss-.01*(1+audit.gain)&&
-     test.red>=audit.red-.05&&test.blue>=audit.blue-.05&&
-     test.rough<=1.2*audit.rough+.003&&candidate.detail<=1.25*stats.detail+.01;
-    if(safe){appliedAdjust=adjust;audit=test;stats=candidate;info.accepted=true}
-    else{
-     buf.set(src);
-     stats=await paint418(g,model,buf,colour,checkpoint)
-    }
-   }
-   if(info.cal.length)tick('位相固定・再調整と比較')
+   const tuned=await tune419(g,model,src,buf,colour,smoothing,checkpoint,stats,audit);
+   tick('位相固定・強い縞の再測定と比較');
+   info.cal=tuned.events;
+   if(tuned.adjust){appliedAdjust=tuned.adjust;audit=tuned.audit;info.accepted=true}
+   stats=tuned.stats
   }
   // Auto mode can fall back to luminance only without disturbing the phase.
   const limit=Math.max(.08,.01*audit.events.length);
@@ -5273,6 +5340,17 @@ async function render418(id,checkpoint,tick,started){
    }
    tick('位相固定・過補正防止')
   }
+  if(tolerance&&!model.long&&stats.count){
+   renderWork('全体位相固定 ｜ 別の照明の縞を確認中…');
+   const other=await second418(g,model,buf,colour,smoothing,tolerance,checkpoint);
+   if(id!==generation)throw cancelled;
+   if(other){
+    info.second={p:other.model.p,r:other.model.checkR,gain:other.audit.gain,loss:other.audit.loss};
+    stats.count=0;
+    for(let k=0;k<buf.length;k+=4)if(buf[k]!==src[k]||buf[k+1]!==src[k+1]||buf[k+2]!==src[k+2])stats.count++
+   }
+   tick('位相固定・2つ目の縞')
+  }
   if(stats.count&&base.value==='auto'&&!strokes.length&&!rect){
    if(!audit.events.length)reason='確認できる領域が不足しています。';
    else if(audit.loss>audit.gain+.02||audit.rise>.6)reason='再測定で主周期の悪化を検出しました。';
@@ -5280,7 +5358,7 @@ async function render418(id,checkpoint,tick,started){
   }
   if(reason){
    if(info.limit)info.limit.accepted=false;
-   info.accepted=false;colorNote='';buf.set(src);stats={count:0};
+   info.accepted=false;info.second=null;colorNote='';buf.set(src);stats={count:0};
    audit=await audits(g,model,buf,checkpoint)
   }
   Object.assign(info,{model,audit});
@@ -5289,11 +5367,12 @@ async function render418(id,checkpoint,tick,started){
  if(id!==generation)throw cancelled;
  const periods=model?model.levels.flatMap((z,i)=>z?[+(model.p/(i+1)).toFixed(3)]:[]):[seed];
  const label=model?'全体位相固定 ｜ '+(+seed.toFixed(1))+' → '+(+model.p.toFixed(3))+' px ｜ 平滑化 '+smoothing+' px':'全体位相固定 ｜ 判定保留';
- const note=model?.long?'広い縞 '+model.cycles.toFixed(2)+'本 ｜ 背景の濃淡の説明率 '+model.fitR.toFixed(2)+' ／ 一致度 '+model.checkR.toFixed(2)+' ｜ '+model.used+'帯で確認':model?'位相一致度 '+model.fitR.toFixed(3)+' ／ 別領域 '+model.checkR.toFixed(3)+' ｜ 採用 '+model.used+'領域・確認 '+model.held+'領域 ｜ '+periods.join(' / ')+' px':'';
+ const note=model?.long?'広い縞 '+model.cycles.toFixed(2)+'本 ｜ 背景の濃淡の説明率 '+model.fitR.toFixed(2)+' ／ 一致度 '+model.checkR.toFixed(2)+' ｜ '+model.used+'帯で確認':model?'位相一致度 '+model.fitR.toFixed(3)+' ／ 別領域 '+model.checkR.toFixed(3)+' ｜ 採用 '+model.used+'領域・確認 '+model.held+'領域 ｜ '+periods.join(' / ')+' px'+(info.second?' ＋ '+info.second.p.toFixed(1)+' px':'')+(model.zone?' ｜ 写真の一部で確認':'')+(model.drift?' ｜ 位置のゆるやかなずれを追従':''):'';
  const a=info.audit;
  info.status=reason?'原画を維持 ｜ '+reason:colorNote||'固定波形で補正';
  info.report=a?'主周期の投影を再測定 '+a.events.length+'領域 ｜ 低減合計 '+a.gain.toFixed(2)+' ／ 増加 '+a.loss.toFixed(2)+' ｜ 縞に沿った補正量の変動比 '+a.rough.toFixed(3):'';
  if(info.cal)info.report+=' ｜ 強い縞の再調整 '+(info.cal.length?(info.accepted?'採用':'見送り')+'（候補 '+info.cal.length+'件）':'対象なし');
+ if(info.second)info.report+=' ｜ 2つ目の縞 '+info.second.p.toFixed(1)+' px を補正（一致 '+info.second.r.toFixed(2)+'、低減合計 '+info.second.gain.toFixed(2)+' ／ 増加 '+info.second.loss.toFixed(2)+'）';
  if(info.limit){
   const {count,accepted,before,after}=info.limit;
   info.report+=' ｜ 反転抑制 '+(!count?'対象なし':!accepted?'見送り':
@@ -5693,7 +5772,7 @@ async function identifyPhoto(file){
  }catch{return ''}
 }
 function photoState(){
- const s=snapshot();delete s.name;delete s.phaseP;delete s.long424;
+ const s=snapshot();delete s.name;delete s.phaseP;delete s.phaseP2;delete s.long424;
  return JSON.stringify({...s,format:$('format').selectedIndex,linked:$('linked').checked,
   diam:$('diam').value,soft:$('soft').value,density:$('density').value})
 }
@@ -5900,7 +5979,7 @@ function card(i){
  label.append(i.box,i.tag);i.why=document.createElement('small');i.why.className='why';el.append(btn,label,i.why);strip.append(el)
 }
 function snapshot(){
- return {name:active?.f.name,w,h,engine:$('engine').value,engineSaved:true,long424:!!diagnostics.phase?.model?.long,phaseP:fixed418()&&!held&&diagnostics.phase?.model?.p||null,smooth418:$('smooth418').value,tune418:$('tune418').checked,strong419:$('strong419').checked,protect420:$('protect420').checked,yMix:$('yMix').value,cMix:$('cMix').value,focusArea,boosted,guard:$('guard').checked,phase:$('phase').checked,adaptive:$('adaptive').checked,method:$('method').value,lowLight:$('lowLight').checked,refine:$('refine').checked,optimize:$('optimize').checked,trackBands:$('trackBands').checked,lightModel:$('lightModel').checked,qualitySelect:$('qualitySelect').checked,harmonicCheck:$('harmonicCheck').checked,jointCheck:$('jointCheck').checked,reviewCheck:$('reviewCheck').checked,axis:vertical,direction:axis.selectedIndex,rgb:rgb.selectedIndex,power:power.value,tol:$('tol').value,dark:$('dark').value,bands:structuredClone(bands),known,coherent,period:widthPx(),sampleRect,rect,base:base.value,strokes:structuredClone(strokes)}
+ return {name:active?.f.name,w,h,engine:$('engine').value,engineSaved:true,long424:!!diagnostics.phase?.model?.long,phaseP:fixed418()&&!held&&diagnostics.phase?.model?.p||null,phaseP2:fixed418()&&!held&&diagnostics.phase?.second?.p||null,smooth418:$('smooth418').value,tune418:$('tune418').checked,strong419:$('strong419').checked,protect420:$('protect420').checked,yMix:$('yMix').value,cMix:$('cMix').value,focusArea,boosted,guard:$('guard').checked,phase:$('phase').checked,adaptive:$('adaptive').checked,method:$('method').value,lowLight:$('lowLight').checked,refine:$('refine').checked,optimize:$('optimize').checked,trackBands:$('trackBands').checked,lightModel:$('lightModel').checked,qualitySelect:$('qualitySelect').checked,harmonicCheck:$('harmonicCheck').checked,jointCheck:$('jointCheck').checked,reviewCheck:$('reviewCheck').checked,axis:vertical,direction:axis.selectedIndex,rgb:rgb.selectedIndex,power:power.value,tol:$('tol').value,dark:$('dark').value,bands:structuredClone(bands),known,coherent,period:widthPx(),sampleRect,rect,base:base.value,strokes:structuredClone(strokes)}
 }
 function applySettings(s,mask,exact=false){
  cancelAnimationFrame(scanJob);scanJob=0;
@@ -6022,14 +6101,16 @@ $('run').onclick=async()=>{
      if(vertical!==s.axis)note='基準と縞の向きが異なります';
      else if(held)note=held;
      else if(used&&matches&&s.known&&!note){
-      const refs=s.phaseP?[s.phaseP]:s.bands.filter(b=>b.on&&b.level>0).flatMap(b=>[1,2,3,4].map(k=>b.p/k));
-      const ref=refs.find(p=>Math.abs(used/p-1)<=.04);
+      const refs=s.phaseP?[s.phaseP,s.phaseP2].filter(Boolean):s.bands.filter(b=>b.on&&b.level>0).flatMap(b=>[1,2,3,4].map(k=>b.p/k));
+      // With two lamps, either one may be the stronger stripe in this photo.
+      const extra=diagnostics.phase?.second?.p,all=[used,extra].filter(Boolean);
+      const ref=refs.find(p=>all.some(z=>Math.abs(z/p-1)<=.04));
       if(!ref)note='基準と周期が異なります（'+used.toFixed(1)+' px）';
       else{
        // Carry over levels and harmonics that were changed on the reference.
        const level=s.bands[0].level,own=s.bands.filter(b=>[2,3,4].some(k=>Math.abs(b.p*k/ref-1)<.045)&&(!b.on||b.level!==100));
        if(level!==100||own.length){
-        bands=[{p:used,on:true,level},...own.map(b=>({...b,p:b.p*used/ref}))];range.value=used;showBands();refresh();await renderDone();
+        bands=[{p:used,on:true,level},...own.map(b=>({...b,p:b.p*used/ref})),...(extra?[{p:extra,on:true,level:100}]:[])];range.value=used;showBands();refresh();await renderDone();
         if(held)note=held
        }
       }
@@ -6080,7 +6161,7 @@ function optimizationReport49(){
  map.width=Math.max(610,Math.ceil(w*scale)+40);map.height=Math.ceil(h*scale)+98;
  const g=map.getContext('2d');
  g.fillStyle='#14151f';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.25   /   補正で増加した周期成分（最適化前の最大値）',20,30);
+ g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.26   /   補正で増加した周期成分（最適化前の最大値）',20,30);
  g.drawImage(dst,20,46,w*scale,h*scale);
  const boxes=[];
  for(const stage of diagnostics.optimized||[])for(const e of stage.events){
@@ -6107,7 +6188,7 @@ function repairReport48(){
  map.width=Math.max(600,Math.ceil(w*scale)+40);map.height=Math.ceil(h*scale)+98;
  const g=map.getContext('2d');
  g.fillStyle='#14151f';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.25   /   自動修復の判定（通常・仕上げ）',20,30);
+ g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.26   /   自動修復の判定（通常・仕上げ）',20,30);
  g.drawImage(dst,20,46,w*scale,h*scale);
  const colors=['#58dfb8','#ffb546','#ff536b'],boxes=[];
  for(const r of diagnostics.repairs||[])for(const e of r.events){
@@ -6134,7 +6215,7 @@ async function evidence44(data,id){
  const map=document.createElement('canvas');map.width=cw+40;map.height=ch+120;
  const g=map.getContext('2d');
  g.fillStyle='#12151e';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.25   /   残留縞の推定振幅',20,29);
+ g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.26   /   残留縞の推定振幅',20,29);
  g.drawImage(dst,20,46,cw,ch);
  const tint=z=>'hsl('+Math.round(205-193*Math.min(1,z/6))+' 92% 58%)';
  for(let i=0;i<6;i++){
@@ -6193,7 +6274,7 @@ async function evidence44(data,id){
  }
  if(diagnostics.phase){
   g.globalAlpha=1;g.fillStyle='#12151e';g.fillRect(0,0,map.width,map.height);
-  g.fillStyle='#fff';g.font='bold 18px sans-serif';g.fillText('Luma 4.25   /   主周期の残留縞・全体位相固定',20,29);
+  g.fillStyle='#fff';g.font='bold 18px sans-serif';g.fillText('Luma 4.26   /   主周期の残留縞・全体位相固定',20,29);
   g.drawImage(dst,20,46,cw,ch);map418(g,diagnostics.phase,20,46,cw,ch);
   g.font='16px sans-serif';g.fillStyle='#ffad65';g.fillText('橙　同位相',20,ch+74);
   g.fillStyle='#76bbff';g.fillText('青　逆位相',155,ch+74);
@@ -6295,7 +6376,7 @@ $('bundle').onclick=async()=>{
   setWork('bundle','検証用ZIPを作成中…');
   const zip=await zipPart(entries.map(([entry,output])=>({entry,output})),0,true);
   if(id!==generation||jpg!==($('format').selectedIndex===1))throw Error('設定が変わりました。再度保存してください。');
-  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma425_'+(fixed418()?'fixed':'local')+'.zip';
+  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma426_'+(fixed418()?'fixed':'local')+'.zip';
   document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
   status.textContent=entries.length+'ファイルをZIPにまとめました。'
  }catch(e){status.textContent=e===cancelled?'設定を変更したため中止しました':e.message}
