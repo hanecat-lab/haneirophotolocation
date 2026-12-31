@@ -123,7 +123,7 @@ article .row{padding-top:6px}#tools button[aria-pressed=true]{background:#c2b4ff
 @media(min-width:761px){article:has(#peekPanel:not([hidden])) #stage{height:calc(100dvh - 350px)}}
 @media(max-width:760px){article:has(#peekPanel:not([hidden])){position:static}}
 </style>
-<main><header><div><strong><i>≋</i>Luma 4.33</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
+<main><header><div><strong><i>≋</i>Luma 4.34</strong>　<small>写真のフリッカー補正</small></div><button id="open">＋ 写真を開く（複数可）</button></header>
 <input hidden id="file" multiple type="file" accept="image/jpeg,image/png,image/webp">
 <div id="batch" hidden>
 <div class="brow"><strong>一括補正</strong><span id="stats"></span><button id="jump">編集画面へ ↓</button><button id="fold">一覧を閉じる</button></div>
@@ -4175,7 +4175,7 @@ function verification(){
   brushLog.set(key,(brushLog.get(key)||0)+1)
  }
  return [
- 'Luma 4.33 ｜ 検証用',
+ 'Luma 4.34 ｜ 検証用',
  '画像 '+nameBase.replace(/[\r\n]/g,' ')+'_luma.'+($('format').selectedIndex?'jpg':'png'),
  '解像度 '+w+' × '+h+' px ｜ '+selected($('format')),
  '範囲（左上 x, y, 幅, 高さ / px）',
@@ -5424,6 +5424,8 @@ function fit431(c,extra,Y,rounds=2){
  for(let i=0;i<W.length;i++)if(W[i]){sum+=W[i]*miss(i,b[0],Y[0])**2;mass+=W[i]}
  return {b:b.map(z=>z.slice(n)),W,error:sum/mass}
 }
+// 4.34: a narrow view cannot tell two waves apart, so the first is held back.
+const hold434=(unit,share)=>share<.4?unit.map(z=>.2*z):unit;
 function test431(cells,wave,from=0,to=cells.length){
  return cells.map((c,j)=>{
   if(j<from||j>=to||c.share<.12)return null;
@@ -5431,35 +5433,50 @@ function test431(cells,wave,from=0,to=cells.length){
   return {j,z:f.b[0].slice(1),after:f.error,before:fit431({...c,W:f.W},[c.unit],[c.y],0).error}
  })
 }
+// 4.34: strips that disagree are left out of the range rather than carried along,
+// so that a clear stripe does not end up just short of the limit.
 function group431(list){
  const q=list.filter(Boolean),amp=q.reduce((a,x)=>a+mag418(x.z),0),mean=[0,1].map(k=>q.reduce((a,x)=>a+x.z[k],0));
  const r=mag418(mean)/Math.max(1e-6,amp),explained=1-q.reduce((a,x)=>a+x.after,0)/Math.max(1e-6,q.reduce((a,x)=>a+x.before,0));
- return {n:q.length,r,explained,amp:amp/Math.max(1,q.length),dir:scale418(mean,1/Math.max(1e-6,mag418(mean))),score:q.length<5?0:r*r*explained*Math.min(1,Math.sqrt(q.length/10))}
+ return {n:q.length,r,explained,amp:amp/Math.max(1,q.length),dir:scale418(mean,1/Math.max(1e-6,mag418(mean))),score:q.length<5?0:r*r*explained*Math.min(1,Math.sqrt(q.length/10))*unit418((r-.88)/.08)}
 }
 async function second431(g,model,checkpoint){
  const v=g.v,sets=[0,1].map(k=>strips424(v,pixels.data,k)),{N,K,m,n}=sets[0],[cells,other]=sets.map(z=>pieces431(z,model)),{law}=model;
  let best=null;
  const attempt=cycles=>{
-  if([1,2].some(f=>Math.abs(cycles/model.cycles/f-1)<(f>1?.05:.09)))return;
+  if(cycles<3.15||[1,2].some(f=>Math.abs(cycles/model.cycles/f-1)<(f>1?.05:.09)))return;
   const list=test431(cells,wave424(N,cycles,law));
   for(let a=0;a<=K-5;a++)for(let b=a+5;b<=K;b++){const z=group431(list.slice(a,b));if(!best||z.score>best.score)best={...z,cycles,a,b}}
  };
  for(let c=3.2;c<=11.9;c+=.2){await checkpoint();attempt(c)}
  if(!best)return {note:'対象外'};
  for(const d of [-.15,-.1,-.05,.05,.1,.15]){await checkpoint();attempt(best.cycles+d)}
+ // Each piece on its own: does it show the wave, at the common position?
+ const sides=({cycles,a,b,dir,amp})=>{
+  const wave=wave424(N,cycles,law),seen=[0,0];
+  cells.slice(a,b).forEach(c=>{
+   const good=c.parts.map(part=>{
+    const size=(part.run[1]-part.run[0])/N,z=fit431({T:part.T,W:part.W},[hold434(c.unit,size),...wave],[c.y]).b[0].slice(1);
+    return {amp:dot418(z,dir),match:dot418(z,dir)/Math.max(1e-6,mag418(z)),at:(part.run[0]+part.run[1])/2/N,size}
+   }).filter(z=>z.match>.8&&z.amp>.35*amp);
+   seen[+(good.some(z=>z.size>.6)||good.some(z=>good.some(y=>y.at-z.at>.4)))]++
+  });
+  return seen
+ };
+ // Nearly equal counts: take the one that most strips show on both sides.
+ let seen=sides(best);
+ {
+  const top=best;
+  for(const d of [-.15,-.1,-.05,.05,.1,.15]){
+   await checkpoint();
+   const cycles=top.cycles+d,z={...group431(test431(cells,wave424(N,cycles,law),top.a,top.b)),cycles,a:top.a,b:top.b};
+   if(cycles<3.15||z.score<.95*top.score)continue;
+   const now=sides(z);
+   if(now[1]>seen[1]||now[1]===seen[1]&&z.score>best.score){best=z;seen=now}
+  }
+ }
  const {cycles,a,b,dir}=best,wave=wave424(N,cycles,law),p=n/cycles;
  const held=group431(test431(other,wave,a,b)),unit=wave[0].map((z,i)=>dir[0]*z+dir[1]*wave[1][i]);
- // Each piece on its own: does it show the wave, at the common position?
- const look=(c,part)=>{
-  const f=fit431({T:part.T,W:part.W},[c.unit,...wave],[c.y]),z=f.b[0].slice(1);
-  return {amp:dot418(z,dir),match:dot418(z,dir)/Math.max(1e-6,mag418(z)),error:f.error}
- };
- const seen=[0,0];
- cells.slice(a,b).forEach(c=>{
-  const good=c.parts.map(part=>({...look(c,part),at:(part.run[0]+part.run[1])/2/N,size:(part.run[1]-part.run[0])/N})).filter(z=>z.match>.8&&z.amp>.35*best.amp);
-  const wide=good.some(z=>z.size>.6)||good.some(z=>good.some(y=>y.at-z.at>.4));
-  seen[+wide]++
- });
  const ok=best.n>=5&&best.r>=.93&&best.explained>=.85&&best.amp>=1.2&&held.n>=5&&held.r>=.9&&held.explained>=.8&&dot418(held.dir,dir)>.95&&seen[1]>=3;
  const note='2つ目 '+p.toFixed(0)+' px相当・'+cycles.toFixed(2)+'本 説明率 '+best.explained.toFixed(2)+' 一致 '+best.r.toFixed(2)+' 左右で確認 '+seen[1]+'帯'+(ok?'（採用）':'（不採用）');
  if(!ok)return {note};
@@ -5472,7 +5489,7 @@ async function second431(g,model,checkpoint){
  // front may stand in other light and are left as they are. A narrow piece
  // cannot tell two waves apart, so the first one is held back there.
  const pieces=cells.map(c=>c.parts.map(part=>{
-  const [lo,hi]=part.run,share=(hi-lo)/N,hold=c.unit.map(z=>z*(share<.4?.2:1)),own={T:part.T,W:part.W};
+  const [lo,hi]=part.run,share=(hi-lo)/N,hold=hold434(c.unit,share),own={T:part.T,W:part.W};
   const f=fit431(own,[hold,unit],[c.y]),free=fit431(own,[hold,...wave],[c.y]).b[0].slice(1),amp=f.b[0][1];
   let sum=0,mass=1e-6;for(let i=lo;i<hi;i++){sum+=part.W[i]*c.y[i];mass+=part.W[i]}
   return {lo,hi,amp:Math.max(0,Math.min(1.5*best.amp,amp)),light:sum/mass,trust:unit418((dot418(free,dir)/Math.max(1e-6,mag418(free))-.5)/.3)*unit418((amp/best.amp-.15)/.3)*unit418((2-Math.sqrt(f.error))/1)}
@@ -6861,7 +6878,7 @@ function optimizationReport49(){
  map.width=Math.max(610,Math.ceil(w*scale)+40);map.height=Math.ceil(h*scale)+98;
  const g=map.getContext('2d');
  g.fillStyle='#14151f';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.33   /   補正で増加した周期成分（最適化前の最大値）',20,30);
+ g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.34   /   補正で増加した周期成分（最適化前の最大値）',20,30);
  g.drawImage(dst,20,46,w*scale,h*scale);
  const boxes=[];
  for(const stage of diagnostics.optimized||[])for(const e of stage.events){
@@ -6888,7 +6905,7 @@ function repairReport48(){
  map.width=Math.max(600,Math.ceil(w*scale)+40);map.height=Math.ceil(h*scale)+98;
  const g=map.getContext('2d');
  g.fillStyle='#14151f';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.33   /   自動修復の判定（通常・仕上げ）',20,30);
+ g.font='bold 18px sans-serif';g.fillStyle='#fff';g.fillText('Luma 4.34   /   自動修復の判定（通常・仕上げ）',20,30);
  g.drawImage(dst,20,46,w*scale,h*scale);
  const colors=['#58dfb8','#ffb546','#ff536b'],boxes=[];
  for(const r of diagnostics.repairs||[])for(const e of r.events){
@@ -6915,7 +6932,7 @@ async function evidence44(data,id){
  const map=document.createElement('canvas');map.width=cw+40;map.height=ch+120;
  const g=map.getContext('2d');
  g.fillStyle='#12151e';g.fillRect(0,0,map.width,map.height);
- g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.33   /   残留縞の推定振幅',20,29);
+ g.font='bold 18px sans-serif';g.fillStyle='#ffffff';g.fillText('Luma 4.34   /   残留縞の推定振幅',20,29);
  g.drawImage(dst,20,46,cw,ch);
  const tint=z=>'hsl('+Math.round(205-193*Math.min(1,z/6))+' 92% 58%)';
  for(let i=0;i<6;i++){
@@ -6974,7 +6991,7 @@ async function evidence44(data,id){
  }
  if(diagnostics.phase){
   g.globalAlpha=1;g.fillStyle='#12151e';g.fillRect(0,0,map.width,map.height);
-  g.fillStyle='#fff';g.font='bold 18px sans-serif';g.fillText('Luma 4.33   /   主周期の残留縞・全体位相固定',20,29);
+  g.fillStyle='#fff';g.font='bold 18px sans-serif';g.fillText('Luma 4.34   /   主周期の残留縞・全体位相固定',20,29);
   g.drawImage(dst,20,46,cw,ch);map418(g,diagnostics.phase,20,46,cw,ch);
   g.font='16px sans-serif';g.fillStyle='#ffad65';g.fillText('橙　同位相',20,ch+74);
   g.fillStyle='#76bbff';g.fillText('青　逆位相',155,ch+74);
@@ -7076,7 +7093,7 @@ $('bundle').onclick=async()=>{
   setWork('bundle','検証用ZIPを作成中…');
   const zip=await zipPart(entries.map(([entry,output])=>({entry,output})),0,true);
   if(id!==generation||jpg!==($('format').selectedIndex===1))throw Error('設定が変わりました。再度保存してください。');
-  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma433_'+(fixed418()?'fixed':'local')+'.zip';
+  const a=document.createElement('a');a.href=URL.createObjectURL(zip);a.download=nameBase+'_Luma434_'+(fixed418()?'fixed':'local')+'.zip';
   document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),60000);
   status.textContent=entries.length+'ファイルをZIPにまとめました。'
  }catch(e){status.textContent=e===cancelled?'設定を変更したため中止しました':e.message}
