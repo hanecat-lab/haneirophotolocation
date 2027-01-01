@@ -209,6 +209,8 @@ function join() {
     if (news.mine) {
       picked = new Set(news.mine);
       bests = new Set(news.best);
+      unsent.delete(news.n);
+      for (const ask of unsent.values()) keepStar(ask);          // まだ届いていない分は、返事に入っていない
       if ($('list').open) drawList();
       return drawNews();
     }
@@ -235,6 +237,7 @@ function join() {
     if (mine !== socket) return;
     ping();
     if (me.who) tellStar();     // 前に付けた★を、置き場から受け取り直す
+    for (const ask of unsent.values()) socket.send(JSON.stringify({ who: me.who, name: me.name, ...ask }));      // 切れて届かなかった分を、送り直す
   };
   mine.onclose = (event) => {
     if (mine !== socket) return;
@@ -270,7 +273,7 @@ let oldSince = 0;
 const oldWait = 1000 + Math.random() * 7000;        // 30画面が一度に読み直さないように、少しずらす
 setInterval(() => {
   const free = online() && state && state.page && state.page !== PAGE_VERSION && !['taken', 'moved'].includes(state.rest) && !state.busy && !shootAt
-    && !stage && !view && !loading && !moving && !document.fullscreenElement && sound === 'off' && !document.querySelector('dialog[open]');
+    && !stage && !view && !unsent.size && !loading && !moving && !document.fullscreenElement && sound === 'off' && !document.querySelector('dialog[open]');
   if (!free) return void (oldSince = 0);
   oldSince ||= Date.now();
   if (Date.now() - oldSince < oldWait) return;
@@ -310,14 +313,29 @@ const group = (old) => photos().filter((p) => !!p.old === old);
 // 見返す時に、前後へ送る写真の並び。一覧から開いた時は、その一覧の並び（view）だけを送り、新しい写真が届いても替えない
 let view = null;
 const line = () => view ? view.map((id) => photos().find((p) => p.id === id)).filter(Boolean) : group(false);
+// 受け取る。途中で止まったら（電波が切れかけた時など）、待ち続けずにあきらめる。呼んだ側が、取り直すか知らせる
+const STALL_MS = 15000;
+async function take(path) {
+  const stop = new AbortController(), parts = [];
+  let timer = setTimeout(() => stop.abort(), STALL_MS);
+  try {
+    const answer = await fetch(path, { signal: stop.signal });
+    if (!answer.ok) throw new Error(answer.status);
+    for (const reader = answer.body.getReader();;) {
+      const { done, value } = await reader.read();
+      clearTimeout(timer);
+      if (done) return new Blob(parts, { type: answer.headers.get('Content-Type') || '' });
+      parts.push(value);
+      timer = setTimeout(() => stop.abort(), STALL_MS);
+    }
+  } finally { clearTimeout(timer); }
+}
 const KEEP_URLS = 40;           // 受け取った写真を手元に残す枚数。多いと、スマホのメモリが足りなくなる
 let newest = 0, moveId = 0, moving = false;     // newest: 届いて自動で出した、一番新しい写真
 
 async function fetchPhoto(id) {
   if (urls.has(id)) return urls.get(id);
-  const answer = await fetch(photoAt(id));
-  if (!answer.ok) throw new Error(answer.status);
-  const blob = await answer.blob(), url = URL.createObjectURL(blob);
+  const blob = await take(photoAt(id)), url = URL.createObjectURL(blob);
   try {
     if (light && !simple && !small.get(id)) small.set(id, await drawSmall(blob, 1));      // 一覧でもう一度受け取らないように
     const ready = new Image();
@@ -359,6 +377,7 @@ function update() {
   if (state.ended) {
     picked.clear();
     bests.clear();
+    unsent.clear();
     small.clear();
     for (const id of ['list', 'swap']) $(id).close();
   }
@@ -471,8 +490,17 @@ const MAX_BEST = 10;
 let picked = new Set(), bests = new Set(), me = {};         // me: このブラウザの見分け（who）と名前。名前が空なら、置き場が「画面1」のように呼ぶ
 try { me = JSON.parse(localStorage.getItem('farMe')) || {}; } catch { /* 覚えられない */ }
 const online = () => socket && socket.readyState === 1;
+const unsent = new Map();       // 置き場に届いたと、まだ分かっていない★とベスト。頼んだ順
+let asks = 0;
 function tellStar(photo, on, more) {
-  socket.send(JSON.stringify({ who: me.who, name: me.name, photo, on, ...more }));
+  const ask = { photo, on, ...more };
+  if (photo) unsent.set(ask.n = ++asks, ask);
+  socket.send(JSON.stringify({ who: me.who, name: me.name, ...ask }));
+}
+function keepStar({ photo, on, best, swap }) {          // 頼んだとおりに、この画面の★とベストを替える
+  if (on || best) picked.add(photo); else if (on === false) picked.delete(photo);
+  if (best) bests.add(photo); else if (best === false || on === false) bests.delete(photo);
+  if (swap) bests.delete(swap);
 }
 function keepMe(name) {
   me = { who: me.who || Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join(''), name: name.trim() };
@@ -585,9 +613,7 @@ async function fillSmall() {            // 出ている一覧の、まだない�
       need.sort((a, b) => (a.offsetTop + a.offsetHeight < from) - (b.offsetTop + b.offsetHeight < from));
       const ids = [...new Set(need.map((box) => Number(box.dataset.id)))].slice(0, 40);
       try {
-        const answer = await fetch(api + '/thumbs?ids=' + ids.join());
-        if (!answer.ok) throw new Error(answer.status);
-        const data = new Uint8Array(await answer.arrayBuffer()), end = data.indexOf(10);
+        const data = new Uint8Array(await (await take(api + '/thumbs?ids=' + ids.join())).arrayBuffer()), end = data.indexOf(10);
         let at = end + 1;
         const none = [], got = JSON.parse(new TextDecoder().decode(data.subarray(0, end)));
         for (const [id, size, turn, shape] of got) {
@@ -602,9 +628,7 @@ async function fillSmall() {            // 出ている一覧の、まだない�
         for (const id of none) {        // 小さい写真の入っていない写真は、大きい方から作る
           if (!$('list').open && !$('swap').open) return;
           try {
-            const answer = await fetch(photoAt(id));
-            if (!answer.ok) throw 0;
-            small.set(id, await drawSmall(await answer.blob(), 1));
+            small.set(id, await drawSmall(await take(photoAt(id)), 1));
           } catch { small.set(id, null); }
           boxes().forEach(copySmall);
         }
