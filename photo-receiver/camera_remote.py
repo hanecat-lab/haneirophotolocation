@@ -158,6 +158,8 @@ TWIN_SECONDS = 120          # RAW+JPEGの2つ目のファイルが、これよ�
 QUIET_SECONDS = 0.7         # 次の写真がこれより早く届く間は、1回の連写とみなす
 TEST_FILE = Path(__file__).resolve().parent / "remote_test.json"     # テスト記録。始めるたびに新しくなる
 STARS_FILE = Path(__file__).resolve().parent / "remote_stars.json"   # ★を付けた写真のファイル番号
+EYE_PARTS = {"vision_bundle.mjs": "text/javascript", "vision_wasm_internal.js": "text/javascript", "vision_wasm_internal.wasm": "application/wasm",
+             "face.tflite": "application/octet-stream", "eyes.task": "application/octet-stream"}       # 瞳チェックの部品。eye_check.py が eye_parts/ に取り込む
 SHELF_DIR = Path(__file__).resolve().parent / "remote_photos"      # ★を付けた写真の控え
 SHELF_PHOTOS = 100          # 控えを残す枚数。あふれたら古い写真から消す（番号は★一覧に残る）
 SHELF_BYTES = 400 * 1024 * 1024
@@ -1707,6 +1709,16 @@ PAGE = """<!DOCTYPE html>
   .pane p { position:absolute; left:calc(12px + env(safe-area-inset-left)); top:calc(16px + env(safe-area-inset-top)); }
   .pane p b { color:#ffe11a; }
   #blow { position:fixed; inset:0; width:100%; height:100%; object-fit:contain; z-index:2; pointer-events:none; }
+  /* 瞳チェック */
+  #eyes { position:fixed; z-index:3; left:50%; transform:translateX(-50%); top:calc(102px + env(safe-area-inset-top)); display:flex; flex-direction:column; align-items:center; gap:6px; }
+  .only #eyes { top:calc(148px + env(safe-area-inset-top)); }
+  #eyes div { display:flex; gap:8px; }
+  #eyes button { width:112px; height:112px; padding:0; border:2px solid rgba(255,255,255,.7); border-radius:14px; overflow:hidden; background:#000; }
+  @media (max-height:740px) { #eyes button { width:92px; height:92px; } }       /* 低い画面で、左のボタンとぶつからないように */
+  #eyes canvas { display:block; width:100%; height:100%; }
+  #eyes p { margin:0; padding:4px 12px; border-radius:14px; background:rgba(0,0,0,.7); font-size:14px; font-weight:600; white-space:nowrap; pointer-events:none; }
+  #eyes p.warn { background:#ffe11a; color:#201c00; }
+  body:not(.showing) #eyes, .comparing #eyes, .watch #eyes { display:none; }
   #count { position:fixed; inset:0; z-index:3; display:flex; align-items:center; justify-content:center;
     pointer-events:none; font-size:45vmin; font-weight:700; line-height:1;
     font-variant-numeric:tabular-nums; text-shadow:0 2px 24px rgba(0,0,0,.8); }
@@ -1773,6 +1785,8 @@ PAGE = """<!DOCTYPE html>
     #tools { flex-direction:row; gap:4px; top:auto; transform:none; left:calc(112px + env(safe-area-inset-left));
       bottom:calc(30px + env(safe-area-inset-bottom)); }
     #blowBtn { position:fixed; left:calc(30px + env(safe-area-inset-left)); bottom:calc(112px + env(safe-area-inset-bottom)); }     /* 下の列は、写真を替えるボタンとぶつかる */
+    #eyes, .only #eyes { left:auto; transform:none; right:calc(124px + env(safe-area-inset-right)); top:calc(96px + env(safe-area-inset-top)); }
+    #eyes button { width:96px; height:96px; }
     #pager, #settings, #focusBar { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); }
     #focusBar { bottom:calc(94px + env(safe-area-inset-bottom)); }
     #picked { left:auto; transform:none; right:calc(24px + env(safe-area-inset-right)); bottom:calc(98px + env(safe-area-inset-bottom)); max-width:50%; }
@@ -1819,6 +1833,7 @@ PAGE = """<!DOCTYPE html>
 <div id="pager" hidden><button id="older" aria-label="前の写真">‹</button><span id="place"></span><button id="newer" aria-label="次の写真">›</button><button id="onlyBtn" aria-pressed="false" aria-label="好きな写真だけ見る">★だけ</button></div>
 <div id="picked" hidden></div>
 <div id="facts" hidden></div>
+<div id="eyes" hidden><div></div><p role="status" hidden></p></div>
 <div id="compare" hidden>
 <div class="pane"><img alt="比べる写真1"><p hidden></p><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
 <div class="pane"><img alt="比べる写真2"><p hidden></p><div><button class="like" aria-label="好き" aria-pressed="false">☆</button><button aria-label="前の写真">‹</button><span></span><button aria-label="次の写真">›</button></div></div>
@@ -1841,6 +1856,7 @@ PAGE = """<!DOCTYPE html>
 <button id="farBtn" aria-pressed="false" hidden></button>
 <button id="restBtn" hidden></button>
 <button id="testBtn" hidden></button>
+<button id="eyeBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M1.5 11S5 5 11 5s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="11" cy="11" r="2.5"/></svg>瞳チェック</button>
 <button id="mirrorBtn" aria-pressed="false"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M11 2v18" stroke-dasharray="3 2.5"/><path d="M7.5 6v10H2z"/><path d="M14.5 6v10H20z" fill="currentColor"/></svg>反転</button>
 <button id="turnBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="18" height="12" rx="2"/><path d="M5 14l4-4 3 3 2-2 3 3"/></svg><span id="turnText"></span></button>
 <button id="flipBtn"><svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 18V4M3 8l4-4 4 4M15 4v14M11 14l4 4 4-4"/></svg>上下</button>
@@ -2300,6 +2316,7 @@ function drawPager() {
   $('last').classList.toggle('liked', liked().includes(thumbId));
   drawBlow();
   drawFacts();
+  drawEyes();
   drawCompare();
 }
 // ===== 撮ったときの設定（写真に書き込まれた値） =====
@@ -2345,13 +2362,171 @@ function drawBlow() {               // 写真が動いている間と、読み�
 }
 if (location.pathname === '/watch') blowOn = false;
 press('blowBtn', blowOn);
-photo.addEventListener('load', () => { drawBlow(); drawFacts(); });
+photo.addEventListener('load', () => { drawBlow(); drawFacts(); drawEyes(); });
 $('blowBtn').onclick = () => {
   touchPhoto();
   blowOn = !blowOn;
   try { localStorage.setItem('remoteBlow', blowOn ? '1' : '0'); } catch {}
   press('blowBtn', blowOn);
   drawPager();
+};
+
+// ===== 瞳チェック =====
+// 開いた写真から目を探して拡大する。見つからなければ、ピント枠の所を拡大する。写真はこの端末の外へ送らない
+// 境目は、実機で撮った8枚（eye_check.py、2027-01-01）の値から決めた
+const EYE_BASE = 2048;              // ぼけの幅は、写真の長い辺をこの画素数にそろえて比べる
+const EYE_SOFT = 3.4, EYE_SOFT_WIDE = .08, EYE_SMALL = 18;      // これより広ければ甘い（画素）。大きな目では目の幅に対する割合。小さすぎる目は判定しない
+const EYE_OPEN = .155, EYE_BLINK = .3;      // 目の縦横の比と、部品が出す「まばたき」の値。両方の目がそろって閉じ側なら、閉じている
+const eyeFound = new Map();         // 写真の番号 → { eyes, soft, closed }
+const eyeWork = document.createElement('canvas');
+let eyeOn = false, eyeKit = null, eyeBusy = false, eyeDrawn = '';
+try { eyeOn = location.pathname !== '/watch' && localStorage.getItem('remoteEyes') === '1'; } catch {}
+
+async function loadEyes() {
+  const { FaceDetector, FaceLandmarker } = await import('/parts/vision_bundle.mjs');
+  const files = { wasmLoaderPath: '/parts/vision_wasm_internal.js', wasmBinaryPath: '/parts/vision_wasm_internal.wasm' };
+  const base = name => ({ baseOptions: { modelAssetPath: '/parts/' + name, delegate: 'CPU' }, runningMode: 'IMAGE' });     // GPUは準備に13秒かかり、速さは同じだった
+  const face = await FaceDetector.createFromOptions(files, { ...base('face.tflite'), minDetectionConfidence: .4 });
+  const eyes = await FaceLandmarker.createFromOptions(files, { ...base('eyes.task'), numFaces: 1, outputFaceBlendshapes: true, minFaceDetectionConfidence: .3, minFacePresenceConfidence: .5 });
+  return { face, eyes };
+}
+function readyEyes() {
+  return eyeKit ||= loadEyes().catch(() => {
+    eyeOn = false;
+    eyeKit = null;
+    press('eyeBtn', false);
+    drawEyes();
+    say('瞳チェックの部品がありません。eye_check.py を1回動かして、取り込んでください');
+    return null;
+  });
+}
+function cutEyes(x, y, w, h, size) {        // 写真の一部を、長い辺が size の画布に写す
+  const k = Math.min(1, size / Math.max(w, h));
+  eyeWork.width = Math.max(1, Math.round(w * k));
+  eyeWork.height = Math.max(1, Math.round(h * k));
+  eyeWork.getContext('2d').drawImage(photo, x, y, w, h, 0, 0, eyeWork.width, eyeWork.height);
+  return w / eyeWork.width;
+}
+function eyeTiles(W, H, part) {     // part: 長い辺に対する、1ますの大きさ。1なら全体
+  if (part === 1) return [[0, 0, W, H]];
+  const size = Math.min(Math.round(Math.max(W, H) * part), W, H), at = long => {
+    const count = Math.ceil((long - size) / (size * .75)) + 1;
+    return Array.from({ length: count }, (_, i) => count === 1 ? 0 : Math.round((long - size) * i / (count - 1)));
+  };
+  return at(H).flatMap(y => at(W).map(x => [x, y, size, size]));
+}
+// 輪郭の明暗が、何画素かけて変わるか（小さいほどはっきり）
+function eyeBlur({ x, y, wide }) {
+  const long = Math.max(photo.naturalWidth, photo.naturalHeight), side = wide * 1.4;
+  const n = Math.max(16, Math.min(480, Math.round(side * Math.min(1, EYE_BASE / long))));
+  eyeWork.width = eyeWork.height = n;
+  const pen = eyeWork.getContext('2d');
+  pen.imageSmoothingQuality = 'high';
+  pen.drawImage(photo, x - side / 2, y - side / 2, side, side, 0, 0, n, n);
+  const data = pen.getImageData(0, 0, n, n).data, gray = new Float32Array(n * n), steep = [], tone = [];
+  for (let i = 0; i < gray.length; i++) gray[i] = .3 * data[i * 4] + .59 * data[i * 4 + 1] + .11 * data[i * 4 + 2];
+  for (let v = 1; v < n - 1; v++) for (let u = 1; u < n - 1; u++) {
+    const i = v * n + u, g = (a, b) => (gray[i + a - b] + 2 * gray[i + a] + gray[i + a + b] - gray[i - a - b] - 2 * gray[i - a] - gray[i - a + b]) / 8;
+    steep.push(Math.hypot(g(1, n), g(n, 1)));
+    tone.push(gray[i]);
+  }
+  steep.sort((a, b) => a - b);
+  tone.sort((a, b) => a - b);
+  const at = (list, k) => list[Math.floor((list.length - 1) * k)];
+  return (at(tone, .98) - at(tone, .02)) / Math.max(.5, at(steep, .99)) * side / n * EYE_BASE / long;
+}
+const eyeFar = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+function readFace(kit, one) {       // 顔のまわりを切り出し、両目の場所・開き・ぼけを読む。目が分からなければ null
+  const W = photo.naturalWidth, H = photo.naturalHeight, side = Math.min(one.size * 2, W, H);
+  const x = Math.max(0, Math.min(W - side, one.x - side / 2)), y = Math.max(0, Math.min(H - side, one.y - side / 2));
+  const k = cutEyes(x, y, side, side, 640), got = kit.eyes.detect(eyeWork), points = got.faceLandmarks[0];
+  if (!points) return null;
+  const at = i => ({ x: x + points[i].x * eyeWork.width * k, y: y + points[i].y * eyeWork.height * k });
+  const blink = Object.fromEntries((got.faceBlendshapes[0] ? got.faceBlendshapes[0].categories : []).map(c => [c.categoryName, c.score]));
+  const eyes = [['Right', 33, 133, 159, 145, 468], ['Left', 362, 263, 386, 374, 473]].map(([name, a, b, up, down, middle]) => {
+    const wide = eyeFar(at(a), at(b));
+    return { ...at(middle), wide, shut: eyeFar(at(up), at(down)) / wide < EYE_OPEN && blink['eyeBlink' + name] > EYE_BLINK };
+  }).sort((a, b) => a.x - b.x);
+  const wide = Math.max(...eyes.map(eye => eye.wide)) * EYE_BASE / Math.max(W, H), blur = Math.min(...eyes.map(eyeBlur));     // 片目に合っていれば、合っているとみなす
+  return { ...one, eyes, blur, soft: wide >= EYE_SMALL && blur > Math.max(EYE_SOFT, wide * EYE_SOFT_WIDE), closed: eyes.every(eye => eye.shut) };
+}
+// 複数の人がいたら、ピント枠のある人、枠が分からなければ目が一番はっきりした人を選ぶ
+async function findEyes(kit, id, spot) {
+  const W = photo.naturalWidth, H = photo.naturalHeight, long = Math.max(W, H), looks = [1, .45, .25].map(part => eyeTiles(W, H, part)), seen = [], read = [];
+  if (spot) looks.unshift(...[.45, .25].map(part => {        // まず、ピント枠のまわりを見る
+    const size = Math.min(Math.round(long * part), W, H);
+    return [[Math.max(0, Math.min(W - size, spot.x - size / 2)), Math.max(0, Math.min(H - size, spot.y - size / 2)), size, size]];
+  }));
+  const gone = async () => { await wait(0); return shownId !== id || !photoOpen || !photo.complete; };      // 1回ごとに、映像や操作へ番を譲る
+  for (const tiles of looks) {
+    const faces = [];
+    for (const [x, y, w, h] of tiles) {
+      if (await gone()) return null;
+      const k = cutEyes(x, y, w, h, 512);
+      for (const { boundingBox: b, categories } of kit.face.detect(eyeWork).detections)
+        faces.push({ x: x + (b.originX + b.width / 2) * k, y: y + (b.originY + b.height / 2) * k, size: Math.max(b.width, b.height) * k, score: categories[0].score });
+    }
+    const order = one => spot ? eyeFar(one, spot) : -one.size * one.score;
+    let count = 0;
+    for (const one of faces.sort((a, b) => order(a) - order(b))) {
+      if (count === 4) break;
+      if (seen.some(other => eyeFar(one, other) < other.size * .6)) continue;
+      if (await gone()) return null;
+      count++;
+      const face = readFace(kit, one);
+      if (!face) continue;
+      seen.push(one);
+      if (spot && eyeFar(one, spot) < one.size) return face;
+      read.push(face);
+    }
+    if (!spot && read.some(face => !face.soft)) break;
+  }
+  return read.sort((a, b) => a.blur - b.blur)[0] || { eyes: [] };
+}
+async function runEyes() {
+  const id = shownId;
+  eyeBusy = true;
+  try {
+    const kit = await readyEyes();
+    while (kit && shownId === id && !shutter.hasAttribute('hidden')) await wait(50);        // 絞りの動きが終わってから
+    const spot = state && state.spots[id], found = kit && shownId === id && photoOpen && await findEyes(kit, id, spot && spotAt(spot));
+    if (found) eyeFound.set(id, found);
+    if (eyeFound.size > 60) eyeFound.delete(eyeFound.keys().next().value);
+  } catch { eyeFound.set(id, { eyes: [] }); }
+  eyeBusy = false;
+  drawEyes();
+}
+function drawEyes() {
+  const show = eyeOn && photoOpen && !motion && !comparing() && photo.complete && photo.naturalWidth > 0, box = $('eyes');
+  if (!show) { box.hidden = true; eyeDrawn = ''; return; }
+  const found = eyeFound.get(shownId), spot = state && state.spots[shownId], eyes = found ? found.eyes : [];
+  if (!found && !eyeBusy) runEyes();
+  box.hidden = !found && !spot;
+  const look = [photo.src, !!found, eyes.length, !!spot].join();
+  if (look === eyeDrawn) return;
+  eyeDrawn = look;
+  const parts = eyes.length ? eyes.map((eye, i) => ({ ...eye, side: eye.wide * 2, name: i ? '右側の目' : '左側の目' }))
+    : spot ? [{ ...spotAt(spot), side: Math.max(photo.naturalWidth, photo.naturalHeight) / 12, name: 'ピント枠の所' }] : [];
+  box.querySelector('div').replaceChildren(...parts.map(part => {
+    const button = document.createElement('button'), view = document.createElement('canvas');
+    view.width = view.height = 320;
+    view.getContext('2d').drawImage(photo, part.x - part.side / 2, part.y - part.side / 2, part.side, part.side, 0, 0, 320, 320);
+    button.setAttribute('aria-label', part.name + 'を大きく見る');
+    button.onclick = () => { touchPhoto(); if (zoom > 1) resetZoom(); else zoomSpot(part); };
+    button.append(view);
+    return button;
+  }));
+  const marks = [found && found.closed && '目を閉じているかも', found && found.soft && 'ピントが甘いかも'].filter(Boolean), note = box.querySelector('p');
+  note.textContent = marks.join('・') || (eyes.length ? '' : found ? '目は見つかりません' : 'ピント枠の所');
+  note.classList.toggle('warn', marks.length > 0);
+  note.hidden = !note.textContent;
+}
+$('eyeBtn').onclick = () => {
+  eyeOn = !eyeOn;
+  try { localStorage.setItem('remoteEyes', eyeOn ? '1' : '0'); } catch {}
+  press('eyeBtn', eyeOn);
+  if (eyeOn) readyEyes();
+  drawEyes();
 };
 
 function touchPhoto() {
@@ -2733,19 +2908,24 @@ function zoomAt(x, y, to) {         // 指した場所が動かないように�
   applyZoom();
 }
 // 撮ったときにピント枠があった場所を拡大する。もう一度押すと戻す
+function spotAt([x, y, W, H, turn]) {     // ピント枠の場所を、写真の中の場所（画素）に直す
+  const w = photo.naturalWidth, h = photo.naturalHeight;
+  // 写真は、センサーの真ん中を縦横比どおりに切り取ったもの。1画素あたりの大きさをそろえ、中心からの向きを写真に合わせて回す
+  const k = 1 / Math.min(W / (turn > 4 ? h : w), H / (turn > 4 ? w : h)), dx = (x - W / 2) * k, dy = (y - H / 2) * k;
+  const [px, py] = turn === 6 ? [-dy, dx] : turn === 8 ? [dy, -dx] : turn === 3 ? [-dx, -dy] : [dx, dy];
+  return { x: w / 2 + px, y: h / 2 + py };
+}
+function zoomSpot({ x, y }) {       // 写真の中の場所を、画面の真ん中に拡大する
+  zoom = fullZoom();
+  tx = -(x - photo.naturalWidth / 2) * fitScale() * zoom;
+  ty = -(y - photo.naturalHeight / 2) * fitScale() * zoom;
+  applyZoom();
+}
 $('spotBtn').onclick = () => {
   const spot = state && state.spots[shownId];
   if (!photoOpen || !spot) return;
   touchPhoto();
-  if (zoom > 1) { resetZoom(); return; }
-  const [x, y, W, H, turn] = spot, w = photo.naturalWidth, h = photo.naturalHeight;
-  // 写真は、センサーの真ん中を縦横比どおりに切り取ったもの。1画素あたりの大きさをそろえ、中心からの向きを写真に合わせて回す
-  const k = 1 / Math.min(W / (turn > 4 ? h : w), H / (turn > 4 ? w : h)), dx = (x - W / 2) * k, dy = (y - H / 2) * k;
-  const [px, py] = turn === 6 ? [-dy, dx] : turn === 8 ? [dy, -dx] : turn === 3 ? [-dx, -dy] : [dx, dy];
-  zoom = fullZoom();
-  tx = -px * fitScale() * zoom;
-  ty = -py * fitScale() * zoom;
-  applyZoom();
+  if (zoom > 1) resetZoom(); else zoomSpot(spotAt(spot));
 };
 const fingers = new Map();
 let start = null, pinch = null, lastTap = null, tapTimer = 0;
@@ -3459,6 +3639,8 @@ choices('soundPick', Object.entries(SOUNDS).map(([id, x]) => [id, x.name,
   wakeSound();
   playNotes(SOUNDS[id].notes, SOUNDS[id].start);     // 選んだら、その場で聞かせる
 });
+press('eyeBtn', eyeOn);
+if (eyeOn) readyEyes();
 $('timer').onclick = () => { drawChoices(); $('delays').showModal(); };
 $('delaysEnd').onclick = () => $('delays').close();
 $('delays').onclick = e => { if (e.target === $('delays')) $('delays').close(); };   // 外側を押したら閉じる
@@ -3843,6 +4025,9 @@ class Handler(BaseHTTPRequestHandler):
             # 番号ごとに中身は変わらないので、見返すときに読み直させない
             self._send(data, "image/jpeg" if data else "text/plain", 200 if data else 404,
                        cache="private, max-age=86400" if data else "no-store")
+        elif url.path.startswith("/parts/") and url.path[7:] in EYE_PARTS:
+            file = SHELF_DIR.with_name("eye_parts") / url.path[7:]
+            self._send(*((file.read_bytes(), EYE_PARTS[file.name]) if file.exists() else (b"", "text/plain", 404)))
         elif url.path == "/api/test":
             self._send(test_log.report().encode(), "text/plain; charset=utf-8")
         elif url.path == "/api/stars":
