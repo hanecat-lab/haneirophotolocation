@@ -2400,7 +2400,8 @@ $('blowBtn').onclick = () => {
 // 境目は、実機で撮った8枚（eye_check.py、2027-01-01）の値から決めた
 const EYE_BASE = 2048;              // ぼけの幅は、写真の長い辺をこの画素数にそろえて比べる
 const EYE_SOFT = 3.4, EYE_SOFT_WIDE = .08, EYE_SMALL = 18;      // これより広ければ甘い（画素）。大きな目では目の幅に対する割合。小さすぎる目は判定しない
-const EYE_OPEN = .155, EYE_BLINK = .3;      // 目の縦横の比と、部品が出す「まばたき」の値。両方の目がそろって閉じ側なら、閉じている
+const EYE_OPEN = .155, EYE_BLINK = .3;      // 目の縦横の比と、部品が出す「まばたき」の値。見えている目がそろって閉じ側なら、閉じている
+const EYE_TURN = 36, EYE_SIDE = .5;        // 顔がこの角度（部品の読み）より横を向くか、片方の目の幅がもう片方のこの割合より狭ければ、奥の目は隠れている。正面の顔を立体的に回した画像で決めた
 const eyeFound = new Map();         // 写真の番号 → { eyes, soft, closed }
 const eyeWork = document.createElement('canvas');
 let eyeOn = false, eyeKit = null, eyeBusy = false, eyeDrawn = '';
@@ -2411,7 +2412,7 @@ async function loadEyes() {
   const files = { wasmLoaderPath: '/parts/vision_wasm_internal.js', wasmBinaryPath: '/parts/vision_wasm_internal.wasm' };
   const base = name => ({ baseOptions: { modelAssetPath: '/parts/' + name, delegate: 'CPU' }, runningMode: 'IMAGE' });     // GPUは準備に13秒かかり、速さは同じだった
   const face = await FaceDetector.createFromOptions(files, { ...base('face.tflite'), minDetectionConfidence: .4 });
-  const eyes = await FaceLandmarker.createFromOptions(files, { ...base('eyes.task'), numFaces: 1, outputFaceBlendshapes: true, minFaceDetectionConfidence: .3, minFacePresenceConfidence: .5 });
+  const eyes = await FaceLandmarker.createFromOptions(files, { ...base('eyes.task'), numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true, minFaceDetectionConfidence: .3, minFacePresenceConfidence: .5 });
   return { face, eyes };
 }
 function readyEyes() {
@@ -2467,10 +2468,13 @@ function readFace(kit, one) {       // 顔のまわりを切り出し、両目�
   if (!points) return null;
   const at = i => ({ x: x + points[i].x * eyeWork.width * k, y: y + points[i].y * eyeWork.height * k });
   const blink = Object.fromEntries((got.faceBlendshapes[0] ? got.faceBlendshapes[0].categories : []).map(c => [c.categoryName, c.score]));
-  const eyes = [['Right', 33, 133, 159, 145, 468], ['Left', 362, 263, 386, 374, 473]].map(([name, a, b, up, down, middle]) => {
+  const both = [['Right', 33, 133, 159, 145, 468], ['Left', 362, 263, 386, 374, 473]].map(([name, a, b, up, down, middle]) => {
     const wide = eyeFar(at(a), at(b));
     return { ...at(middle), wide, shut: eyeFar(at(up), at(down)) / wide < EYE_OPEN && blink['eyeBlink' + name] > EYE_BLINK };
-  }).sort((a, b) => a.x - b.x);
+  });
+  const pose = got.facialTransformationMatrixes[0], turn = pose ? Math.atan2(pose.data[2], pose.data[10]) * 180 / Math.PI : 0;      // 正なら、本人の右目が奥
+  const [far, near] = turn > 0 ? both : [both[1], both[0]];
+  const eyes = Math.abs(turn) > EYE_TURN || far.wide < near.wide * EYE_SIDE ? [near] : both.sort((a, b) => a.x - b.x);      // 部品は、隠れた目の場所も必ず返す
   const wide = Math.max(...eyes.map(eye => eye.wide)) * EYE_BASE / Math.max(W, H), blur = Math.min(...eyes.map(eyeBlur));     // 片目に合っていれば、合っているとみなす
   return { ...one, eyes, blur, soft: wide >= EYE_SMALL && blur > Math.max(EYE_SOFT, wide * EYE_SOFT_WIDE), closed: eyes.every(eye => eye.shut) };
 }
@@ -2529,7 +2533,7 @@ function drawEyes() {
   const look = [photo.src, !!found, eyes.length, !!spot].join();
   if (look === eyeDrawn) return;
   eyeDrawn = look;
-  const parts = eyes.length ? eyes.map((eye, i) => ({ ...eye, side: eye.wide * 2, name: i ? '右側の目' : '左側の目' }))
+  const parts = eyes.length ? eyes.map((eye, i) => ({ ...eye, side: eye.wide * 2, name: eyes.length === 1 ? '見えている目' : i ? '右側の目' : '左側の目' }))
     : spot ? [{ ...spotAt(spot), side: Math.max(photo.naturalWidth, photo.naturalHeight) / 12, name: 'ピント枠の所' }] : [];
   box.querySelector('div').replaceChildren(...parts.map(part => {
     const button = document.createElement('button'), view = document.createElement('canvas');
