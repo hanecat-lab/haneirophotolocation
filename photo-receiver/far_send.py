@@ -14,11 +14,13 @@
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
 
+import errno
 import http.client
 import json
 import os
 import re
 import secrets
+import socket
 import ssl
 import threading
 import time
@@ -82,6 +84,8 @@ class FarSender:
         self.own_open = False   # 確認用の画面がつながっているか
         self.fails = 0          # 続けて失敗した回数
         self.big_fails = 0      # 元の大きさの写真の列で、続けて失敗した回数
+        self.offline = False    # 最後の失敗は、iPhoneがネットにつながっていないためか
+        self.too_big = 0        # 大きすぎて置き場に断られた写真の大きさ（バイト）。次に元の大きさで送れたら0に戻す
         self.denied = False
         self.beat_at, self.saved_at = 0.0, 0.0
         self.told, self.told_busy = None, False     # 最後に知らせた中身と、途中かどうか
@@ -133,7 +137,7 @@ class FarSender:
                 return self.on
             self.done = {number for number, _ in self.photos()}     # 始める前の写真は送らない
             self.sent, self.fails, self.big_fails, self.denied, self.told, self.viewers = 0, 0, 0, False, None, None
-            self.stars_rev, self.drop_stars, self.own_open = "", False, False
+            self.stars_rev, self.drop_stars, self.own_open, self.too_big = "", False, False, 0
             self.queue, self.set, self.set_at, self.told_set, self.plain, self.lost, self.big = {}, 1, 0, 0, 0, 0, None
             self.began, self.titles, self.closing, self.picks = int(time.time() * 1000), {}, "", {}
             self.name_from_coming()
@@ -203,6 +207,7 @@ class FarSender:
         """縮めた写真だけを送るかを替える。"""
         with self.lock:
             self.only = not self.only
+            self.too_big = 0
             self.save()
         self.wake.set()
         return True
@@ -289,9 +294,26 @@ class FarSender:
             self.done.add(number)
             self.queue.pop(number, None)
 
+    def why(self) -> str:
+        """送れない理由と、直し方。困っていなければ空。"""
+        if self.denied:
+            return "置き場に断られました。送るための鍵が合っていません"
+        if self.fails > 1 and (self.on or self.ending) or self.big_fails > 1 and self.on:
+            if self.offline:
+                return "iPhoneがネットにつながっていません。モバイル通信を確かめてください"
+            if self.fails > 1:
+                return "電波が弱くて送れません。電波が戻ったら自動で送ります"
+            return "電波が弱く、元の大きさの写真を送れません。「モニター用を使わない」にすると軽くなります"
+        if self.on and self.too_big:
+            return f"写真が大きすぎて送れません（{self.too_big / 1024 / 1024:.1f}MB）。カメラのJPEGをM・NORMALにしてください"
+        return ""
+
+    def failed(self, err: Exception):
+        self.offline = isinstance(err, socket.gaierror) or getattr(err, "errno", None) in (errno.ENETUNREACH, errno.ENETDOWN, errno.EHOSTUNREACH)
+
     def brief(self) -> dict:
         """いつも画面に出す分。"""
-        return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1 and (self.on or self.ending) or self.big_fails > 1 and self.on,
+        return {"on": self.on, "ending": self.ending, "bad": self.denied or self.fails > 1 and (self.on or self.ending) or self.big_fails > 1 and self.on, "why": self.why(),
                 "waiting": len(self.waiting()) if self.on else 0,
                 "viewers": self.viewers[0] if self.on and self.viewers else None, "own": self.on and self.own_open, "set": self.set, "only": self.only}
 
@@ -491,10 +513,14 @@ class FarSender:
                     photo["data"], photo["gone"] = b"", True
                 self.wake.set()
                 return
+            elif err.args[0] == 413:
+                self.too_big = len(data)
         else:
             if self.first(photo):
                 self.sent += photo["set"] == self.set
                 self.plain += not small
+            if not small:
+                self.too_big = 0
             print(f"遠くへ{'縮めて' * small}送りました（{len(data) / 1024:.0f}KB、{time.monotonic() - began:.1f}秒）", flush=True)
         if last or not small:
             self.forget(number)
@@ -519,6 +545,7 @@ class FarSender:
                     except Denied:
                         self.deny()
                     except (OSError, http.client.HTTPException) as err:
+                        self.failed(err)
                         self.big_fails += 1
                         if self.big_fails == 2:
                             print(f"元の大きさの写真を遠くへ送れません（{type(err).__name__}）。続けて試します", flush=True)
@@ -546,6 +573,7 @@ class FarSender:
                 self.deny()
                 continue
             except (OSError, http.client.HTTPException) as err:
+                self.failed(err)
                 self.fails += 1
                 if self.fails == 2:
                     print(f"遠くへ送れません（{type(err).__name__}）。続けて試します", flush=True)
