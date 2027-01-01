@@ -122,6 +122,7 @@ MAX_SMALL = 1024 * 1024     # 軽い画面のために縮めた写真の上限
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
+WAIT_CAMERA_SECONDS = 50    # ショートカットが返事を待ちきれる長さ（60秒ほど）より短くする
 HOTSPOT_LINK = "shortcuts://run-shortcut?name=" + quote("テザリング")       # iPhoneで作っておくショートカットの名前
 # 映像1コマごとに付く情報の、カメラの向きの場所と、値ごとの映像を時計回りに回す角度
 # （Z5IIで確かめた。0は横、1は縦でボタンが上、2は縦でボタンが下）
@@ -4034,6 +4035,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send(stars.text().encode(), "text/plain; charset=utf-8")
         elif url.path == "/api/far" and far:
             self._send(json.dumps(far.info()).encode(), "application/json")
+        elif url.path == "/wait-camera" and self.client_address[0] == "127.0.0.1":
+            # つながらなければ返事をせずに切る。ショートカットはそこで止まり、a-Shellへは戻らない
+            end = time.monotonic() + WAIT_CAMERA_SECONDS
+            while not shared.connected and time.monotonic() < end and not stop.wait(0.3):
+                pass
+            if shared.connected:
+                self._send(b"connected", "text/plain")
+            else:
+                self.close_connection = True
         elif url.path in ("/stop", "/stop-old"):
             # photo_receiver.py と同じ約束。止められるのは動いている機器自身だけで、
             # /stop-old は、起動したばかりなら止めない
