@@ -49,7 +49,6 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  23. 「白とび」を押すと、写真の白く飛んだ所を赤いしま模様で示す（/view だけ。端末ごとに覚える。写真そのものは変えない）
  24. ★を付けた写真は、リモコンを止めても残す（新しい100枚まで。次に起動したときも見返せる）
  25. いつもは使わないボタン（遠くへ送る・自動停止・テスト・反転・映像の向き）は「その他」にまとめる
- 26. カメラがつながるまで /wait-camera は返事を待つ（このiPhoneだけ）。ショートカットが、つながった時にa-Shellへ戻るために使う
 
 使い方（iPhoneの a-Shell。テザリングはオンにしておく）:
   python3 ~/Documents/camera_remote.py
@@ -83,7 +82,6 @@ import math
 import os
 import queue
 import re
-import select
 import struct
 import socket
 import threading
@@ -124,7 +122,6 @@ MAX_SMALL = 1024 * 1024     # 軽い画面のために縮めた写真の上限
 KEEP_BYTES = 80 * 1024 * 1024   # 大きい写真が続いたときは、枚数より先にここで区切る
 TIMER_SECONDS = (0, *range(2, 301))     # 0は、すぐ撮る
 LOOKS = ("iris", "edge")    # 残り10秒からの動き（絞り・光のふち）
-WAIT_CAMERA_SECONDS = 50    # ショートカットが返事を待ちきれる長さ（60秒ほど）より短くする
 HOTSPOT_LINK = "shortcuts://run-shortcut?name=" + quote("テザリング")       # iPhoneで作っておくショートカットの名前
 # 映像1コマごとに付く情報の、カメラの向きの場所と、値ごとの映像を時計回りに回す角度
 # （Z5IIで確かめた。0は横、1は縦でボタンが上、2は縦でボタンが下）
@@ -187,7 +184,6 @@ class Shared:
         self.message = "カメラを探しています"
         self.notice = ""        # 1回だけ見せるお知らせ
         self.notice_id = 0
-        self.waited = ""        # 最後に /wait-camera で待った時のようす（電池残量を押すと出る。調査用）
         self.failed = ""        # 最後の撮影で撮れなかった理由。次に撮るまで残す（離れた場所の画面に出す）
         self.shooting = False
         self.frame, self.frame_id = b"", 0
@@ -3324,8 +3320,7 @@ function drawProbe() {
   $('probe').textContent = `版 ${page}${server === page ? '' : ' ≠ 本体 ' + server}  ${HOLDS[hold]}${spin ? '（全体を回転' + (flip ? '・上下' : '') + '）' : ''}`
     + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}  前後 ${cameraTilt === null ? 'なし' : cameraTilt + '度'}  3つ目 ${cameraThird || 'なし'}`
     + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）${saving() ? '  映像を節約中' : ''}`
-    + `\nこの端末の傾き  許可 ${motionState}  安全な接続 ${isSecureContext ? 'はい' : 'いいえ'}  届いた数 ${motionCount}${motionText}  画面の角度 ${screen.orientation ? screen.orientation.angle : window.orientation}`
-    + `\nテザリング画面  ${state && state.waited || '待った記録なし'}`;
+    + `\nこの端末の傾き  許可 ${motionState}  安全な接続 ${isSecureContext ? 'はい' : 'いいえ'}  届いた数 ${motionCount}${motionText}  画面の角度 ${screen.orientation ? screen.orientation.angle : window.orientation}`;
 }
 function changeSpin(whole) {
   spin = whole;
@@ -4009,38 +4004,6 @@ class Handler(BaseHTTPRequestHandler):
         self._send(b"", "text/plain", 403)
         return False
 
-    def _wait_camera(self):
-        """つながるまで返事を待つ。つながらなければ返事をせずに切る（ショートカットはそこで止まり、a-Shellへは戻らない）。"""
-        # 時刻は time.time() で見る。a-Shellが裏で止められている間も進むので、次に動いた時に、止まっていた長さが分かる
-        began = last = time.time()
-        end, notes = time.monotonic() + WAIT_CAMERA_SECONDS, []
-
-        def tell(text=""):
-            shared.waited = "待ち " + time.strftime("%H:%M:%S", time.localtime(began)) + "から " + "、".join(notes + [text or "待っています"])
-
-        tell()
-        gone = False
-        while not shared.connected and time.monotonic() < end and not stop.wait(0.3):
-            now = time.time()
-            if now - last > 2:
-                notes.append(f"{last - began:.0f}〜{now - began:.0f}秒は止められていた")
-            last = now
-            if not gone and select.select([self.connection], [], [], 0)[0]:
-                gone = True
-                notes.append(f"{now - began:.0f}秒でショートカットが待つのをやめた")
-            tell()
-        passed = f"{time.time() - began:.0f}秒"
-        if shared.connected:
-            try:
-                self._send(b"connected", "text/plain")
-                tell(f"{passed}でつながり、返事をした")
-            except OSError as err:
-                tell(f"{passed}でつながったが、返事が届かなかった（{type(err).__name__}）")
-        else:
-            self.close_connection = True
-            tell(f"{passed}でつながらず、待つのをやめた")
-        print(shared.waited, flush=True)
-
     def do_GET(self):
         if not self._from_local():
             return
@@ -4059,7 +4022,7 @@ class Handler(BaseHTTPRequestHandler):
                          "battery": shared.battery, "batteryLeft": shared.battery_left, "spots": shared.spots,
                          "mode": shared.mode, "settings": shared.settings,
                          "receiving": shared.receiving, "left": shared.left, "total": shared.total, "gap": shared.gap,
-                         "look": shared.look, "version": VERSION, "waited": shared.waited,
+                         "look": shared.look, "version": VERSION,
                          "liked": sorted(shared.liked),
                          "resting": shared.resting, "photosOnly": shared.photos_only, "restAfter": shared.rest_after,
                          "countdown": None if shared.shoot_at is None else
@@ -4107,8 +4070,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send(stars.text().encode(), "text/plain; charset=utf-8")
         elif url.path == "/api/far" and far:
             self._send(json.dumps(far.info()).encode(), "application/json")
-        elif url.path == "/wait-camera" and self.client_address[0] == "127.0.0.1":
-            self._wait_camera()
         elif url.path in ("/stop", "/stop-old"):
             # photo_receiver.py と同じ約束。止められるのは動いている機器自身だけで、
             # /stop-old は、起動したばかりなら止めない
