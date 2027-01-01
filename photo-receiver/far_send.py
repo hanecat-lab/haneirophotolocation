@@ -10,7 +10,7 @@
 見る画面には、元の大きさで出す「モニター用」と、縮めた写真だけを受け取る「軽い画面」（★だけのものと、ベストも選べるもの）がある。写真を縮めるのは、iPhoneに出ているリモコンの画面で、
 縮めた写真を先に送る。画面が閉じていて縮められない時は、元の写真を軽い画面にも出す。
 続けて何組も撮る時は「次の組へ」で区切る。見る画面はつないだまま替わり、直前の組だけは、次に区切るまで選べる。
-組には名前を付けられる。先に登録しておくと、その組になった時に自動で付く。消す前に、選んだ人の数と最後に選ばれた時刻を見たり、もうすぐ選べなくなると軽い画面に知らせたりできる。
+組には名前を付けられる。先に登録しておくと、その組になった時に自動で付く。消す前に、選んだ人の数と最後に選ばれた時刻を見たり、締め切りまでの時間を軽い画面に出したりできる（時間が来たら選べなくする）。
 このファイルを消すと、置き場は新しい鍵を受け付けない（wrangler.toml の OWNER を増やして登録し直す）。
 """
 
@@ -36,6 +36,8 @@ SMALL_SECONDS = 8           # 縮めた写真ができるのを待つ長さ
 PAGE_SECONDS = 3            # リモコンの画面からこれだけ何も来なければ、閉じているとみなす
 RETRY_SECONDS = (1, 2, 4, 8, 15)
 QUEUE_BYTES = 100 * 1024 * 1024     # 電波の弱い間、まだ送れていない写真を覚えておく大きさ。あふれたら古い方から、元の写真、縮めた写真の順にあきらめる
+MAX_BYTES = 8 * 1024 * 1024  # 置き場が受け取る写真1枚の上限（worker.js の MAX_BYTES に合わせる）
+CLOSE_MINUTES = (1, 3, 5, 10)
 COMING_MAX = 10             # 名前を先に登録できるのは、何組目までか
 RESUME_SECONDS = 3600       # 送っている途中で落ちても、この間に起動し直せば続きから送る
 
@@ -100,7 +102,8 @@ class FarSender:
         self.began = int(self.state.get("began") or 0)      # この撮影を始めた時刻（ミリ秒）。組の名前を、前の撮影の分と混ぜないため
         self.titles = {int(number): str(name) for number, name in (self.state.get("titles") or {}).items()}     # 何組目か → 名前
         self.coming = {int(number): str(name) for number, name in (self.state.get("coming") or {}).items()}     # 先に登録した名前。何組目か → 名前（終えても残す）
-        self.closing = str(self.state.get("closing") or "")     # もうすぐ選べなくなると知らせている組（"old" 前の組、"all" 全部）
+        self.closing = str(self.state.get("closing") or "")     # 締め切りを知らせている組（"old" 前の組、"all" 全部）
+        self.close_at = float(self.state.get("close_at") or 0)      # その締め切りの時刻（1970年からの秒数）
         self.picks = {}         # 人の見分け → {何組目か: (★の数, ベストの数, 最後に選んだ時刻か None)}
         self.only = bool(self.state.get("only"))    # 縮めた写真だけを送るか（モニター用を使わない）
         self.old = [str(room) for room in self.state.get("old") or []]      # 使わなくなったと、まだ知らせていない前のアドレス
@@ -119,7 +122,7 @@ class FarSender:
         self.saved_at = time.monotonic()
         draft = STATE_FILE.with_name("far_view_state.new.json")     # 書いている途中で落ちても、鍵をなくさない
         draft.write_text(json.dumps({"key": self.key, "room": self.room, "own": self.own, "on": self.on, "only": self.only, "set": self.set, "set_at": self.set_at,
-                                          "began": self.began, "titles": self.titles, "coming": self.coming, "closing": self.closing,
+                                          "began": self.began, "titles": self.titles, "coming": self.coming, "closing": self.closing, "close_at": self.close_at,
                                           "ending": self.ending, "old": self.old, "seen": time.time()}), "utf-8")
         os.replace(draft, STATE_FILE)
 
@@ -176,12 +179,15 @@ class FarSender:
         self.wake.set()
         return True
 
-    def close_soon(self, what: str) -> bool:
-        """もうすぐ選べなくなると、軽い画面に知らせる。what は "old"（前の組）か "all"（全部）。同じものをもう一度頼むと、やめる。"""
+    def close_soon(self, what: str, minutes: int = 5) -> bool:
+        """minutes 分後に締め切る。軽い画面に残り時間を出し、時間が来たら選べなくする。what は "old"（前の組）か "all"（全部）。
+
+        同じものをもう一度頼むと、やめる（締め切った後なら、また選べるようになる）。"""
         with self.lock:
-            if not self.on or what not in ("old", "all") or what == "old" and self.set < 2:
+            if not self.on or what not in ("old", "all") or what == "old" and self.set < 2 or minutes not in CLOSE_MINUTES:
                 return False
             self.closing = "" if self.closing == what else what
+            self.close_at = time.time() + minutes * 60 if self.closing else 0
             self.save()
         self.wake.set()
         return True
@@ -316,8 +322,8 @@ class FarSender:
                 "lightAddress": light if self.on else "", "lightCode": qr_path(light) if self.on else "",
                 "bestAddress": best if self.on else "", "bestCode": qr_path(best) if self.on else "",
                 "big": self.big if self.on else None,
-                "title": self.titles.get(self.set, ""), "oldTitle": self.titles.get(self.set - 1, ""), "closing": self.closing,
-                "coming": [self.coming.get(group, "") for group in range(1, COMING_MAX + 1)],
+                "title": self.titles.get(self.set, ""), "oldTitle": self.titles.get(self.set - 1, ""), "closing": self.closing, "closeLeft": max(0, round(self.close_at - time.time())) if self.closing else None,
+                "closeMinutes": CLOSE_MINUTES, "coming": [self.coming.get(group, "") for group in range(1, COMING_MAX + 1)],
                 "picks": self.picked(self.set), "oldPicks": self.picked(self.set - 1) if self.set > 1 else None,
                 "ownAddress": own if self.on else "", "ownCode": qr_path(own) if self.on else "",
                 "limit": self.viewers[1] if self.viewers else None}
@@ -368,7 +374,8 @@ class FarSender:
         drop = self.drop_stars
         titles = {group: self.titles[group] for group in (self.set - 1, self.set) if self.titles.get(group)}
         answer = self.call("POST", "/beat", json.dumps({**news, "set": self.set, "own": self.own, "stars": self.stars_rev, "drop": drop,
-                                                              "titles": titles, "closing": self.closing}).encode())
+                                                              "titles": titles, "closing": self.closing,
+                                                              "closeIn": round((self.close_at - time.time()) * 1000) if self.closing else None}).encode())
         try:
             answer = json.loads(answer)
             self.read_viewers(answer["viewers"])
@@ -429,7 +436,7 @@ class FarSender:
         waiting = self.next_photo(True)
         left, total, shoot_at, look, busy, battery, trouble = self.plan()
         group = self.set
-        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble, group, self.closing,
+        now, news = time.monotonic(), (left, total, shoot_at, battery, trouble, group, self.closing, self.close_at,
                                        self.titles.get(group, ""), self.titles.get(group - 1, ""))
         if busy:
             self.busy_at = now
@@ -468,6 +475,8 @@ class FarSender:
         kind = "&light=1" + "&last=1" * last if small else "&late=1" * photo["sent"]
         began = time.monotonic()
         try:
+            if len(data) > MAX_BYTES:       # 断られると分かっている写真に、電波を使わない
+                raise Denied(413)
             self.call("PUT", f"/photo/{number}?at={number}&file={self.file_of(number)}&set={photo['set']}{kind}", data, "image/jpeg",
                       timeout=TIMEOUT if small else BIG_TIMEOUT)
         except Denied as err:
@@ -477,6 +486,11 @@ class FarSender:
             if small:
                 photo["sent"], photo["small"] = True, b""
                 last = photo["gone"]
+            elif photo["small"]:        # 大きすぎる写真は、縮めた写真で代える
+                with self.queue_lock:
+                    photo["data"], photo["gone"] = b"", True
+                self.wake.set()
+                return
         else:
             if self.first(photo):
                 self.sent += photo["set"] == self.set

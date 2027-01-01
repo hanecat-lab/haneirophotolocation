@@ -40,7 +40,7 @@ Nikon Z5II をブラウザから操作する、シンプルなリモコン。
  18. 「遠くへ送る」を押すと、撮った写真をネットの置き場へ送り、離れた場所の画面に出す（/view だけ）
      同じ場所に far_send.py と、置き場のアドレスを書いた far_view.txt があるときだけ使える
      「自分の確認用」のQRコードで開いた1画面は、次の撮影も自動でつながり、満員でも入れる。ほかの画面とは分けて数える
-     組に名前を付けると、見る人の画面と★一覧に出る。先に登録しておくと、その組になった時に自動で付く。選んだ人の数を見て、もうすぐ選べなくなると軽い画面に知らせることもできる
+     組に名前を付けると、見る人の画面と★一覧に出る。先に登録しておくと、その組になった時に自動で付く。選んだ人の数を見て、締め切りまでの時間を軽い画面に出すこともできる（時間が来たら選べなくなる）
  19. ★を付けた写真のファイル番号を「★一覧」に残す（/view だけ。起動し直しても残る。コピーできる）
      「遠くへ送る」の画面で付けた★は、人ごとに分けて並べ、最後に、2人以上が選んだ写真をまとめる
  20. カードの残り枚数を、電池残量の隣に出す（/view だけ。残り200枚・50枚・0枚で、文字でも知らせる）
@@ -1650,6 +1650,9 @@ PAGE = """<!DOCTYPE html>
   #farNext input { flex:1; min-width:0; }
   #farOld { margin-top:16px; padding-top:4px; border-top:1px solid #3a3a3c; }
   #far #farSets button { font-size:14px; }
+  #farWhen { margin-top:16px; }
+  #farWhen div { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin-top:6px; }
+  #far #farWhen button { min-height:44px; margin:0; padding:0; }
   #farSets button.on { background:#ffe11a; color:#201c00; }
   #farOnly.on { background:#ffe11a !important; color:#201c00; }
   #farKind button.on { background:#ffe11a; color:#201c00; }
@@ -1852,6 +1855,7 @@ PAGE = """<!DOCTYPE html>
 <div id="farOn"><div id="farKind"><button id="farLight">軽い画面（★だけ）</button><button id="farBest">軽い画面（ベストも）</button><button id="farGive">モニター用</button><button id="farMine">自分の確認用</button></div><p id="farHint"></p><svg viewBox="0 0 45 45" role="img" aria-label="見る画面のQRコード" shape-rendering="crispEdges"><path id="farCode" fill="#000"/></svg><p id="farText"></p>
 <button id="farCopy">アドレスをコピー</button>
 <div id="farSets" hidden><label for="farTitle1">今の組の名前（見る人の画面にも出ます）</label><input id="farTitle1" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks1"></p>
+<div id="farWhen" hidden><p>締め切りまでの時間</p><div></div></div>
 <div id="farOld"><label for="farTitle0">前の組の名前</label><input id="farTitle0" type="text" maxlength="20" autocomplete="off" enterkeyhint="done"><p id="farPicks0"></p>
 <button id="farSoonOld" aria-pressed="false">前の組はもうすぐ締め切ると知らせる</button><p>「軽い画面（ベストも）」に出ます。★だけの画面では、前の組を選べないので出ません。</p></div>
 <button id="farSoonAll" aria-pressed="false">全部もうすぐ締め切ると知らせる</button><p>「軽い画面」の両方に出ます。モニター用と確認用には出ません。</p></div>
@@ -3570,8 +3574,17 @@ function drawFar(info) {
   }
   press('farSoonOld', info.closing === 'old');
   press('farSoonAll', info.closing === 'all');
-  $('farSoonOld').textContent = info.closing === 'old' ? '前の組の締め切りを知らせています' : '前の組はもうすぐ締め切ると知らせる';
-  $('farSoonAll').textContent = info.closing === 'all' ? '締め切りを知らせています' : '全部もうすぐ締め切ると知らせる';
+  const timed = info.closeLeft !== undefined;       // 前の版の far_send.py には、締め切りの時刻がない
+  $('farWhen').hidden = !timed;
+  for (const button of closeButtons) {
+    const on = button.dataset.min === String(closeMin);
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-pressed', on);
+  }
+  const soon = (what, name) => info.closing !== what ? name + (timed ? 'を' + closeMin + '分後に締め切る' : 'はもうすぐ締め切ると知らせる')
+    : !timed ? '締め切りを知らせています' : info.closeLeft ? name + 'の締め切りまで ' + clock(info.closeLeft) + '（押すとやめる）' : name + 'は締め切りました（押すと、また選べる）';
+  $('farSoonOld').textContent = soon('old', '前の組');
+  $('farSoonAll').textContent = soon('all', '全部');
 }
 // これからの組の名前。始める前は「送り始める」の上、送っている間は「次の組へ」の上に出す
 const nextBoxes = Array.from({ length: 10 }, (_, i) => {
@@ -3600,6 +3613,15 @@ async function keepNames() {
   if (document.activeElement.blur) document.activeElement.blur();
   await Promise.all([$('farTitle1'), $('farTitle0'), ...nextBoxes].map(box => box.saving));
 }
+let closeMin = 5;
+const closeButtons = [1, 3, 5, 10].map(min => {
+  const button = document.createElement('button');
+  button.textContent = min + '分';
+  button.dataset.min = min;
+  button.onclick = () => { closeMin = min; if (farInfo) drawFar(farInfo); };
+  $('farWhen').lastElementChild.append(button);
+  return button;
+});
 function picksText(picks) {
   if (!picks || !picks.best && !picks.star) return '選んだ人はまだいません';
   const min = picks.ago == null ? null : Math.floor(picks.ago / 60);
@@ -3615,8 +3637,8 @@ for (const box of [$('farTitle1'), $('farTitle0'), ...nextBoxes]) {
   box.onblur = box.keep = keep;
   box.onkeydown = e => { e.stopPropagation(); if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); box.blur(); } };     // 漢字の変換を決めるEnterは除く
 }
-$('farSoonOld').onclick = () => askFar('soon&what=old');
-$('farSoonAll').onclick = () => askFar('soon&what=all');
+$('farSoonOld').onclick = () => askFar('soon&what=old&min=' + closeMin);
+$('farSoonAll').onclick = () => askFar('soon&what=all&min=' + closeMin);
 let turnTimer = 0;
 function resetTurn() {
   clearTimeout(turnTimer);
@@ -3878,7 +3900,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(b"", "text/plain", 200 if here else 403)
             return
         if url.path == "/api/far":
-            given = {key: query.get(key, [""])[0] for key in ("act", "set", "name", "what")}
+            given = {key: query.get(key, [""])[0] for key in ("act", "set", "name", "what", "min")}
             if far and given["act"] == "name" and given["set"].isdigit() and hasattr(far, "title"):
                 done = far.title(int(given["set"]), given["name"])
                 if done:
@@ -3890,7 +3912,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(json.dumps(far.info()).encode(), "application/json", 200 if done else 409)
                 return
             act = {"start": far.start, "end": far.finish, "new": far.renew, "turn": far.turn, "only": far.light_only,
-                   **({"soon": lambda: far.close_soon(given["what"]), "all": lambda: far.renew(True)} if hasattr(far, "title") else {})}.get(query.get("act", [""])[0]) if far else None
+                   **({"soon": lambda: far.close_soon(given["what"], *([int(given["min"])] if given["min"].isdigit() and hasattr(far, "close_at") else [])), "all": lambda: far.renew(True)} if hasattr(far, "title") else {})}.get(query.get("act", [""])[0]) if far else None
             if act:
                 if act() and given["act"] in ("start", "turn") and getattr(far, "coming", {}).get(far.set) and far.titles.get(far.set):
                     stars.title(far.began, far.set, far.titles[far.set])       # 先に登録した名前は、★一覧にも付ける
