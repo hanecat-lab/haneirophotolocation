@@ -11051,6 +11051,153 @@ const vlogDemuxAudioFromBlob=async (MP4Box,blob,mark=()=>{},range=null)=>{
   mark('音のデータ読み込み',{audioMb:Number((readBytes/1048576).toFixed(2)),samples:samples.length});
   return {...meta,samples};
 };
+// カメラの MOV に多い非圧縮の音（LPCM: sowt・twos・lpcm・in24 など）を、目次を自前で読んで取り出す。
+// mp4box はこの形式を音のトラックとして扱わない（vlogDemuxAudioFromBlob が no-audio-track を返す）ため。
+// 返す left/right は base 秒（元の時刻）からの音。range={from,to}（元の時刻・秒）を渡すと、その範囲にかかる部分だけを読む。
+// 音のトラック自体がなければ reason 'no-pcm-track'、形式が読めなければ 'unsupported-pcm' を返す。
+const vlogReadPcmAudio=async (blob,range=null)=>{
+  let moovPos=-1,moovSize=0;
+  for(let pos=0;pos+8<=blob.size;){
+    const head=new DataView(await blob.slice(pos,pos+16).arrayBuffer());
+    let size=head.getUint32(0);
+    const kind=String.fromCharCode(head.getUint8(4),head.getUint8(5),head.getUint8(6),head.getUint8(7));
+    if(size===1 && head.byteLength>=16) size=head.getUint32(8)*4294967296+head.getUint32(12);
+    else if(size===0) size=blob.size-pos;
+    if(size<8) break;
+    if(kind==='moov'){ moovPos=pos; moovSize=size; break; }
+    pos+=size;
+  }
+  if(moovPos<0) return {reason:'no-moov'};
+  if(moovSize>32*1024*1024) return {reason:'moov-too-large'};
+  const v=new DataView(await blob.slice(moovPos,moovPos+moovSize).arrayBuffer());
+  const name=at=>String.fromCharCode(v.getUint8(at),v.getUint8(at+1),v.getUint8(at+2),v.getUint8(at+3));
+  const children=box=>{
+    const out=[];
+    for(let at=box.body;at+8<=box.end;){
+      let size=v.getUint32(at),head=8;
+      if(size===1){ size=v.getUint32(at+8)*4294967296+v.getUint32(at+12); head=16; }
+      else if(size===0) size=box.end-at;
+      if(size<head || at+size>box.end) break;
+      out.push({kind:name(at+4),start:at,body:at+head,end:at+size});
+      at+=size;
+    }
+    return out;
+  };
+  const child=(box,kind)=>box && children(box).find(b=>b.kind===kind);
+  const root={body:8,end:v.byteLength};
+  let track=null;
+  for(const trak of children(root).filter(b=>b.kind==='trak')){
+    const mdia=child(trak,'mdia'),hdlr=child(mdia,'hdlr');
+    if(hdlr && name(hdlr.body+8)==='soun'){ track={trak,mdia}; break; }
+  }
+  if(!track) return {reason:'no-pcm-track'};
+  const {trak,mdia}=track;
+  const mdhd=child(mdia,'mdhd'),stbl=child(child(mdia,'minf'),'stbl'),stsd=child(stbl,'stsd');
+  if(!mdhd || !stbl || !stsd) return {reason:'unsupported-pcm',detail:'目次が足りない'};
+  const timescale=v.getUint32(mdhd.body+(v.getUint8(mdhd.body)===1?20:12));
+  // 音の記述（QuickTime の版0・1・2と、ISO の AudioSampleEntry）。
+  const e=stsd.body+8,entrySize=v.getUint32(e),format=name(e+4),version=v.getUint16(e+16);
+  let channels=v.getUint16(e+24),bits=v.getUint16(e+26),rate=v.getUint32(e+32)/65536,flags=null;
+  if(version===2){ rate=v.getFloat64(e+40); channels=v.getUint32(e+48); bits=v.getUint32(e+56); flags=v.getUint32(e+60); }
+  // 'enda'（1 なら little endian）。in24・in32・fl32・fl64 で使われる。
+  let enda=false;
+  for(let at=e+36;at+10<=Math.min(e+entrySize,v.byteLength);at++) if(name(at)==='enda'){ enda=v.getUint16(at+4)===1; break; }
+  let sample=null;
+  if(format==='sowt') sample={bits,little:true,float:false,signed:true};
+  else if(format==='twos') sample={bits,little:false,float:false,signed:true};
+  else if(format==='raw ') sample={bits:8,little:false,float:false,signed:false};
+  else if(format==='in24') sample={bits:24,little:enda,float:false,signed:true};
+  else if(format==='in32') sample={bits:32,little:enda,float:false,signed:true};
+  else if(format==='fl32') sample={bits:32,little:enda,float:true,signed:true};
+  else if(format==='fl64') sample={bits:64,little:enda,float:true,signed:true};
+  else if(format==='lpcm' && flags!==null) sample={bits,little:!(flags&2),float:!!(flags&1),signed:!!(flags&4)};
+  else if(format==='ipcm' || format==='fpcm'){
+    // MP4 の非圧縮の音（ISO/IEC 23003-5）: 'pcmC' の format_flags（1 なら little endian）と PCM_sample_size。
+    for(let at=e+36;at+14<=Math.min(e+entrySize,v.byteLength);at++) if(name(at)==='pcmC'){
+      sample={bits:v.getUint8(at+9),little:(v.getUint8(at+8)&1)===1,float:format==='fpcm',signed:true};
+      break;
+    }
+  }
+  if(!sample || ![8,16,24,32,64].includes(sample.bits) || (sample.float && sample.bits<32) || !(channels>0) || !(rate>0))
+    return {reason:'unsupported-pcm',detail:`${format}・版${version}・${bits}bit・${channels}ch`};
+  // 目次: チャンクの位置・チャンクごとのサンプル数・サンプルの大きさ・編集リストの開始位置。
+  const stsc=child(stbl,'stsc'),stsz=child(stbl,'stsz'),stco=child(stbl,'stco'),co64=child(stbl,'co64');
+  if(!stsc || !stsz || !(stco||co64)) return {reason:'unsupported-pcm',detail:'チャンクの目次がない'};
+  const chunkTable=stco||co64,chunkCount=v.getUint32(chunkTable.body+4);
+  const chunkOffset=i=>stco ? v.getUint32(stco.body+8+i*4) : v.getUint32(co64.body+8+i*8)*4294967296+v.getUint32(co64.body+12+i*8);
+  const runs=Array.from({length:v.getUint32(stsc.body+4)},(_,i)=>({first:v.getUint32(stsc.body+8+i*12),count:v.getUint32(stsc.body+12+i*12)}));
+  const fixedSize=v.getUint32(stsz.body+4),sampleCount=v.getUint32(stsz.body+8);
+  // 1サンプル=1コマのとき（大きさが 1 の古い書き方を除く）、記述のビット数とサンプルの大きさが食い違えば、サンプルの大きさを信じる。
+  if(fixedSize>1 && !sample.float && fixedSize%channels===0 && fixedSize<=channels*4 && fixedSize!==channels*sample.bits/8) sample.bits=fixedSize/channels*8;
+  if(![8,16,24,32].includes(sample.bits) && !sample.float) return {reason:'unsupported-pcm',detail:`${format}・サンプル ${fixedSize}byte・${channels}ch`};
+  const bytes=sample.bits/8,frameBytes=bytes*channels;
+  const sampleSize=i=>fixedSize || (i<sampleCount ? v.getUint32(stsz.body+12+i*4) : 0);
+  let mediaTime=0;
+  const elst=child(child(trak,'edts'),'elst');
+  if(elst){
+    const wide=v.getUint8(elst.body)===1,count=v.getUint32(elst.body+4),step=wide?20:12;
+    for(let i=0;i<count;i++){
+      const at=elst.body+8+i*step;
+      const t=wide ? Number(v.getBigInt64(at+8)) : v.getInt32(at+4);
+      if(t>=0){ mediaTime=t/timescale; break; }
+    }
+  }
+  // チャンクごとに、何コマ分の音か（古い QuickTime はサンプルの大きさを 1 と書き、1サンプル=1コマ）と、その時刻を出す。
+  const base=range ? Math.max(0,range.from) : 0;
+  const reads=[];
+  let frameCursor=0,sampleCursor=0,run=0;
+  for(let c=0;c<chunkCount;c++){
+    while(run+1<runs.length && runs[run+1].first<=c+1) run++;
+    const count=runs[run]?.count||0;
+    let chunkBytes=0;
+    if(fixedSize) chunkBytes=count*(fixedSize<frameBytes?frameBytes:fixedSize);
+    else for(let k=0;k<count;k++) chunkBytes+=sampleSize(sampleCursor+k);
+    sampleCursor+=count;
+    const frames=Math.floor(chunkBytes/frameBytes);
+    const t0=frameCursor/rate-mediaTime,t1=t0+frames/rate;
+    frameCursor+=frames;
+    if(!frames || (range && (t1<range.from || t0>range.to)) || t1<=base) continue;
+    reads.push({offset:chunkOffset(c),frames,t0});
+  }
+  if(!reads.length) return {reason:'no-samples-in-range'};
+  const last=reads[reads.length-1];
+  const length=Math.max(1,Math.ceil((last.t0+last.frames/rate-base)*rate));
+  if(length>rate*600) return {reason:'unsupported-pcm',detail:'長すぎる'};
+  const left=new Float32Array(length),right=new Float32Array(length);
+  const value=(view,at)=>{
+    if(sample.float) return sample.bits===32 ? view.getFloat32(at,sample.little) : view.getFloat64(at,sample.little);
+    if(sample.bits===8) return sample.signed ? view.getInt8(at)/128 : (view.getUint8(at)-128)/128;
+    if(sample.bits===16) return view.getInt16(at,sample.little)/32768;
+    if(sample.bits===24){
+      const a=view.getUint8(at),b=view.getUint8(at+1),c=view.getUint8(at+2);
+      let n=sample.little ? a|(b<<8)|(c<<16) : (a<<16)|(b<<8)|c;
+      if(n&0x800000) n-=0x1000000;
+      return n/8388608;
+    }
+    return view.getInt32(at,sample.little)/2147483648;
+  };
+  // 並んでいるチャンクは 4MB までまとめて読む。
+  for(let i=0;i<reads.length;){
+    const start=reads[i].offset;
+    let end=start+reads[i].frames*frameBytes,j=i+1;
+    while(j<reads.length && reads[j].offset===end && end-start<4*1024*1024){ end+=reads[j].frames*frameBytes; j++; }
+    const view=new DataView(await blob.slice(start,end).arrayBuffer());
+    for(let k=i;k<j;k++){
+      const part=reads[k],from=part.offset-start,at0=Math.round((part.t0-base)*rate);
+      for(let f=0;f<part.frames;f++){
+        const index=at0+f;
+        if(index<0 || index>=length) continue;
+        const at=from+f*frameBytes;
+        if(at+frameBytes>view.byteLength) break;
+        const l=value(view,at);
+        left[index]=l;
+        right[index]=channels>1 ? value(view,at+bytes) : l;
+      }
+    }
+    i=j;
+  }
+  return {codec:format,sampleRate:rate,channels,base,left,right,seconds:length/rate};
+};
 // 動画ファイル（.mov/.mp4）から音のトラックのサンプルと設定を取り出す。音のトラックがない・読めないときは reason を返す。
 const vlogDemuxAudio=(MP4Box,arrayBuffer)=>new Promise(resolve=>{
   let settled=false;
@@ -18364,7 +18511,16 @@ function App(){
               const mark=(stage,detail={})=>vlogMarkExportRun(stage,{clip:label,mb,from,...detail});
               mark('音の読み込み');
               const demuxed=await vlogDemuxAudioFromBlob(MP4Box,blob,mark,range).catch(error=>({reason:'demux-error',detail:String(error?.message||error).slice(0,80)}));
-              if(demuxed.reason==='no-audio-track') return demuxed;
+              if(demuxed.reason==='no-audio-track'){
+                // mp4box が音として扱わない非圧縮の音（カメラの MOV に多い LPCM）を自前で読む。
+                mark('非圧縮の音の読み込み');
+                const pcm=await vlogReadPcmAudio(blob,range).catch(error=>({reason:'pcm-error',detail:String(error?.message||error).slice(0,80)}));
+                if(pcm.reason==='no-pcm-track') return demuxed;
+                if(pcm.reason) return {...pcm,demux:demuxed.reason,detail:pcm.detail||demuxed.detail};
+                const buffer=helperCtx.createBuffer(2,pcm.left.length,pcm.sampleRate);
+                buffer.copyToChannel(pcm.left,0);buffer.copyToChannel(pcm.right,1);
+                return {buffer,base:pcm.base,method:'pcm',codec:pcm.codec,sampleRate:pcm.sampleRate,channels:pcm.channels,seconds:Number(pcm.seconds.toFixed(2))};
+              }
               let first=demuxed;
               if(!demuxed.reason){
                 mark('音のデコード');
@@ -18871,7 +19027,8 @@ function App(){
           splitSource:splitKeep.video.length && splitKeep.videoMeta ? splitKeep : null});
         if(splitKeep.video.length && splitKeep.videoMeta && preCutFrames.size) setExportCuts([...preCutFrames].sort((a,b)=>a-b).map(i=>i/exportFps));
         const reasonLabel={'unsupported-codec':'この形式は未対応','decoder-error':'デコードに失敗','fetch-error':'読み込みに失敗',
-          'decodeAudioData-error':'読み込みに失敗','demux-error':'ファイルを解析できない','not-mp4':'形式を判別できない'};
+          'decodeAudioData-error':'読み込みに失敗','demux-error':'ファイルを解析できない','not-mp4':'形式を判別できない',
+          'unsupported-pcm':'この非圧縮の音の形式は未対応','pcm-error':'非圧縮の音の読み込みに失敗'};
         const failures=audioReport.decodeFailures.length
           ? `次の素材の音を入れられませんでした: ${audioReport.decodeFailures.map(item=>`${item.clip}（${reasonLabel[item.reason]||item.reason}）`).join('、')}。` : '';
         const nearSilent=mixed && ((audioReport.mixLevel?.peak??0)<0.001 || (audioReport.outputDecoded && !(audioReport.outputDecoded.peak>=0.001)))
