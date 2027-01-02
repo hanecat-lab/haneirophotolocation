@@ -131,6 +131,7 @@ ANGLE_AT = 52
 # 同じく、前後の傾き。0〜360度で、レンズを上に向けると増える。縦に構えている間は -1 が届く
 TILT_AT = 56
 THIRD_AT = 60       # 縦に構えたときの前後の傾き。シャッターボタンが上なら0、下なら180が水平で、横に構えている間は届かない
+AUTO_AREAS = 197, 207       # 写真の記録にある、カメラがピントの場所を選ぶAFエリア（オートエリア、3D-トラッキング）
 # 同じく、ピントの情報の場所。12番目から2バイトずつ、全体の幅・高さ、見えている範囲の幅・高さ・中心、枠の幅・高さ・位置
 VIEW_AT, FOCUSED_AT = 12, 48        # 48番目は、ピントが合うと2
 AF_DRIVE, MOVE_FRAME, MOVE_LENS = 0x90C1, 0x9205, 0x9204
@@ -226,7 +227,7 @@ class Shared:
         self.card_told = None   # 残りわずかだと最後に知らせた枚数。まだなら None
         self.spot = None        # 今のピント枠の (横, 縦, 全体の幅, 全体の高さ)。映像を止めている間は None
         self.shot_spots = {}    # まだ受け取っていない写真の番号 → 撮ったときの spot
-        self.spots = {}         # 写真の番号 → 撮ったときの spot と、写真の回し方（EXIFの値）
+        self.spots = {}         # 写真の番号 → ピントの場所 (横, 縦, 全体の幅, 全体の高さ)、写真の回し方（EXIFの値）、AFエリアの種類（写真の記録がなく映像の枠で代えたら 0）
         self.facts = {}         # 写真の番号 → 撮ったときの [露光の秒数, 絞り, ISO感度]。分からない値は None
 
     def set(self, **values):
@@ -957,8 +958,43 @@ def photo_facts(read) -> tuple:
         return None, None, None
 
 
+def photo_focus(read):
+    """カメラが写真に書き込んだ (横, 縦, 全体の幅, 全体の高さ, AFエリアの種類)。read は photo_facts と同じ。
+
+    自動で選ぶ種類なのにカメラが場所を残していなければ ()。この記録そのものがなければ None。
+    """
+    try:
+        def table(base, at, order):
+            count = struct.unpack(order + "H", read(base + at, 2))[0]
+            rows = read(base + at + 2, 12 * count)
+            return {tag: (size, place) for tag, _, size, place in
+                    (struct.unpack_from(order + "HHII", rows, 12 * i) for i in range(count))}
+
+        def start(base):
+            head = read(base, 8)
+            order = {b"II": "<", b"MM": ">"}[head[:2]]
+            return order, table(base, struct.unpack(order + "I", head[4:])[0], order)
+
+        order, found = start(0)
+        note = table(0, found[0x8769][1], order)[0x927C][1]
+        if read(note, 6) != b"Nikon\0":
+            return None
+        order, found = start(note + 10)         # メーカー独自の記録は、ここを先頭として数える
+        size, place = found[0xB7]
+        data = read(note + 10 + place, min(size, 0x4B))
+        if data[:2] != b"04":
+            return None
+        mode = data[5]
+        wide, high, x, y = struct.unpack_from(order + "4H", data, 0x3E)
+        if data[7] == 1 and 0 < x < wide and 0 < y < high:
+            return x, y, wide, high, mode
+        return () if mode in AUTO_AREAS else None
+    except (struct.error, KeyError, IndexError, Refused):
+        return None
+
+
 def read_photo(camera: RemoteCamera, handle: int) -> tuple:
-    """(写真のJPEG, 撮ったときの設定) を返す。"""
+    """(写真のJPEG, 撮ったときの設定, ピントの場所) を返す。"""
     code, data = camera.call(OBJECT_SIZE, handle)
     if code != OK or len(data) < 4:
         raise Refused(f"命令 {OBJECT_SIZE:04X}: {code_text(code)}、{len(data)}バイト")
@@ -971,11 +1007,15 @@ def read_photo(camera: RemoteCamera, handle: int) -> tuple:
     if head[:3] == b"\xff\xd8\xff":
         data = read(0, size)
         start = data.find(b"Exif\0\0", 0, 4096) + 6
-        return data, photo_facts(lambda at, length: data[start + at:start + at + length] if start >= 6 else b"")
+
+        def inside(at, length):
+            return data[start + at:start + at + length] if start >= 6 else b""
+
+        return data, photo_facts(inside), photo_focus(inside)
     if head[:4] in (b"II*\0", b"MM\0*"):
         place, length = raw_preview_place(read)
         if length:
-            return with_turn(read(place, length), raw_turn(read)), photo_facts(read)
+            return with_turn(read(place, length), raw_turn(read)), photo_facts(read), photo_focus(read)
     raise Refused(f"表示できない種類のファイル（先頭 {head.hex(' ')}）")
 
 
@@ -1026,12 +1066,16 @@ def fetch_photo(camera: RemoteCamera, handle: int, number: int):
     shared.set(message="写真を受け取り中")
     began = time.monotonic()
     try:
-        data, facts = read_photo(camera, handle)
+        data, facts, focus = read_photo(camera, handle)
         if any(facts):
             shared.facts[number] = facts
         spot = shared.shot_spots.pop(number, None)
+        if focus is not None:       # 写真の記録を優先する。映像の枠は、カメラが場所を選ぶ種類では実際のピントと違う
+            spot = focus
+        elif spot:
+            spot = (*spot, 0)
         if spot:
-            shared.spots[number] = (*spot, photo_turn(data))
+            shared.spots[number] = (*spot[:4], photo_turn(data), spot[4])
         name = photo_name(handle)
         if name:
             shared.names[number] = name
@@ -2397,9 +2441,9 @@ $('blowBtn').onclick = () => {
 
 // ===== 瞳チェック =====
 // 開いた写真から目を探して拡大する。見つからなければ、ピント枠の所を拡大する。写真はこの端末の外へ送らない
-// 境目は、実機で撮った8枚（eye_check.py、2027-01-01）の値から決めた
+// 目の開きの境目は実機で撮った8枚（eye_check.py、2027-01-01）、ぼけの境目は見本の写真と、合っているのに甘いと出た実機の画面（2027-01-02）から決めた
 const EYE_BASE = 2048;              // ぼけの幅は、写真の長い辺をこの画素数にそろえて比べる
-const EYE_SOFT = 3.4, EYE_SOFT_WIDE = .08, EYE_SMALL = 18;      // これより広ければ甘い（画素）。大きな目では目の幅に対する割合。小さすぎる目は判定しない
+const EYE_SOFT = 1.8, EYE_SOFT_WIDE = .03, EYE_SMALL = 18;      // これより広ければ甘い（画素）。大きな目では目の幅に対する割合。小さすぎる目は判定しない
 const EYE_OPEN = .155, EYE_BLINK = .3;      // 目の縦横の比と、部品が出す「まばたき」の値。見えている目がそろって閉じ側なら、閉じている
 const EYE_TURN = 36, EYE_SIDE = .5;        // 顔がこの角度（部品の読み）より横を向くか、片方の目の幅がもう片方のこの割合より狭ければ、奥の目は隠れている。正面の顔を立体的に回した画像で決めた
 const eyeFound = new Map();         // 写真の番号 → { eyes, soft, closed }
@@ -2440,7 +2484,21 @@ function eyeTiles(W, H, part) {     // part: 長い辺に対する、1ますの�
   };
   return at(H).flatMap(y => at(W).map(x => [x, y, size, size]));
 }
-// 輪郭の明暗が、何画素かけて変わるか（小さいほどはっきり）
+// 目のまわりのぼけの大きさ（画素）。弱く・強くならした2枚で、急な輪郭がどれだけ緩むかから出す。もともとぼけた輪郭ほど、緩み方が小さい
+function eyeSmooth(from, n, s) {
+  const reach = Math.ceil(s * 4), rate = Array.from({ length: reach * 2 + 1 }, (_, i) => Math.exp(-((i - reach) ** 2) / (2 * s * s))), sum = rate.reduce((a, b) => a + b);
+  const edge = i => i < 0 ? -i : i >= n ? 2 * n - 2 - i : i;
+  const pass = (list, step, line) => {
+    const to = new Float32Array(n * n);
+    for (let v = 0; v < n; v++) for (let u = 0; u < n; u++) {
+      let all = 0;
+      for (let i = -reach; i <= reach; i++) all += rate[i + reach] * list[v * line + edge(u + i) * step];
+      to[v * line + u * step] = all / sum;
+    }
+    return to;
+  };
+  return pass(pass(from, 1, n), n, 1);
+}
 function eyeBlur({ x, y, wide }) {
   const long = Math.max(photo.naturalWidth, photo.naturalHeight), side = wide * 1.4;
   const n = Math.max(16, Math.min(480, Math.round(side * Math.min(1, EYE_BASE / long))));
@@ -2448,17 +2506,13 @@ function eyeBlur({ x, y, wide }) {
   const pen = eyeWork.getContext('2d');
   pen.imageSmoothingQuality = 'high';
   pen.drawImage(photo, x - side / 2, y - side / 2, side, side, 0, 0, n, n);
-  const data = pen.getImageData(0, 0, n, n).data, gray = new Float32Array(n * n), steep = [], tone = [];
+  const data = pen.getImageData(0, 0, n, n).data, gray = new Float32Array(n * n), steep = [];
   for (let i = 0; i < gray.length; i++) gray[i] = .3 * data[i * 4] + .59 * data[i * 4 + 1] + .11 * data[i * 4 + 2];
-  for (let v = 1; v < n - 1; v++) for (let u = 1; u < n - 1; u++) {
-    const i = v * n + u, g = (a, b) => (gray[i + a - b] + 2 * gray[i + a] + gray[i + a + b] - gray[i - a - b] - 2 * gray[i - a] - gray[i - a + b]) / 8;
-    steep.push(Math.hypot(g(1, n), g(n, 1)));
-    tone.push(gray[i]);
-  }
-  steep.sort((a, b) => a - b);
-  tone.sort((a, b) => a - b);
-  const at = (list, k) => list[Math.floor((list.length - 1) * k)];
-  return (at(tone, .98) - at(tone, .02)) / Math.max(.5, at(steep, .99)) * side / n * EYE_BASE / long;
+  const weak = eyeSmooth(gray, n, 1), strong = eyeSmooth(gray, n, 2), slope = (list, i) => Math.hypot(list[i + 1] - list[i - 1], list[i + n] - list[i - n]);
+  for (let v = 3; v < n - 3; v++) for (let u = 3; u < n - 3; u++) steep.push([slope(weak, v * n + u), slope(strong, v * n + u)]);
+  steep.sort((a, b) => b[0] - a[0]);
+  const rates = steep.slice(0, Math.ceil(steep.length * .03)).map(([a, b]) => a / Math.max(b, .001)).sort((a, b) => a - b), rate = rates[rates.length >> 1];
+  return Math.min(20, rate > 1.001 ? Math.sqrt(Math.max(0, (4 - rate * rate) / (rate * rate - 1))) : 20) * side / n * EYE_BASE / long;
 }
 const eyeFar = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 function readFace(kit, one) {       // 顔のまわりを切り出し、両目の場所・開き・ぼけを読む。目が分からなければ null
@@ -2476,7 +2530,8 @@ function readFace(kit, one) {       // 顔のまわりを切り出し、両目�
   const [far, near] = turn > 0 ? both : [both[1], both[0]];
   const eyes = Math.abs(turn) > EYE_TURN || far.wide < near.wide * EYE_SIDE ? [near] : both.sort((a, b) => a.x - b.x);      // 部品は、隠れた目の場所も必ず返す
   const wide = Math.max(...eyes.map(eye => eye.wide)) * EYE_BASE / Math.max(W, H), blur = Math.min(...eyes.map(eyeBlur));     // 片目に合っていれば、合っているとみなす
-  return { ...one, eyes, blur, soft: wide >= EYE_SMALL && blur > Math.max(EYE_SOFT, wide * EYE_SOFT_WIDE), closed: eyes.every(eye => eye.shut) };
+  const limit = Math.max(EYE_SOFT, wide * EYE_SOFT_WIDE);
+  return { ...one, eyes, blur, limit, soft: wide >= EYE_SMALL && blur > limit, closed: eyes.every(eye => eye.shut) };
 }
 // 複数の人がいたら、ピント枠のある人、枠が分からなければ目が一番はっきりした人を選ぶ
 async function findEyes(kit, id, spot) {
@@ -3324,7 +3379,14 @@ function drawProbe() {
   $('probe').textContent = `版 ${page}${server === page ? '' : ' ≠ 本体 ' + server}  ${HOLDS[hold]}${spin ? '（全体を回転' + (flip ? '・上下' : '') + '）' : ''}`
     + `  画面 ${innerWidth}x${innerHeight}  動きを減らす ${calm.matches ? 'オン' : 'オフ'}\nカメラの値 ${cameraHeld}  傾き ${cameraAngle === null ? 'なし' : cameraAngle + '度'}  前後 ${cameraTilt === null ? 'なし' : cameraTilt + '度'}  3つ目 ${cameraThird || 'なし'}`
     + `  枠 ${Math.round(turned)}度（目標 ${Math.round(goalTurn())}度）${saving() ? '  映像を節約中' : ''}`
-    + `\nこの端末の傾き  許可 ${motionState}  安全な接続 ${isSecureContext ? 'はい' : 'いいえ'}  届いた数 ${motionCount}${motionText}  画面の角度 ${screen.orientation ? screen.orientation.angle : window.orientation}`;
+    + `\nこの端末の傾き  許可 ${motionState}  安全な接続 ${isSecureContext ? 'はい' : 'いいえ'}  届いた数 ${motionCount}${motionText}  画面の角度 ${screen.orientation ? screen.orientation.angle : window.orientation}`
+    + probeFocus();
+}
+function probeFocus() {         // 開いている写真の、ピントの場所と目のぼけ
+  const spot = photoOpen && state && state.spots[shownId], found = photoOpen && eyeFound.get(shownId);
+  if (!photoOpen) return '';
+  return `\nこの写真のピント  ${!spot ? '場所の記録なし' : (spot[5] ? '写真の記録（種類 ' + spot[5] + '）' : '映像の枠') + ' ' + spot.slice(0, 4).join(',')}`
+    + `  目のぼけ ${found && found.eyes.length ? found.blur.toFixed(1) + '（境目 ' + found.limit.toFixed(1) + '）' : 'なし'}`;
 }
 function changeSpin(whole) {
   spin = whole;
