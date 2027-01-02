@@ -8152,7 +8152,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2027-01-02-e';
+const REEL_STUDIO_BUILD='2027-01-02-f';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -12324,6 +12324,8 @@ function App(){
   const previewVideoBirthRef = useRef(new WeakMap());
   // 観測用（ぷよリールの ?diag=1）: プレビューの位置合わせ（シーク）ごとの、頼んだときの状態と終わるまでの時間。
   const reelSeekLogRef = useRef([]);
+  // 観測用（ぷよリールの ?diag=1）: 再生開始の処理（handlePlay）の段階ごとの時刻（新しい3回）。
+  const reelPlayStartRef = useRef([]);
   const reelVideoInfoRef = useRef(new Map());
   const previewTapRef = useRef({at:null,run:0});
   // 診断用: 再生中になってから再生位置が実際に進み出すまでを要素ごとに測る。
@@ -17773,6 +17775,7 @@ function App(){
   const handlePlay = useCallback((e)=>{
     if(e){ try{ e.preventDefault(); e.stopPropagation(); }catch{} }
     if(analysisBusyRef.current) return;
+    const playT0=performance.now();
     // スクロールバグ対策: デフォルト動作と伝播を停止
     if(e){
       try{ e.preventDefault(); e.stopPropagation(); }catch{}
@@ -17793,6 +17796,11 @@ function App(){
     
     if(playingRef.current) return;
     if(PREVIEW_AUDIO_LAB && !PREVIEW_VIDEO_AUDIBLE){ runPreviewAudioLab(); return; }
+    // 観測用: 再生開始の段階ごとの、タップからの時間（ms）。
+    const playDiag={wall:Date.now(),marks:[],audioWait:null,startDelay:null};
+    {const log=reelPlayStartRef.current;log.unshift(playDiag);if(log.length>3) log.pop();}
+    const playMark=name=>playDiag.marks.push([name,Math.round(performance.now()-playT0)]);
+    playMark('シャッター');
     clearTimeout(previewStartTimerRef.current);
     previewTapRef.current={at:performance.now(),run:previewTapRef.current.run+1};
     const previewSession=++previewSessionRef.current;
@@ -17811,6 +17819,7 @@ function App(){
     });
     previewPlaybackRef.current={activeId:null,preparedId:null,incomingId:null,bgmDriftSince:0,lastRenderAt:0,
       heldTime:null,resumeSyncTargets:new Map(),splitResumePending:new Set()};
+    playMark('エラーの動画の作り直し');
     // AudioContext初期化（クロスフェード用）
     let ctx=previewAudioContextRef.current;
     try{
@@ -17838,6 +17847,7 @@ function App(){
         checkPreviewAudioClock('play');
       }
     }catch(e){ console.warn('AudioContext init failed', e); }
+    playMark('音の準備');
     // Configure every source before the tap-start play request, including
     // native-output fallback when AudioContext creation is unavailable.
     vlogMediaClips(clipsRef.current).forEach(clip=>{
@@ -17850,6 +17860,7 @@ function App(){
       }
     });
 
+    playMark('動画の設定');
     playingRef.current=true;
     setIsPlaying(true);
     tick._last=performance.now();
@@ -17858,6 +17869,7 @@ function App(){
       lastProgressAt:tick._last,stallReported:false,waitReason:''});
     resetPreviewHitchStats();
     recordPreviewDiagnostic('play',{state:previewDiagnosticSnapshot('再生開始')});
+    playMark('再生中の印と記録');
     // 解析後の再生停止バグ修正: 再生前に全videoのreadyStateを確認して必要なら少し待つ
     let needsWait=false;
     vlogMediaClips(clipsRef.current).forEach(clip=>{
@@ -17877,6 +17889,7 @@ function App(){
         }
       }
     });
+    playMark('位置合わせ');
     // タップ操作の中で先に再生を要求する。タイマー内だけの play() は iOS で拒否されうる。
     const activeAtStart=clipsRef.current.find(clip=>clip.type==='video' &&
       timeRef.current>=clip.timelineStart && timeRef.current<clip.timelineStart+clip.duration);
@@ -17895,11 +17908,13 @@ function App(){
       }catch{}
       requestPreviewPlay(firstVideo,activeAtStart,'tap-start');
     }
+    playMark('動画の再生を頼む');
     previewDiagnosticRef.current.start={at:performance.now(),last:-Infinity,trace:[],events:[]};
     // 最初の音をタップ中にそのまま鳴らし始め、動き出すまで映像の開始を待つ。
     const begun=PREVIEW_VIDEO_AUDIBLE ? null :
       beginPreviewAudio(clipsRef.current,timeRef.current,playbackRateRef.current,performance.now(),null);
     if(!PREVIEW_VIDEO_AUDIBLE) unlockPreviewAudio(begun);
+    playMark('音を先に鳴らす');
     // BGM の音量を GainNode でかけるため、タップ中に AudioContext を動かしておく（iOS）。
     if(bgmTrack!=='none') resumeBgmAudioContext();
     const bgmOn=!!bgmAudioRef.current && bgmTrack!=='none';
@@ -17920,8 +17935,13 @@ function App(){
       try{ firstVideo?.pause(); }catch{}
       if(bgmOn) try{ bgmAudioRef.current.pause(); }catch{}
     }
+    playMark('BGM');
     // 少し待ってからtick開始（seek完了待ち）
     const startDelay = needsWait ? 120 : 30;
+    playDiag.startDelay=begun?null:startDelay;
+    // タップの処理が終わった後の最初の処理と最初のコマ（React の描き直しなど、処理の外の時間を見る）。
+    setTimeout(()=>playMark('次の処理'),0);
+    requestAnimationFrame(()=>playMark('最初のコマ'));
     const startPlayback=()=>{
       previewStartTimerRef.current=0;
       if(playingRef.current && previewSessionRef.current===previewSession){
@@ -17941,6 +17961,8 @@ function App(){
         }
         if(begun && bgmOn) requestPreviewPlay(bgmAudioRef.current,null,'bgm-start');
         if(begun){ tick._last=performance.now(); previewDiagnosticRef.current.lastProgressAt=tick._last; }
+        playMark('映像を動かし始める');
+        requestAnimationFrame(()=>playMark('動かし始めた後の最初のコマ'));
         rafTickRef.current=requestAnimationFrame(tick);
       }
     };
@@ -17952,6 +17974,7 @@ function App(){
       const waited=performance.now()-beginAt,moved=begun.audio.currentTime-begun.beginFrom>=PREVIEW_AUDIO_PASS_MEDIA+0.02;
       if(moved || waited>=2500){
         recordPreviewDiagnostic('audio-begin-ready',{clip:begun.name,slot:begun.index,ms:Math.round(waited),timedOut:!moved});
+        playDiag.audioWait={ms:Math.round(waited),timedOut:!moved};
         startPlayback();
       }else previewStartTimerRef.current=setTimeout(waitForAudio,30);
     };
@@ -23041,6 +23064,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   // Keep only small, successful results. Replacing a media element releases
   // all its entries, and changes to trims, speed or marks have distinct keys.
   const analysisCacheRef=useRef(new WeakMap());
+  // 観測用（ぷよリールの ?diag=1）: 見どころ探し1回ごとの時間と内訳（新しい8回）。
+  const good3DiagRef=useRef([]);
   // count: 返す候補の数（既定2）。spread（ぷよリールの「テンポよく」）のときは、候補どうしが重ならないように windowSec 以上離す。
   const analyzeGood3SecClip = useCallback(async (video, clip, onProgress, windowSec=3, count=2, spread=false)=>{
     const sourceStart=clip.trimStart||0;
@@ -23055,8 +23080,14 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     const key=JSON.stringify([video.src,video.currentSrc,sourceStart,span,cutRate,windowSec,
       (clip._finderMarks||[]).map(mark=>mark.sourceTime),count,spread]);
     const apart=spread ? windowSec : 0;
+    const diag={wall:Date.now(),name:String(clip._cutSegment?.rootName||clip.name||''),span,windowSec,count,apart:!!apart,
+      rs:video.readyState,cached:false,ms:0,coarseMs:0,refineMs:0,reads:0,tries:0,fails:0,
+      load:0,seek:0,seekMax:0,frame:0,draw:0,frameCallback:null,status:null};
+    const diagAt=performance.now();
+    {const log=good3DiagRef.current;log.unshift(diag);if(log.length>8) log.pop();}
     if(results.has(key)){
       const saved=results.get(key);
+      diag.cached=true;diag.status=saved.status;
       return {...saved,candidates:saved.candidates.map(c=>({...c}))};
     }
     const canvas=document.createElement('canvas');
@@ -23096,6 +23127,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       onProgress(stats);
       let result=null;
       for(let attempt=0;attempt<2 && !result;attempt++){
+        diag.tries++;
+        let mark=performance.now();
+        // 観測用: 前回の印からの時間を field に足す。
+        const lap=field=>{const now=performance.now(),ms=now-mark;mark=now;diag[field]+=ms;return ms;};
         try{
           if(video.error) throw new Error('動画の読み込みエラー');
           if(video.readyState<2){
@@ -23106,17 +23141,19 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             }
             // paused のままでは iOS の画面外 video がデコードを始めない端末がある。
             try{ video.play()?.catch?.(()=>{}); }catch{}
-            await loaded;
+            try{ await loaded; }finally{ lap('load'); }
           }
           const target=sourceStart+t*cutRate;
           if(Math.abs(video.currentTime-target)>0.025 || video.seeking){
             const seeked=waitFor('seeked',1800);
+            mark=performance.now();
             video.currentTime=target;
             try{ video.play()?.catch?.(()=>{}); }catch{}
-            await seeked;
+            try{ await seeked; }finally{ diag.seekMax=Math.max(diag.seekMax,lap('seek')); }
           }
           if(video.readyState<2 || !video.videoWidth || !video.videoHeight || video.seeking) throw new Error('映像フレームが未準備です');
           let verified=false;
+          mark=performance.now();
           if(frameCallbackWorks){
             try{ await new Promise((resolve,reject)=>{
               let finished=false,frameId=null;
@@ -23154,6 +23191,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
             if(video.readyState<2 || Math.abs(video.currentTime-target)>0.18) throw new Error('映像フレームが未準備です');
           }
+          lap('frame');
           ctx.clearRect(0,0,32,32);
           ctx.drawImage(video,0,0,32,32);
           const pixels=ctx.getImageData(0,0,32,32).data;
@@ -23169,7 +23207,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           const avg=sum/1024;
           result={t,avg,contrast:Math.sqrt(Math.max(0,sumSq/1024-avg*avg)),detail:detail/1900,
             clipped:clipped/1024,luma,verified};
+          lap('draw');
         }catch(error){
+          lap('frame');
           lastFailure=video.error ? `動画の読み込みエラー (${video.error.code})` :
             error?.message==='frame-callback-timeout' ? 'フレームの表示待ちが時間切れになりました' :
             error?.message || '映像の読み取りに失敗しました';
@@ -23177,13 +23217,15 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         }finally{ try{ video.pause(); }catch{} }
       }
       cache.set(key,result);
+      diag.reads++;
       if(result){ stats.valid++; consecutiveFailures=0; if(result.verified) stats.verified++; }
-      else consecutiveFailures++;
+      else{ consecutiveFailures++; diag.fails++; }
       onProgress(stats);
       return result;
     };
     try{
       const coarseStep=Math.max(0.5,span/80);
+      diag.coarseStep=coarseStep;
       const coarseTimes=[];
       for(let t=0;t<span;t+=coarseStep) coarseTimes.push(t);
       const coarse=[];
@@ -23193,6 +23235,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         // 同じ素材の全時刻でタイムアウトを繰り返さない。次の素材は続けて調べる。
         if(consecutiveFailures>=3) return {...stats,status:'error',reason:`映像フレームを取得できません: ${lastFailure}`,candidates:[]};
       }
+      diag.coarseMs=performance.now()-diagAt;
       if(coarse.length<Math.max(4,Math.ceil(coarseTimes.length*0.5))){
         return {...stats,status:'error',reason:'読み取れた映像が足りません。素材を再生できるか確認してください',candidates:[]};
       }
@@ -23268,6 +23311,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           if(consecutiveFailures>=3) return {...stats,status:'error',reason:`映像フレームを取得できません: ${lastFailure}`,candidates:[]};
         }
       }
+      diag.refineMs=performance.now()-diagAt-diag.coarseMs;
       refinedStarts.push(...seeds,...markStarts);
       const all=[...cache.values()].filter(Boolean);
       const ranked=rank(all,refinedStarts,8);
@@ -23287,6 +23331,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       }
       return result;
     }finally{
+      diag.ms=performance.now()-diagAt;diag.frameCallback=frameCallbackWorks;diag.valid=stats.valid;diag.verified=stats.verified;
       try{ video.pause(); video.muted=previousMuted; }catch{}
     }
   },[]);
@@ -26919,6 +26964,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           next:c._transitionToNext?{type:c._transitionToNext.type,duration:c._transitionToNext.duration||0}:null}))
       }),
       diagVideos:clear=>{ if(clear) reelVideoTraceRef.current=[]; return reelVideoTraceRef.current.map(trace=>({...trace})); },
+      // 見どころ探し1回ごとの時間と内訳（新しい順）。計測のリセットでは消さない（作り直しのときに走るため）。
+      diagAnalyze:()=>good3DiagRef.current.map(entry=>({...entry})),
+      // 再生開始の段階ごとの時刻（新しい順・3回）。
+      diagPlayStart:()=>reelPlayStartRef.current.map(entry=>({...entry,marks:entry.marks.map(m=>[...m])})),
       diagSeeks:clear=>{
         if(clear) reelSeekLogRef.current=[];
         const now=performance.now();
