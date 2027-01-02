@@ -8152,7 +8152,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2026-12-21-a';
+const REEL_STUDIO_BUILD='2027-01-02-a';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -16462,6 +16462,14 @@ function App(){
       return true;
     }catch{return false;}
   };
+  // iPhone では、止めたままの動画の位置合わせ（シーク）が、再生を頼むまで終わらないことがある（調査記録 P3）。
+  // 止まったまま位置合わせが 150ms 続いたら true を返す。呼んだ側は再生を頼んで読み込みを進める（再生で押す）。
+  const previewSeekStuck=(video,now)=>{
+    const since=previewPlaybackRef.current.seekSince ||= new WeakMap();
+    if(!video?.seeking || !video.paused){ if(video) since.delete(video); return false; }
+    if(!since.has(video)){ since.set(video,now); return false; }
+    return now-since.get(video)>=150;
+  };
   const trackPreviewProgress=(now,t,active,waitReason)=>{
     const diag=previewDiagnosticRef.current;
     diag.waitReason=waitReason||'';
@@ -16835,8 +16843,11 @@ function App(){
         // 終了済み動画への play() は冒頭から再開し得るため、次の素材へ進む。
         t=active.timelineStart+active.duration;
       }else if(activeVideo.readyState<2 || activeVideo.seeking){
-        if(activeVideo.paused && activeVideo.readyState>=1 && !activeVideo.seeking)
-          requestPreviewPlay(activeVideo,active,'active-tick');
+        const activeStuck=previewSeekStuck(activeVideo,now);
+        if(activeVideo.paused && activeVideo.readyState>=1 && (!activeVideo.seeking || activeStuck)){
+          requestPreviewPlay(activeVideo,active,activeStuck?'active-seek-push':'active-tick');
+          if(activeStuck && state.diagVideo?.id===active.id) state.diagVideo.push??=Math.round(now-state.diagVideo.at);
+        }
         waiting=true;waitReasons.push(activeVideo.seeking?'active-seeking':'active-not-ready');
       }
       else if(state.heldTime===null || state.heldTime===undefined){
@@ -16916,7 +16927,7 @@ function App(){
       if(trace?.id!==active.id){
         const prep=state.diagPrep?.id===active.id ? state.diagPrep : null;
         trace=state.diagVideo={id:active.id,index,at:now,entry:vlogDiagVideoState(video),
-          prep:prep && {before:Math.round(now-prep.at),gap:prep.gap,start:prep.start,doneMs:prep.doneMs??null}};
+          prep:prep && {before:Math.round(now-prep.at),gap:prep.gap,start:prep.start,doneMs:prep.doneMs??null,pushMs:prep.pushMs??null}};
         const traces=reelVideoTraceRef.current;
         traces.push(trace);if(traces.length>8) traces.shift();
       }
@@ -17096,9 +17107,12 @@ function App(){
     if(cutNext && cutNextVideo && state.cutPreparedId===cutNext.id && t<cutNext.timelineStart &&
        (state.heldTime===null || state.heldTime===undefined)){
       const warm=state.cutPrewarm;
+      // 位置合わせが終わらないまま止まっていたら、待たずに温め（音なしの再生）を始めて押す。
+      const cutStuck=previewSeekStuck(cutNextVideo,now);
+      if(cutStuck && state.diagPrep?.id===cutNext.id) state.diagPrep.pushMs??=Math.round(now-state.diagPrep.at);
       if(!warm || warm.id!==cutNext.id){
         // 止めたままの動画は読み込みが進まない端末があるので、読込段階1（情報だけ）でも温めを始める。
-        if(!cutNextVideo.seeking && cutNextVideo.readyState>=1 && cutNextVideo.paused && !(PREVIEW_WARM_LIMIT && active?._splitScreen)){
+        if((!cutNextVideo.seeking || cutStuck) && cutNextVideo.readyState>=1 && cutNextVideo.paused && !(PREVIEW_WARM_LIMIT && active?._splitScreen)){
           cutNextVideo.muted=true;
           if(PREVIEW_FAST_WARM) try{ cutNextVideo.playbackRate=rate*vlogClipSourceRate(cutNext); }catch{}
           state.cutPrewarm={id:cutNext.id,phase:'playing',startAt:now,from:cutNextVideo.currentTime};
@@ -17113,7 +17127,7 @@ function App(){
             moved:Number(moved.toFixed(3)),playbackRate:cutNextVideo.playbackRate,timelineTime:Number(t.toFixed(3))});
           if(PREVIEW_WARM_REWIND) positionPreviewVideo(cutNextVideo,cutNext,cutNext.trimStart||0,'incoming-prewarm-rewind',0.02);
         }
-      }else if(warm.phase==='done' && cutNextVideo.paused && !cutNextVideo.seeking){
+      }else if(warm.phase==='done' && cutNextVideo.paused && (!cutNextVideo.seeking || cutStuck)){
         const samples=state.cutStartSamples||[];
         const lead=Math.max(0.03,Math.min(0.25,(samples.length ? samples.reduce((sum,value)=>sum+value,0)/samples.length : 80)/1000));
         if(t>=cutNext.timelineStart-lead*rate){
