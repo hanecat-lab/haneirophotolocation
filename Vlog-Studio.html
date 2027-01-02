@@ -8152,7 +8152,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2027-01-02-a';
+const REEL_STUDIO_BUILD='2027-01-02-b';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -22957,7 +22957,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   // Keep only small, successful results. Replacing a media element releases
   // all its entries, and changes to trims, speed or marks have distinct keys.
   const analysisCacheRef=useRef(new WeakMap());
-  const analyzeGood3SecClip = useCallback(async (video, clip, onProgress, windowSec=3)=>{
+  // count: 返す候補の数（既定2）。3以上のとき（ぷよリールの「テンポよく」）は、候補どうしが重ならないように windowSec 以上離す。
+  const analyzeGood3SecClip = useCallback(async (video, clip, onProgress, windowSec=3, count=2)=>{
     const sourceStart=clip.trimStart||0;
     const cutRate=clip._cutGroupId?(clip._playbackRate||1):1;
     const realDuration=Number.isFinite(video.duration) && video.duration>0 ? video.duration : sourceStart+clip.duration;
@@ -22968,7 +22969,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     if(video.error || !(video.currentSrc || video.src)) return {status:'error',reason:'動画を読み込めません',candidates:[],attempted:0,valid:0,verified:0};
     const results=analysisCacheRef.current.get(video)||new Map();
     const key=JSON.stringify([video.src,video.currentSrc,sourceStart,span,cutRate,windowSec,
-      (clip._finderMarks||[]).map(mark=>mark.sourceTime)]);
+      (clip._finderMarks||[]).map(mark=>mark.sourceTime),count]);
+    const apart=count>2 ? windowSec : 0;
     if(results.has(key)){
       const saved=results.get(key);
       return {...saved,candidates:saved.candidates.map(c=>({...c}))};
@@ -23157,7 +23159,16 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       }).filter(Boolean).sort((a,b)=>b.score-a.score);
       const coarseStarts=coarseTimes.filter(t=>t<=maxStart+0.001);
       coarseStarts.push(maxStart,...markStarts);
-      const coarseRank=rank(coarse,coarseStarts,Math.max(3,Math.floor(windowSec/coarseStep*0.5)));
+      // テンポよく（apart あり）は区間が短く数も多いので、粗い読み取りの順位から重ならない候補を選び、細かい読み直しはしない。
+      const coarseRank=rank(coarse,coarseStarts,apart ? Math.max(1,Math.min(2,Math.floor(windowSec/coarseStep))) : Math.max(3,Math.floor(windowSec/coarseStep*0.5)));
+      const chosen=[];
+      if(apart){
+        for(const candidate of [...coarseRank.filter(c=>c.marked),...coarseRank]){
+          if(chosen.every(c=>Math.abs(c.start-candidate.start)>apart-1e-6)) chosen.push(candidate);
+          if(chosen.length>=count) break;
+        }
+        if(!chosen.length) return {...stats,status:'error',reason:`${windowSec}秒続けて確認できる映像がありません`,candidates:[]};
+      }else{
       const seeds=[];
       for(const candidate of [...coarseRank.filter(c=>c.marked),...coarseRank]){
         if(seeds.every(s=>Math.abs(s-candidate.start)>0.7)) seeds.push(candidate.start);
@@ -23177,10 +23188,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       const all=[...cache.values()].filter(Boolean);
       const ranked=rank(all,refinedStarts,8);
       if(!ranked.length) return {...stats,status:'error',reason:`候補の${windowSec}秒間を十分に読み取れません`,candidates:[]};
-      const chosen=[];
       for(const candidate of [...ranked.filter(c=>c.marked),...ranked]){
         if(chosen.every(c=>Math.abs(c.start-candidate.start)>0.8)) chosen.push(candidate);
         if(chosen.length>=2) break;
+      }
       }
       const result={...stats,status:stats.verified===0?'limited':'ready',
         reason:stats.verified===0?'フレーム時刻を確認できない端末です。候補を試写してください':'取得したフレームから候補を選びました',
@@ -26159,7 +26170,9 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     // ぷよリールの「テンポよく」: 動画を interval 秒ずつの区間に切り分け、目標の秒数までカットで切り替える。
     // 区間は1本の動画の冒頭から終わりまで均等に取る。余韻があれば、最後の動画の終わり holdSec 秒を最後に置く。
     // 区間は20まで（超えるときは間隔を広げる）。1本の動画を区間に分けるやり方は「♡ごとの区間」と同じ。
-    const reelTempoCuts=(targetSec,interval,holdSec)=>{
+    // findStarts: 見どころから区間を取るとき（ぷよリールの「動画の範囲」が見どころ）。(素材, 区間の数, 区間の長さ, 何本目, 本数) を受け取り、
+    // 区間の使い始め（元の動画の秒）の配列を返す。足りない分は、見どころと重ならない所から均等に補う。
+    const reelTempoCuts=async(targetSec,interval,holdSec,findStarts=null)=>{
       const list=clipsRef.current;
       const movies=list.filter(c=>c.type==='video' && !omakaseKeepsLength(c));
       if(!movies.length || !(interval>0)) return false;
@@ -26186,10 +26199,33 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         if(!pick) break;
         counts.set(pick,counts.get(pick)+1);
       }
+      const picks=new Map();
+      if(findStarts){
+        handleStop(false);
+        const targets=movies.filter(c=>counts.get(c)>0);
+        for(const [i,c] of targets.entries()){
+          let starts=[];
+          try{ starts=await findStarts({...c,duration:span(c)},counts.get(c),Math.min(gap,span(c)),i+1,targets.length)||[]; }catch{ starts=[]; }
+          if(starts.length) picks.set(c,starts);
+        }
+      }
+      // 見どころの区間に、重ならない所（区間の長さの刻み）から、今ある区間から一番遠い所を順に足して k 個にする。
+      const fillStarts=(picked,k,len,base,room)=>{
+        const out=picked.slice(0,k),grid=[];
+        for(let s=base;s<=base+room-len+1e-6;s+=len) grid.push(s);
+        while(out.length<k){
+          const free=grid.filter(s=>out.every(o=>Math.abs(o-s)>=len-1e-6));
+          if(!free.length) break;
+          const far=s=>Math.min(...out.map(o=>Math.abs(o-s)));
+          out.push(free.sort((a,b)=>far(b)-far(a))[0]);
+        }
+        return out.sort((a,b)=>a-b);
+      };
       const group=`reel-tempo-${Date.now()}-${Math.random().toString(36).slice(2,7)}`;
       const segmentsOf=c=>{
         const k=counts.get(c),base=c.trimStart||0,len=Math.min(gap,span(c)),parts=[];
-        for(let j=0;j<k;j++) parts.push({start:base+(k>1?j*(span(c)-len)/(k-1):0),duration:len});
+        if(picks.has(c)) for(const start of fillStarts(picks.get(c),k,len,base,span(c))) parts.push({start,duration:len});
+        else for(let j=0;j<k;j++) parts.push({start:base+(k>1?j*(span(c)-len)/(k-1):0),duration:len});
         if(c===holding) parts.push({start:base+c.duration-holdLen,duration:holdLen});
         const rootName=String(c.name||'動画');
         return parts.map((part,j)=>{
@@ -26216,9 +26252,10 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       timeRef.current=0;setCurrentTime(0);
       lastFrameHasVideoRef.current=false;
       const cuts=next.filter(c=>c._reelTempoCut).length;
-      reelTrimDiagRef.current={tempo:true,target:targetSec,interval,gap,count:cuts-(holding?1:0),hold:holdLen,overlap,fixed:fixedSec,budget:room,cuttable:total};
+      reelTrimDiagRef.current={tempo:true,target:targetSec,interval,gap,count:cuts-(holding?1:0),hold:holdLen,overlap,fixed:fixedSec,budget:room,cuttable:total,
+        highlights:findStarts?{used:picks.size,movies:movies.filter(c=>counts.get(c)>0).length}:null};
       recordEdit(before,{allowIdentityChange:true,label:`テンポよく ${cuts}カット`});
-      return true;
+      return picks.size>0 ? 'highlights' : true;
     };
     window.reelStudio={
       async importMedia(files,seconds,liveDraw,slideImage,fixedTiming=false){
@@ -26525,12 +26562,26 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         if(filter) applyVlogCanvasFilter(canvas,getClipPreviewFilter({type:'photo',_reelColorOnly:true},filter.id,id?100:(mood?.filterIntensity??100)),null,{softHighlights:true});
       },
       // target: 全体の目標の秒数（Infinity なら切らない）。
-      // options: tempo（テンポよく区間に切り分ける）・interval（その間隔の秒数）・hold（最後の余韻の秒数）。
+      // options: tempo（テンポよく区間に切り分ける）・interval（その間隔の秒数）・hold（最後の余韻の秒数）・
+      //   onProgress（テンポよく で見どころを探すときの (何本目, 本数)）。
       async trim(ranges,preferred,target=15,options={}){
         const cuts=reelCutsRef.current;
         reelTrimDiagRef.current=null;
         const hold=Math.max(0,Number(options.hold)||0);
-        if(options.tempo && reelTempoCuts(target,Number(options.interval),hold)) return 'start';
+        if(options.tempo){
+          // テンポよく で見どころ: 区間の長さの候補を区間の数だけ探す。結果は動画ごとの ranges に控え、同じ条件なら探し直さない。
+          const find=preferred==='highlights' ? async(clip,count,len,index,total)=>{
+            const saved=ranges.get(clip.id),key=`tempo:${len.toFixed(3)}:${count}:${clip.duration.toFixed(3)}`;
+            if(saved?.has(key)) return saved.get(key);
+            options.onProgress?.(index,total);
+            const result=await analyzeGood3SecClip(videoRefs.current.get(clip.id),clip,()=>{},len,count);
+            const starts=(result.candidates||[]).map(c=>c.start);
+            if(starts.length) saved?.set(key,starts);
+            return starts;
+          } : null;
+          const done=await reelTempoCuts(target,Number(options.interval),hold,find);
+          if(done) return done==='highlights' ? 'highlights' : 'start';
+        }
         await handleOmakaseLength(target,cuts,hold);
         // Only restore highlights when every requested window is cached.
         // A new length needs an explicit request before scanning again.
@@ -26543,6 +26594,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         return 'start';
       },
       canChooseVideoRange,
+      // テンポよく の区間があるか（ぷよリールは「動画の範囲」を変えたら作り直して見どころから取り直す）。
+      canChooseTempoRange:()=>clipsRef.current.some(c=>c._reelTempoCut),
       async setVideoRange(highlights,onProgress){
         if(!canChooseVideoRange()) throw Error('編集済みの動画はVlog-Studioで調整してください');
         handleStop(false);
