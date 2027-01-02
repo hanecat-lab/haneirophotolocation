@@ -2334,6 +2334,8 @@ $('currentShuffleMotion').textContent=shuffleMotion.selectedOptions[0].textConte
 const studio=(reel=preview)=>reel?.frame?.contentWindow?.reelStudio;
 const photoTimes=new WeakMap();
 const videoHighlights=new WeakMap();
+// 動画の回転（90・180・270）。動画は作り直さず、取り込んだクリップに Vlog-Studio の回転として渡す。
+const videoRotations=new WeakMap();
 // Full-resolution slides belong to the picker, not an editor frame that
 // disappears on the next mode change. The studio still saves the source File.
 const slidePhotos=new WeakMap();
@@ -3635,6 +3637,9 @@ async function generate(editedFiles=null,snapshot=null,newOrder=null,timed=snaps
     if(mode==='slideshow' && !reel.shuffle && count) learnWait('photo',(diagConverted-diagArranged)/count);
     // 素材の取り込みで Vlog-Studio の比率は 9:16 に戻るため、取り込みの後に合わせる。
     studio(reel).setAspect?.(reel.aspect);
+    const turns={};
+    list.forEach((file,index)=>{const turn=video(file) && videoRotations.get(file);if(turn) turns[clipIds[index]]=turn;});
+    if(Object.keys(turns).length) studio(reel).setRotations?.(turns);
     reel.shuffleClipId=(reel.shuffle||reel.filmstrip)?clipIds[0]:null;
     // A slideshow photo with a frame or a set position is imported as a prepared still: map it back to its source file.
     const sourceAt=new Map(reel.mode==='slideshow'?reel.stillScenes.map(scene=>[scene.index,scene.photos[0]]):[]);
@@ -4262,7 +4267,7 @@ function selectedMedia(){
 }
 function updateMediaSelection(){
   const list=selectedMedia();
-  const changed=mediaEntries.some((item,i)=>item.added!==item.removed || !item.removed && item.rotation || item.order!==i ||
+  const changed=mediaEntries.some((item,i)=>item.added!==item.removed || !item.removed && item.rotation!==item.baseRotation || item.order!==i ||
     !!item.hero!==(item.file===preview?.hero));
   const warning=!list.length ? '素材を1点以上残してください。'
     : mode==='shuffle' && list.filter(file=>!video(file)).length<2 ? 'シャッフルには写真が2枚以上必要です。'
@@ -4365,9 +4370,9 @@ function syncMediaViewer(){
   const shape=mediaShape(entry);
   $('viewerTitle').textContent=(viewerIndex+1)+' / '+mediaEntries.length;
   $('viewerInfo').textContent=entry.file.name+(shape?' ・ '+shape:'')+
-    (entry.rotation?' ・ '+(entry.rotation===180?'180°':entry.rotation===90?'右に90°':'左に90°')+'回転（反映で確定）':'')+
+    (entry.rotation!==entry.baseRotation?' ・ '+(entry.rotation===0?'元の向き':(entry.rotation===180?'180°':entry.rotation===90?'右に90°':'左に90°')+'回転')+'（反映で確定）':'')+
     (entry.removed?' ・ 削除予定':'');
-  $('rotateLeft').hidden=$('rotateRight').hidden=movie;
+  $('rotateLeft').hidden=$('rotateRight').hidden=false;
   $('viewerPrev').disabled=viewerIndex===0;
   $('viewerNext').disabled=viewerIndex===mediaEntries.length-1;
   const movable=canMoveMedia(entry);
@@ -4382,8 +4387,9 @@ function syncMediaViewer(){
   layoutViewerImage();
 }
 function layoutViewerImage(){
-  const entry=mediaEntries[viewerIndex],image=$('viewerImage'),stage=$('viewerStage');
+  const entry=mediaEntries[viewerIndex],stage=$('viewerStage');
   if(!entry) return;
+  const image=video(entry.file)?$('viewerVideo'):$('viewerImage');
   const turned=entry.rotation%180!==0;
   image.style.maxWidth=(turned?stage.clientHeight:stage.clientWidth)+'px';
   image.style.maxHeight=(turned?stage.clientWidth:stage.clientHeight)+'px';
@@ -4484,7 +4490,7 @@ function hopMediaTiles(before,moved){
 }
 function rotateMedia(turn){
   const entry=mediaEntries[viewerIndex];
-  if(!entry || video(entry.file)) return;
+  if(!entry) return;
   entry.rotation=(entry.rotation+turn+360)%360;
   syncMediaTile(entry);
   syncMediaViewer();
@@ -4579,7 +4585,8 @@ async function rotatePhoto(file,rotation){
 function appendMedia(files,added){
   const first=mediaEntries.length;
   for(const file of files){
-    const entry={file,added,removed:false,rotation:0,hero:!added && !!preview?.hero && file===preview.hero};
+    const turn=video(file)?videoRotations.get(file)||0:0;
+    const entry={file,added,removed:false,rotation:turn,baseRotation:turn,hero:!added && !!preview?.hero && file===preview.hero};
     const index=mediaEntries.push(entry);
     entry.order=index-1;
     const movie=video(file);
@@ -4915,10 +4922,17 @@ function clearMediaEntries(){
   mediaGrid.replaceChildren();
 }
 mediaSheet.onclose=()=>{if(!mediaSheet.open){endMediaPress();pickMedia(null);clearMediaEntries();}};
+function setVideoTurns(items,key){
+  for(const item of items){
+    if(item[key]) videoRotations.set(item.file,item[key]);
+    else videoRotations.delete(item.file);
+  }
+}
 $('mediaApply').onclick=async()=>{
   if($('mediaApply').disabled || $('mediaFields').disabled) return;
   $('mediaFields').disabled=$('mediaCancel').disabled=true;
   waitBegin();
+  let turnedVideos=[];
   try{
     const rotated=new Map();
     const rotateTotal=mediaEntries.filter(item=>!item.removed && item.rotation && !video(item.file)).length;
@@ -4928,6 +4942,9 @@ $('mediaApply').onclick=async()=>{
       waitStage('写真を回転しています',{done:rotated.size+1,total:rotateTotal});
       rotated.set(item.file,await rotatePhoto(item.file,item.rotation));
     }
+    // 動画は角度だけを覚え、取り込みのときにクリップへ渡す。作り直せなければ元の角度に戻す。
+    turnedVideos=mediaEntries.filter(item=>!item.removed && video(item.file) && item.rotation!==item.baseRotation);
+    setVideoTurns(turnedVideos,'rotation');
     const swap=file=>rotated.get(file)||file;
     const heroEntry=mediaEntries.find(item=>item.hero && !item.removed);
     heroFile=heroEntry?swap(heroEntry.file):null;
@@ -4943,10 +4960,11 @@ $('mediaApply').onclick=async()=>{
     if(await generate(sources,null,order)){
       mediaSheet.close();
       $('previewPane').focus({preventScroll:true});
-    }else{heroFile=preview.hero;$('mediaFeedback').textContent=$('status').textContent;}
+    }else{heroFile=preview.hero;setVideoTurns(turnedVideos,'baseRotation');$('mediaFeedback').textContent=$('status').textContent;}
   }catch(error){
     waitFail();
     heroFile=preview.hero;
+    setVideoTurns(turnedVideos,'baseRotation');
     $('mediaFeedback').textContent=error.message;
   }finally{
     if(waitSession) waitEnd();
@@ -5971,6 +5989,19 @@ function renderPreviewDiag(){
       let traces=null;try{traces=api?.diagVideos?.();}catch{}
       if(!traces) return [];
       return ['動画の入り（古い順・最大8本）:',...(traces.length?traces.map(videoTraceText):['  なし'])];
+    })(),
+    ...(()=>{
+      // 素材ごとの長さ。「予定」は Vlog-Studio が計算した切る長さ（予定と実際が違えば、別の処理が長さを変えている）。
+      let d=null;try{d=api?.diagClips?.();}catch{}
+      if(!d) return ['素材の長さ: 読めません（プレビューがまだないか、古いVlog-Studio）'];
+      const s=v=>v==null?'-':Number(v).toFixed(2);
+      const t=d.trim;
+      const trimText=!t?'実行されていない（または記録なし）'
+        :`目標 ${s(t.target)}秒 + つなぎの重なり ${s(t.overlap)}秒 - 写真など ${s(t.fixed)}秒 = 動画に使える ${s(t.budget)}秒 / 動画の合計 ${s(t.cuttable)}秒（${t.count}本）・${t.cuttable>t.budget?'短くする':'短くしない'}`;
+      return [`素材の長さ: 全体 ${s(d.total)}秒・短くする計算: ${trimText}`,
+        ...d.clips.map((c,i)=>`  ${i+1}. ${c.type==='video'?'動画':c.type==='photo'?'写真':c.type}${c.hook?'（冒頭）':''} ${c.name}: `+
+          `元 ${s(c.source)}秒 → 使う ${s(c.duration)}秒（予定 ${s(c.planned)}）・使い始め ${s(c.trimStart)}秒・開始 ${s(c.start)}秒`+
+          `${c.rate!==1?`・速さ ${c.rate}倍`:''}・次へ ${c.next?`${c.next.type} ${s(c.next.duration)}秒`:'-'}`)];
     })(),
     (()=>{let studioAspect=null;try{studioAspect=api?.aspect?.()||null;}catch{}
       return `画面の比率: リール ${preview?.aspect||'-'}・Vlog-Studio ${studioAspect||'読めません'}・プレビュー ${previewCanvas.width}×${previewCanvas.height}`;})(),
@@ -7004,14 +7035,16 @@ function rememberSettings(settings,positions,sources){
 function takeReelSnapshot(){
   const sources=preview.files;
   const indexes=new Map(sources.map((f,i)=>[f,i]));
-  const positions=[],highlights=[];
+  const positions=[],highlights=[],rotations=[];
   sources.forEach((file,i)=>{
+    const turn=video(file) && videoRotations.get(file);
+    if(turn) rotations.push([i,turn]);
     const p=preview.positions.get(preview.photoIds.get(file));
     if(p) positions.push([i,{...p}]);
     const ranges=videoHighlights.get(file);
     if(ranges?.size) highlights.push([i,[...ranges]]);
   });
-  return {...reelSettings(),files:sources,variant:preview.variant,positions,highlights,timed:preview.timed,
+  return {...reelSettings(),files:sources,variant:preview.variant,positions,highlights,rotations,timed:preview.timed,
     sourceOrder:preview.sourceOrder,orderManual:!!preview.orderManual,orderColor:!!preview.orderColor,
     shuffleOrder:preview.shufflePhotos?.map(f=>indexes.get(f))||[],slotSeed:preview.slotSeed,
     videoRange:preview.videoRange,resolvedLook:studio().currentLook?.(),
@@ -7097,6 +7130,9 @@ async function restoreReel(target,action){
       // The live studio holds this same Map. Preserve its cache on undo and redo.
       if(!videoHighlights.has(files[i])) videoHighlights.set(files[i],new Map(ranges));
     }
+    // 取り消し・やり直し・続きから：動画の回転をその時点の角度に合わせる。
+    for(const file of files) if(video(file)) videoRotations.delete(file);
+    for(const [i,turn] of target.rotations||[]) if(files[i]) videoRotations.set(files[i],turn);
     const reuse=preview && preview.files===files && preview.mode===mode && preview.timed===target.timed;
     if(reuse && mode==='shuffle'){
       if(!await applyShuffleDesign(target)) return false;
@@ -7128,6 +7164,8 @@ async function restoreReel(target,action){
   }finally{
     if(currentEdit!==target){
       files=oldFiles;variant=oldVariant;loadSettings(before);
+      for(const file of target.files||[]) if(video(file)) videoRotations.delete(file);
+      for(const [i,turn] of before.rotations||[]) if(before.files?.[i]) videoRotations.set(before.files[i],turn);
     }
     restoring=false;
     setBusy(false);

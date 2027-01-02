@@ -11385,9 +11385,12 @@ const drawVlogFloatFrame=(canvas,scene,getMedia,filterId,intensity,local)=>{
 // その場で撮った写真が飛び出す。光→飛び出す→止まる→飛び去る。
 // 前の写真が画面にある間（開始から2.3秒未満）に撮った写真は、同じ山に少しずらして積み、
 // 山の最後の写真の開始から1.9秒後に、上の写真から順に0.4秒でまとめて飛び去る。1枚だけなら2.3秒で終わる。
+// 画面に出ている長さ（飛び去りを含む）は素材ごとに選べる（_snapshotSpan）。既定は2.3秒。
 const VLOG_SNAPSHOT_SPAN=2.3;
 const VLOG_SNAPSHOT_HOLD=1.9;
 const VLOG_SNAPSHOT_LEAVE=0.4;
+const VLOG_SNAPSHOT_SPANS=[{value:1.5,label:'短め'},{value:2.3,label:'標準'},{value:3.5,label:'長め'},{value:5,label:'じっくり'}];
+const vlogSnapshotSpan=clip=>VLOG_SNAPSHOT_SPANS.some(x=>x.value===clip?._snapshotSpan)?clip._snapshotSpan:VLOG_SNAPSHOT_SPAN;
 const VLOG_SNAPSHOT_SLOTS=[
   {dx:0,dy:0,angle:-6},{dx:-0.10,dy:-0.04,angle:5},{dx:0.06,dy:-0.08,angle:-2},{dx:-0.06,dy:0.04,angle:8}
 ];
@@ -11398,13 +11401,13 @@ const vlogSnapshotStack=entries=>{
   let group=[];
   const close=()=>{
     if(!group.length) return;
-    const leaveStart=group[group.length-1].start+VLOG_SNAPSHOT_HOLD;
+    const last=group[group.length-1],leaveStart=last.start+(last.span??VLOG_SNAPSHOT_SPAN)-VLOG_SNAPSHOT_LEAVE;
     group.forEach((item,index)=>out.push({...item,slot:index,size:group.length,
       leaveStart:leaveStart+(group.length-1-index)*0.05}));
     group=[];
   };
   for(const item of sorted){
-    if(group.length && item.start>=group[group.length-1].start+VLOG_SNAPSHOT_SPAN) close();
+    if(group.length && item.start>=group[group.length-1].start+(group[group.length-1].span??VLOG_SNAPSHOT_SPAN)) close();
     group.push(item);
   }
   close();
@@ -11413,7 +11416,7 @@ const vlogSnapshotStack=entries=>{
 const vlogSnapshotEntries=clips=>{
   const entries=[];
   for(const clip of clips||[]) for(const snap of clip?._snapshots||[])
-    entries.push({snap,clipId:clip.id,start:clip.timelineStart+(snap.at||0)});
+    entries.push({snap,clipId:clip.id,start:clip.timelineStart+(snap.at||0),span:vlogSnapshotSpan(clip)});
   return entries;
 };
 const vlogSnapshotPlan=clips=>vlogSnapshotStack(vlogSnapshotEntries(clips));
@@ -11620,7 +11623,7 @@ const vlogSnapshotBlock=(clips,clip,t)=>{
   if((clip?._snapshots||[]).length>=3) return 'limit';
   const entries=vlogSnapshotEntries(clips);
   if(entries.some(item=>Math.abs(item.start-t)<0.5)) return 'tooClose';
-  const added=vlogSnapshotStack([...entries,{start:t,isNew:true}]).find(item=>item.isNew);
+  const added=vlogSnapshotStack([...entries,{start:t,isNew:true,span:vlogSnapshotSpan(clip)}]).find(item=>item.isNew);
   if(added && added.size>VLOG_SNAPSHOT_SLOTS.length) return 'stackFull';
   return null;
 };
@@ -11629,7 +11632,7 @@ const vlogSnapshotBlockMany=(clips,clip,times)=>{
   if((clip?._snapshots||[]).length+times.length>3) return 'limit';
   const entries=vlogSnapshotEntries(clips);
   if(entries.some(item=>times.some(t=>Math.abs(item.start-t)<0.5))) return 'tooClose';
-  const added=vlogSnapshotStack([...entries,...times.map(t=>({start:t,isNew:true}))]).filter(item=>item.isNew);
+  const added=vlogSnapshotStack([...entries,...times.map(t=>({start:t,isNew:true,span:vlogSnapshotSpan(clip)}))]).filter(item=>item.isNew);
   if(added.some(item=>item.size>VLOG_SNAPSHOT_SLOTS.length)) return 'stackFull';
   return null;
 };
@@ -12083,6 +12086,8 @@ function App(){
   };
   const reelPreparingRef = useRef(false);
   const reelCutsRef = useRef(new Map());
+  // 観測用（ぷよリールの ?diag=1）: 動画を短くしたときの計算の中身。
+  const reelTrimDiagRef = useRef(null);
   const bgmAudioRef = useRef(null);
   const bgmAuditionRef = useRef(false);
   const bgmPlaybackSessionRef = useRef(0);
@@ -20530,6 +20535,15 @@ function App(){
     try{ seekEditorTime(clip.timelineStart+Math.min(...moved.map(x=>x.at))+0.6); }catch{}
     redrawSnapshots();
   };
+  // ポラの出る長さ（素材ごと）。その素材の最初のポラが出る所へ移って描き直す。
+  const setSnapshotSpan=(clipId,span)=>{
+    const next=clipsRef.current.map(c=>c.id===clipId?{...c,_snapshotSpan:span}:c);
+    setClips(next);
+    clipsRef.current=next;
+    const clip=next.find(c=>c.id===clipId),first=[...(clip?._snapshots||[])].sort((x,y)=>x.at-y.at)[0];
+    if(first) try{ seekEditorTime(clip.timelineStart+first.at+0.6); }catch{}
+    redrawSnapshots();
+  };
   const setSnapshotLabel=(clipId,snapId,label)=>{
     const next=clipsRef.current.map(c=>c.id===clipId?{...c,_snapshots:c._snapshots.map(x=>x.id===snapId?{...x,label}:x)}:c);
     setClips(next);
@@ -23928,6 +23942,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       const cuttable=list.filter(c=>!omakaseKeepsLength(c));
       const cuttableSec=cuttable.reduce((a,c)=>a+c.duration,0);
       const budget=Math.max(0, targetSec+overlap-fixedSec);
+      if(reelCuts) reelTrimDiagRef.current={target:targetSec,overlap,fixed:fixedSec,cuttable:cuttableSec,budget,count:cuttable.length};
       let unreadable=0, cutCount=0;
       if(cuttable.length && cuttableSec>budget){
         const minSec=1.5;
@@ -26157,6 +26172,16 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       currentLook:()=>activeTemplateIdRef.current,
       // PuyoReel の画面の比率（'9:16' か '1:1'。1:1 はコラージュとシャッフル）。素材の取り込みで 9:16 に戻るため、取り込みの後に呼ぶ。
       aspect:()=>aspectModeRef.current,
+      // PuyoReel の動画の回転: { clipId: 角度 }。描画と書き出しはクリップの _rotation で回る。
+      setRotations(angles){
+        let changed=false;
+        const next=clipsRef.current.map(c=>{
+          if(!Object.prototype.hasOwnProperty.call(angles,c.id) || vlogClipRotation(c)===vlogClipRotation({_rotation:angles[c.id]})) return c;
+          changed=true;
+          return {...c,_rotation:angles[c.id]};
+        });
+        if(changed){clipsRef.current=next;setClips(next);}
+      },
       setAspect(nm){
         nm=nm==='1:1'?'1:1':'9:16';
         aspectModeRef.current=nm;aspectRef.current=vlogAspectRatio(nm);setAspectMode(nm);
@@ -26222,6 +26247,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
       },
       async trim(ranges,preferred){
         const cuts=reelCutsRef.current;
+        reelTrimDiagRef.current=null;
         await handleOmakaseLength(15,cuts);
         // Only restore highlights when every requested window is cached.
         // A new length needs an explicit request before scanning again.
@@ -26446,6 +26472,15 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           transition:switching?trans.type:null,waitReason:previewDiagnosticRef.current.waitReason||''};
       },
       // 観測用（ぷよリールの ?diag=1）: 動画の入りの記録と、写真を重ねる描画の内訳。clear で消す。
+      // 観測用（ぷよリールの ?diag=1）: 素材ごとの長さ（元の長さ・使う長さ・使い始め・次へのつなぎ）と、短くしたときの計算。
+      diagClips:()=>({
+        trim:reelTrimDiagRef.current?{...reelTrimDiagRef.current}:null,
+        total:durationRef.current,
+        clips:clipsRef.current.map(c=>({type:c.type,name:c.name||'',hook:!!c._reelHook,source:c._sourceDuration??null,
+          duration:c.duration,trimStart:c.trimStart||0,start:c.timelineStart,rate:vlogClipSourceRate(c),
+          planned:reelCutsRef.current.get(c.id)?.length??null,
+          next:c._transitionToNext?{type:c._transitionToNext.type,duration:c._transitionToNext.duration||0}:null}))
+      }),
       diagVideos:clear=>{ if(clear) reelVideoTraceRef.current=[]; return reelVideoTraceRef.current.map(trace=>({...trace})); },
       diagStack:clear=>{
         if(clear) reelStackDiagRef.current=null;
@@ -29021,6 +29056,10 @@ React.createElement('div', {className:'relative grid grid-cols-2 gap-3 mb-4'},
                     onClick:e=>e.stopPropagation(), 'aria-label':`${c.name}のポラ`},
                   snaps.length>0 && React.createElement('div', {className:'flex items-center gap-1.5 flex-wrap'},
                     React.createElement('span', {className:'text-[11px] font-bold text-amber-100/90 mr-auto'}, `🖼 ポラ ${snaps.length}枚`),
+                    React.createElement('select', {value:String(vlogSnapshotSpan(c)), 'aria-label':'ポラの出る長さ',
+                        onChange:e=>setSnapshotSpan(c.id,Number(e.target.value)),
+                        className:'h-8 px-2 rounded-full bg-white/10 border border-white/15 text-[11px] text-white/85'},
+                      VLOG_SNAPSHOT_SPANS.map(x=>React.createElement('option', {key:x.value, value:String(x.value), className:'text-black'}, `${x.label} ${x.value}秒`))),
                     ins.length>0 && React.createElement('button', {type:'button', 'aria-label':'差し込んだ写真を0.25秒前へ', onClick:()=>nudgeSnapshotInserts(c.id,-0.25),
                       className:'w-8 h-8 rounded-full bg-white/10 text-white/80 text-[11px]'}, '◀'),
                     ins.length>0 && React.createElement('span', {className:'min-w-[40px] text-center font-mono text-[11px] text-white/80'}, `${ins[0].at.toFixed(2)}s`),
