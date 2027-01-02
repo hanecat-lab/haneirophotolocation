@@ -8152,7 +8152,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2027-01-02-g';
+const REEL_STUDIO_BUILD='2027-01-02-h';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -11253,6 +11253,73 @@ const vlogReadPcmAudio=async (blob,range=null)=>{
   }
   return {codec:format,sampleRate:rate,channels,base,left,right,seconds:length/rate};
 };
+// ぷよリールの再生開始で最初の音を WebAudio ですぐ鳴らすため、動画ファイルの音の一部（range は素材の時刻の秒）を取り出す。
+// 書き出しの decodeByDemux と同じ手順（mp4box で取り出して AudioDecoder でデコード。非圧縮の音は自前で読む）。
+// 返す buffer の先頭は base 秒。取り出せないときは reason を返す。
+const vlogDecodePreviewAudioRange=async (blob,range)=>{
+  const makeBuffer=(left,right,rate)=>{
+    let buffer;
+    try{ buffer=new AudioBuffer({numberOfChannels:2,length:left.length,sampleRate:rate}); }
+    catch{ const Offline=window.OfflineAudioContext||window.webkitOfflineAudioContext; buffer=new Offline(2,1,rate).createBuffer(2,left.length,rate); }
+    buffer.copyToChannel(left,0);buffer.copyToChannel(right,1);
+    return buffer;
+  };
+  const MP4Box=await vlogLoadMP4Box();
+  const demuxed=await vlogDemuxAudioFromBlob(MP4Box,blob,()=>{},range);
+  if(demuxed.reason==='no-audio-track'){
+    const pcm=await vlogReadPcmAudio(blob,range);
+    if(pcm.reason) return {reason:pcm.reason};
+    return {buffer:makeBuffer(pcm.left,pcm.right,pcm.sampleRate),base:pcm.base,method:'pcm'};
+  }
+  if(demuxed.reason) return {reason:demuxed.reason};
+  if(typeof AudioDecoder!=='function') return {reason:'no-audio-decoder'};
+  const config={codec:demuxed.codec,sampleRate:demuxed.sampleRate,numberOfChannels:demuxed.channels,
+    ...(demuxed.description?{description:demuxed.description}:{})};
+  const support=await AudioDecoder.isConfigSupported(config).catch(()=>({supported:false}));
+  if(!support?.supported) return {reason:'unsupported-codec'};
+  const start=Number.isFinite(demuxed.mediaTime)?demuxed.mediaTime:demuxed.samples[0].timestamp/1e6;
+  const base=Math.max(0,range.from);
+  const list=demuxed.samples.filter(sample=>{ const t=sample.timestamp/1e6-start; return t+sample.duration/1e6>=range.from && t<=range.to; });
+  if(!list.length) return {reason:'no-samples-in-range'};
+  const lastSample=list[list.length-1];
+  const seconds=Math.max(0.01,(lastSample.timestamp+lastSample.duration)/1e6-start-base);
+  const rate=demuxed.sampleRate,length=Math.max(1,Math.ceil(seconds*rate));
+  const left=new Float32Array(length),right=new Float32Array(length);
+  const copyChannel=(data,channel)=>{
+    const frames=data.numberOfFrames,out=new Float32Array(frames);
+    if(String(data.format).endsWith('-planar')){
+      if(data.format==='f32-planar'){ data.copyTo(out,{planeIndex:channel}); return out; }
+      data.copyTo(out,{planeIndex:channel,format:'f32-planar'}); return out;
+    }
+    if(data.format==='f32'){
+      const all=new Float32Array(frames*data.numberOfChannels);data.copyTo(all,{planeIndex:0});
+      for(let i=0;i<frames;i++) out[i]=all[i*data.numberOfChannels+channel];
+      return out;
+    }
+    data.copyTo(out,{planeIndex:channel,format:'f32-planar'});
+    return out;
+  };
+  const write=(target,source,at)=>{ for(let i=0;i<source.length;i++){ const index=at+i; if(index>=0 && index<length) target[index]=source[i]; } };
+  let decodeError=null;
+  const decoder=new AudioDecoder({output:data=>{
+    try{
+      const at=Math.round((data.timestamp/1e6-start-base)*rate);
+      const first=copyChannel(data,0);
+      write(left,first,at);
+      write(right,data.numberOfChannels>1?copyChannel(data,1):first,at);
+    }catch(error){ decodeError=decodeError||error; }
+    finally{ data.close(); }
+  },error:error=>{ decodeError=decodeError||error; }});
+  decoder.configure(config);
+  for(const sample of list)
+    decoder.decode(new EncodedAudioChunk({type:'key',timestamp:sample.timestamp,duration:sample.duration,data:sample.data}));
+  let timer=0;
+  await Promise.race([decoder.flush(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('timeout')),5000);})])
+    .catch(error=>{ decodeError=decodeError||error; }).finally(()=>clearTimeout(timer));
+  try{ decoder.close(); }catch{}
+  if(decodeError) return {reason:'decoder-error'};
+  return {buffer:makeBuffer(left,right,rate),base,method:'demux'};
+};
 // 動画ファイル（.mov/.mp4）から音のトラックのサンプルと設定を取り出す。音のトラックがない・読めないときは reason を返す。
 const vlogDemuxAudio=(MP4Box,arrayBuffer)=>new Promise(resolve=>{
   let settled=false;
@@ -13693,6 +13760,8 @@ function App(){
   const previewAudioGainsRef = useRef(new Map()); // clipId -> {source, gain}
   // 音専用スロット（docs/vlog-preview-audio-design.md）。lead は鳴り始めまでの見込み時間（秒）。
   const previewAudioSlotsRef = useRef({slots:[],lead:0.08,startSamples:[],warmSamples:[]});
+  // ぷよリールの再生開始の音: prep は前もって取り出した最初の音、play はそれを鳴らしている WebAudio の音。
+  const previewBootAudioRef = useRef({prep:null,play:null});
   const previewAudioGraphFailedRef = useRef(new WeakSet());
   // 書き出し後に素材の音が出ない件の観測用（?diag=1 の診断に出す）。最後の書き出し終了時の AudioContext の状態。
   const lastExportDiagRef = useRef(null);
@@ -16100,7 +16169,115 @@ function App(){
     recordPreviewDiagnostic('audio-unlock',{slots:previewAudioSlotsRef.current.slots.length,
       loaded:previewAudioSlotsRef.current.slots.map(slot=>slot.name),first:firstClip?.name??null});
   };
+  // ---- ぷよリールの再生開始の音 ----
+  // 映像はタップからすぐ動かし、音声要素の音は鳴らし始めの止まり（F12）を通り過ぎるまで音量0になる。
+  // その間の最初の音を、前もって取り出した音（WebAudio）で鳴らし、音声要素の音が聞こえ始めたら引き継ぐ。
+  const PREVIEW_BOOT_SPAN=3,PREVIEW_BOOT_NEED=1.8,PREVIEW_BOOT_DRIFT=0.1;
+  // 再生していない間に呼ぶ。今の位置（終わりにいれば頭）の音を、PREVIEW_BOOT_SPAN 秒分だけ取り出しておく。
+  const preparePreviewBootAudio=(clipsNow,t)=>{
+    const store=previewBootAudioRef.current;
+    if(t>=durationRef.current-0.05) t=0;
+    const item=planPreviewAudio(clipsNow,t,null,sourceAudioVolumeRef.current)[0];
+    if(!item || !item.url) return;
+    const clip=clipsNow.find(entry=>entry.id===item.clipId);
+    const remain=clip ? clip.timelineStart+clip.duration-t : PREVIEW_BOOT_SPAN;
+    const need=Math.min(PREVIEW_BOOT_NEED,remain)*item.speed;
+    const prep=store.prep;
+    if(prep && prep.url===item.url && item.position>=prep.from-0.001 && item.position+need<=prep.to+0.001) return;
+    const from=Math.max(0,item.position),to=from+Math.min(PREVIEW_BOOT_SPAN,Math.max(0.05,remain))*item.speed;
+    const next={url:item.url,key:item.key,name:item.name,from,to,state:'loading',at:performance.now(),ms:null,reason:null};
+    store.prep=next;
+    (async()=>{
+      let blob=vlogBlobByUrl.get(item.url);
+      if(!blob) blob=await (await fetch(item.url)).blob();
+      return vlogDecodePreviewAudioRange(blob,{from,to});
+    })().then(result=>{
+      if(store.prep!==next) return;
+      next.ms=Math.round(performance.now()-next.at);
+      if(result.buffer){ Object.assign(next,{state:'ready',buffer:result.buffer,base:result.base,method:result.method}); }
+      else Object.assign(next,{state:'error',reason:result.reason||'unknown'});
+    },error=>{
+      if(store.prep!==next) return;
+      Object.assign(next,{state:'error',reason:String(error?.message||error).slice(0,60),ms:Math.round(performance.now()-next.at)});
+    });
+  };
+  // 再生ボタンのタップ中に呼ぶ。取り出した音が今の位置を含んでいれば、映像が動き出したときに鳴らす予約をする。
+  const armPreviewBootAudio=(clipsNow,t,diag)=>{
+    const store=previewBootAudioRef.current,prep=store.prep;
+    const item=planPreviewAudio(clipsNow,t,null,sourceAudioVolumeRef.current)[0];
+    const info={prep:prep?.state||'none',ms:prep?.ms??null,method:prep?.method||null,reason:prep?.reason||null,
+      startMs:null,endMs:null,end:null};
+    diag.boot=item ? info : null;
+    if(!item) return;
+    if(prep?.state!=='ready' || prep.url!==item.url || item.position<prep.base-0.001 || item.position>=prep.base+prep.buffer.duration-0.1){
+      if(prep?.state==='ready') info.prep='範囲外';
+      return;
+    }
+    info.restarts=0;
+    store.play={state:'armed',prep,key:item.key,startT:t,armedAt:performance.now(),tapAt:diag.tapAt,info};
+  };
+  // 鳴らしている音を短くフェードして止める。
+  const fadePreviewBootSource=play=>{
+    if(!play.src) return;
+    const context=previewAudioContextRef.current,src=play.src,gain=play.gain;
+    play.src=null;play.gain=null;
+    try{
+      gain.gain.cancelScheduledValues(context.currentTime);
+      gain.gain.setTargetAtTime(0,context.currentTime,0.015);
+      src.stop(context.currentTime+0.12);
+    }catch{ try{ src.stop(); }catch{} }
+  };
+  const endPreviewBootAudio=(reason)=>{
+    const store=previewBootAudioRef.current,play=store.play;
+    if(!play) return;
+    store.play=null;
+    if(play.info && play.info.end==null){ play.info.end=reason; play.info.endMs=Math.round(performance.now()-play.tapAt); }
+    fadePreviewBootSource(play);
+  };
+  // 毎フレーム（syncPreviewAudio から）呼ぶ。映像が動き出したら鳴らし、音量を計画に合わせ、
+  // 音声要素の音が聞こえ始めた・素材が終わった・ずれたときに消す。
+  const syncPreviewBootAudio=(plan,t,rate,now,slots)=>{
+    const store=previewBootAudioRef.current,play=store.play;
+    if(!play) return;
+    const context=previewAudioContextRef.current,item=plan.find(entry=>entry.key===play.key);
+    if(!item) return endPreviewBootAudio('素材の終わり');
+    if(slots.some(slot=>slot.key===play.key && slot.state==='playing' && slot.advanced && now>=slot.audibleAt))
+      return endPreviewBootAudio('音声要素へ引き継ぎ');
+    if(play.state==='armed'){
+      if(t<=play.startT+0.0005) return;
+      if(!context || context.state!=='running'){
+        if(now-play.armedAt>600) endPreviewBootAudio(`音の準備が動いていない（${context?.state||'なし'}）`);
+        return;
+      }
+      const prep=play.prep,offset=item.position-prep.base;
+      if(offset<0 || offset>=prep.buffer.duration-0.05) return endPreviewBootAudio('範囲外');
+      try{
+        const src=context.createBufferSource(),gain=context.createGain();
+        src.buffer=prep.buffer;src.playbackRate.value=rate*item.speed;
+        gain.gain.value=item.gain;
+        src.connect(gain);gain.connect(context.destination);
+        const analyser=previewDuckAnalyser(context);
+        if(analyser) gain.connect(analyser);
+        src.start(0,offset);
+        Object.assign(play,{state:'playing',src,gain,offset,speed:rate*item.speed,at:context.currentTime});
+        if(play.info.startMs==null) play.info.startMs=Math.round(now-play.tapAt);
+      }catch(error){ endPreviewBootAudio(`鳴らせない（${error?.name||'Error'}）`); }
+      return;
+    }
+    if(Math.abs(play.speed-rate*item.speed)>0.001) return endPreviewBootAudio('速さの変更');
+    const heard=play.offset+(context.currentTime-play.at)*play.speed+play.prep.base;
+    if(Math.abs(heard-item.position)>PREVIEW_BOOT_DRIFT*item.speed){
+      // 映像が動画の準備で止まると音だけ先へ進む。止めて、映像がまた動き出したときに今の位置から鳴らし直す（3回まで）。
+      if(play.info.restarts>=3) return endPreviewBootAudio(`ずれ ${(heard-item.position).toFixed(2)}秒`);
+      play.info.restarts++;
+      fadePreviewBootSource(play);
+      Object.assign(play,{state:'armed',startT:t,armedAt:now});
+      return;
+    }
+    try{ play.gain.gain.setTargetAtTime(item.gain,context.currentTime,0.015); }catch{}
+  };
   const stopPreviewAudio=()=>{
+    endPreviewBootAudio('停止');
     previewAudioSlotsRef.current.slots.forEach(slot=>{
       try{ slot.audio.pause(); }catch{}
       setPreviewAudioSlotGain(slot,0);
@@ -16139,6 +16316,7 @@ function App(){
   const syncPreviewAudio=(clipsNow,t,rate,now,cutInfo)=>{
     const store=previewAudioSlotsRef.current,slots=previewAudioSlots();
     const plan=planPreviewAudio(clipsNow,t,cutInfo,sourceAudioVolumeRef.current);
+    syncPreviewBootAudio(plan,t,rate,now,slots);
     // 次に鳴り始める音。次の音がもう鳴り始めていれば、その次の音も準備する（短い素材が続くとき）。
     const upcomings=[];
     for(let next=nextPreviewAudioStart(clipsNow,t,cutInfo);next && upcomings.length<2;
@@ -17797,7 +17975,7 @@ function App(){
     if(playingRef.current) return;
     if(PREVIEW_AUDIO_LAB && !PREVIEW_VIDEO_AUDIBLE){ runPreviewAudioLab(); return; }
     // 観測用: 再生開始の段階ごとの、タップからの時間（ms）。
-    const playDiag={wall:Date.now(),marks:[],audioWait:null,startDelay:null};
+    const playDiag={wall:Date.now(),tapAt:playT0,marks:[],audioWait:null,startDelay:null,boot:undefined};
     {const log=reelPlayStartRef.current;log.unshift(playDiag);if(log.length>3) log.pop();}
     const playMark=name=>playDiag.marks.push([name,Math.round(performance.now()-playT0)]);
     playMark('シャッター');
@@ -17915,6 +18093,8 @@ function App(){
     // 揃ってから鳴る（最初の約1.3秒は無音）。
     const begun=(PREVIEW_VIDEO_AUDIBLE || reelMode) ? null :
       beginPreviewAudio(clipsRef.current,timeRef.current,playbackRateRef.current,performance.now(),null);
+    // その無音の間の最初の音は、前もって取り出した音で鳴らす（映像が動き出したときに鳴らし始める）。
+    if(reelMode && !PREVIEW_VIDEO_AUDIBLE) armPreviewBootAudio(clipsRef.current,timeRef.current,playDiag);
     if(!PREVIEW_VIDEO_AUDIBLE) unlockPreviewAudio(begun);
     playMark('音を先に鳴らす');
     // BGM の音量を GainNode でかけるため、タップ中に AudioContext を動かしておく（iOS）。
@@ -18016,6 +18196,7 @@ function App(){
   useEffect(()=>{
     if(isPlaying || PREVIEW_VIDEO_AUDIBLE || !clipsRef.current?.length) return;
     try{ preloadPreviewAudio(clipsRef.current,timeRef.current); }catch{}
+    if(reelMode) try{ preparePreviewBootAudio(clipsRef.current,timeRef.current); }catch{}
   },[clips,currentTime,isPlaying]);
   const handleRestartPreview=useCallback((e)=>{
     if(!clipsRef.current.length || analysisBusyRef.current) return;
