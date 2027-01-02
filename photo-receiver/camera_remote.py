@@ -2443,7 +2443,7 @@ $('blowBtn').onclick = () => {
 // 開いた写真から目を探して拡大する。見つからなければ、ピント枠の所を拡大する。写真はこの端末の外へ送らない
 // 目の開きの境目は実機で撮った8枚（eye_check.py、2027-01-01）、ぼけの境目は見本の写真と、合っているのに甘いと出た実機の画面（2027-01-02）から決めた
 const EYE_BASE = 2048;              // ぼけの幅は、写真の長い辺をこの画素数にそろえて比べる
-const EYE_SOFT = 1.8, EYE_SOFT_WIDE = .03, EYE_SMALL = 18;      // これより広ければ甘い（画素）。大きな目では目の幅に対する割合。小さすぎる目は判定しない
+const EYE_SOFT = 1.5, EYE_SOFT_WIDE = .042, EYE_SMALL = 18, EYE_LOOK = 30;      // これより広ければ甘い（画素）。大きな目では目の幅に対する割合。小さすぎる目は判定しない。EYE_LOOK: 目の幅をこの画素数にそろえて測る
 const EYE_OPEN = .155, EYE_BLINK = .3;      // 目の縦横の比と、部品が出す「まばたき」の値。見えている目がそろって閉じ側なら、閉じている
 const EYE_TURN = 36, EYE_SIDE = .5;        // 顔がこの角度（部品の読み）より横を向くか、片方の目の幅がもう片方のこの割合より狭ければ、奥の目は隠れている。正面の顔を立体的に回した画像で決めた
 const eyeFound = new Map();         // 写真の番号 → { eyes, soft, closed }
@@ -2500,14 +2500,15 @@ function eyeSmooth(from, n, s) {
   return pass(pass(from, 1, n), n, 1);
 }
 function eyeBlur({ x, y, wide }) {
-  const long = Math.max(photo.naturalWidth, photo.naturalHeight), side = wide * 1.4;
-  const n = Math.max(16, Math.min(480, Math.round(side * Math.min(1, EYE_BASE / long))));
-  eyeWork.width = eyeWork.height = n;
+  const long = Math.max(photo.naturalWidth, photo.naturalHeight), side = wide * 1.4, n = Math.round(EYE_LOOK * 1.4);
+  const k = Math.max(1, Math.min(24, Math.round(side / n)));        // 画布の縮小は端末で質が違うので、k×k画素の平均で縮める。ざらつきも消える
+  eyeWork.width = eyeWork.height = n * k;
   const pen = eyeWork.getContext('2d');
   pen.imageSmoothingQuality = 'high';
-  pen.drawImage(photo, x - side / 2, y - side / 2, side, side, 0, 0, n, n);
-  const data = pen.getImageData(0, 0, n, n).data, gray = new Float32Array(n * n), steep = [];
-  for (let i = 0; i < gray.length; i++) gray[i] = .3 * data[i * 4] + .59 * data[i * 4 + 1] + .11 * data[i * 4 + 2];
+  pen.drawImage(photo, x - side / 2, y - side / 2, side, side, 0, 0, n * k, n * k);
+  const data = pen.getImageData(0, 0, n * k, n * k).data, gray = new Float32Array(n * n), steep = [];
+  for (let i = 0; i < data.length / 4; i++)
+    gray[Math.floor(i / (n * k * k)) * n + Math.floor(i % (n * k) / k)] += (.3 * data[i * 4] + .59 * data[i * 4 + 1] + .11 * data[i * 4 + 2]) / (k * k);
   const weak = eyeSmooth(gray, n, 1), strong = eyeSmooth(gray, n, 2), slope = (list, i) => Math.hypot(list[i + 1] - list[i - 1], list[i + n] - list[i - n]);
   for (let v = 3; v < n - 3; v++) for (let u = 3; u < n - 3; u++) steep.push([slope(weak, v * n + u), slope(strong, v * n + u)]);
   steep.sort((a, b) => b[0] - a[0]);
