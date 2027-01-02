@@ -8152,7 +8152,7 @@ const inspectMp4Video=async (blob,videoRanges=[])=>{
 };
 
 // ぷよリールが組み合わせる版の印。ぷよリールの機能に関わる変更をしたら PuyoReel.html の expectedStudioBuild と一緒に更新する。
-const REEL_STUDIO_BUILD='2027-01-02-b';
+const REEL_STUDIO_BUILD='2027-01-02-c';
 // 観測用（ぷよリールの ?diag=1）: 動画要素の読み込み段階・停止中か・位置合わせ中か・再生位置。
 const vlogDiagVideoState=video=>video ? {rs:video.readyState,paused:video.paused,seeking:video.seeking,
   ct:Number((video.currentTime||0).toFixed(2))} : null;
@@ -11055,6 +11055,61 @@ const vlogDemuxAudioFromBlob=async (MP4Box,blob,mark=()=>{},range=null)=>{
 // mp4box はこの形式を音のトラックとして扱わない（vlogDemuxAudioFromBlob が no-audio-track を返す）ため。
 // 返す left/right は base 秒（元の時刻）からの音。range={from,to}（元の時刻・秒）を渡すと、その範囲にかかる部分だけを読む。
 // 音のトラック自体がなければ reason 'no-pcm-track'、形式が読めなければ 'unsupported-pcm' を返す。
+// 観測用（ぷよリールの ?diag=1）: 動画ファイルの映像の目次から、形式・縦横・長さ・コマ数・キーフレームの数と間隔を読む。
+// キーフレームの間隔が長いと、途中への位置合わせ（シーク）はその間を全部展開するので遅くなる。
+const vlogReadVideoInfo=async blob=>{
+  let moovPos=-1,moovSize=0;
+  for(let pos=0;pos+8<=blob.size;){
+    const head=new DataView(await blob.slice(pos,pos+16).arrayBuffer());
+    let size=head.getUint32(0);
+    const kind=String.fromCharCode(head.getUint8(4),head.getUint8(5),head.getUint8(6),head.getUint8(7));
+    if(size===1 && head.byteLength>=16) size=head.getUint32(8)*4294967296+head.getUint32(12);
+    else if(size===0) size=blob.size-pos;
+    if(size<8) break;
+    if(kind==='moov'){ moovPos=pos; moovSize=size; break; }
+    pos+=size;
+  }
+  const mb=blob.size/1048576;
+  if(moovPos<0) return {reason:'目次（moov）がない',mb};
+  if(moovSize>32*1024*1024) return {reason:'目次が大きすぎる',mb};
+  const v=new DataView(await blob.slice(moovPos,moovPos+moovSize).arrayBuffer());
+  const name=at=>String.fromCharCode(v.getUint8(at),v.getUint8(at+1),v.getUint8(at+2),v.getUint8(at+3));
+  const children=box=>{
+    const out=[];
+    for(let at=box.body;at+8<=box.end;){
+      let size=v.getUint32(at),head=8;
+      if(size===1){ size=v.getUint32(at+8)*4294967296+v.getUint32(at+12); head=16; }
+      else if(size===0) size=box.end-at;
+      if(size<head || at+size>box.end) break;
+      out.push({kind:name(at+4),start:at,body:at+head,end:at+size});
+      at+=size;
+    }
+    return out;
+  };
+  const child=(box,kind)=>box && children(box).find(b=>b.kind===kind);
+  const trak=children({body:8,end:v.byteLength}).filter(b=>b.kind==='trak').find(t=>{
+    const hdlr=child(child(t,'mdia'),'hdlr');return hdlr && name(hdlr.body+8)==='vide';
+  });
+  if(!trak) return {reason:'映像のトラックがない',mb};
+  const tkhd=child(trak,'tkhd'),mdia=child(trak,'mdia'),mdhd=child(mdia,'mdhd'),stbl=child(child(mdia,'minf'),'stbl');
+  const stsd=child(stbl,'stsd'),stts=child(stbl,'stts'),stss=child(stbl,'stss');
+  if(!tkhd || !mdhd || !stsd || !stts) return {reason:'目次が足りない',mb};
+  const wide=v.getUint8(tkhd.body)===1;
+  const width=Math.round(v.getUint32(tkhd.body+(wide?88:76))/65536),height=Math.round(v.getUint32(tkhd.body+(wide?92:80))/65536);
+  const timescale=v.getUint32(mdhd.body+(v.getUint8(mdhd.body)===1?20:12));
+  const codec=name(stsd.body+12);
+  // 各コマの時刻（stts）と、キーフレームのコマ番号（stss。なければ全部キーフレーム）。
+  const times=[];let t=0;
+  for(let i=0,n=v.getUint32(stts.body+4);i<n;i++){
+    const count=v.getUint32(stts.body+8+i*8),delta=v.getUint32(stts.body+12+i*8);
+    for(let j=0;j<count;j++){ times.push(t/timescale); t+=delta; }
+  }
+  const seconds=t/timescale,frames=times.length;
+  const keys=stss ? Array.from({length:v.getUint32(stss.body+4)},(_,i)=>times[v.getUint32(stss.body+8+i*4)-1]).filter(x=>x!=null) : times.slice();
+  const gaps=keys.map((k,i)=>(i<keys.length-1?keys[i+1]:seconds)-k);
+  return {codec,width,height,seconds,frames,fps:seconds>0?frames/seconds:0,keyframes:keys.length,
+    maxKeyGap:gaps.length?Math.max(...gaps):seconds,avgKeyGap:keys.length?seconds/keys.length:seconds,mb,mbps:seconds>0?blob.size*8/seconds/1e6:0};
+};
 const vlogReadPcmAudio=async (blob,range=null)=>{
   let moovPos=-1,moovSize=0;
   for(let pos=0;pos+8<=blob.size;){
@@ -12267,6 +12322,9 @@ function App(){
   const previewAutoplayMutedRef = useRef(new WeakSet());
   // 診断用: 動画要素がいつ・なぜ作られたかと、再生タップの時刻・周回数。
   const previewVideoBirthRef = useRef(new WeakMap());
+  // 観測用（ぷよリールの ?diag=1）: プレビューの位置合わせ（シーク）ごとの、頼んだときの状態と終わるまでの時間。
+  const reelSeekLogRef = useRef([]);
+  const reelVideoInfoRef = useRef(new Map());
   const previewTapRef = useRef({at:null,run:0});
   // 診断用: 再生中になってから再生位置が実際に進み出すまでを要素ごとに測る。
   const previewAdvanceProbeRef = useRef(new WeakMap());
@@ -16456,6 +16514,14 @@ function App(){
     if(phase==='active-entry' && !video.paused && Math.abs(video.currentTime-target)<0.35) return true;
     try{
       const from=Number(video.currentTime.toFixed(3)),wasPaused=video.paused;
+      if(new URLSearchParams(location.search).has('puyoReel')){
+        let loaded=0,alive=0;
+        videoRefs.current.forEach(other=>{ if(other!==video && other.readyState>=2) loaded++; if(other!==video && other.readyState>=1) alive++; });
+        const entry={index:clipsRef.current.findIndex(c=>c.id===clip.id)+1,name:clip.name||'',phase,from,target:Number(target.toFixed(2)),
+          paused:wasPaused,rs:video.readyState,loaded,alive,at:performance.now(),ms:null};
+        video.addEventListener('seeked',()=>{ entry.ms=Math.round(performance.now()-entry.at); entry.playing=!video.paused; },{once:true});
+        const log=reelSeekLogRef.current;log.push(entry);if(log.length>16) log.shift();
+      }
       video.currentTime=target;
       recordPreviewDiagnostic('media-seek-request',{clip:clip.name,phase,from,paused:wasPaused,
         target:Number(target.toFixed(3)),timelineTime:Number(timeRef.current.toFixed(3))});
@@ -22957,8 +23023,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
   // Keep only small, successful results. Replacing a media element releases
   // all its entries, and changes to trims, speed or marks have distinct keys.
   const analysisCacheRef=useRef(new WeakMap());
-  // count: 返す候補の数（既定2）。3以上のとき（ぷよリールの「テンポよく」）は、候補どうしが重ならないように windowSec 以上離す。
-  const analyzeGood3SecClip = useCallback(async (video, clip, onProgress, windowSec=3, count=2)=>{
+  // count: 返す候補の数（既定2）。spread（ぷよリールの「テンポよく」）のときは、候補どうしが重ならないように windowSec 以上離す。
+  const analyzeGood3SecClip = useCallback(async (video, clip, onProgress, windowSec=3, count=2, spread=false)=>{
     const sourceStart=clip.trimStart||0;
     const cutRate=clip._cutGroupId?(clip._playbackRate||1):1;
     const realDuration=Number.isFinite(video.duration) && video.duration>0 ? video.duration : sourceStart+clip.duration;
@@ -22969,8 +23035,8 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
     if(video.error || !(video.currentSrc || video.src)) return {status:'error',reason:'動画を読み込めません',candidates:[],attempted:0,valid:0,verified:0};
     const results=analysisCacheRef.current.get(video)||new Map();
     const key=JSON.stringify([video.src,video.currentSrc,sourceStart,span,cutRate,windowSec,
-      (clip._finderMarks||[]).map(mark=>mark.sourceTime),count]);
-    const apart=count>2 ? windowSec : 0;
+      (clip._finderMarks||[]).map(mark=>mark.sourceTime),count,spread]);
+    const apart=spread ? windowSec : 0;
     if(results.has(key)){
       const saved=results.get(key);
       return {...saved,candidates:saved.candidates.map(c=>({...c}))};
@@ -26574,7 +26640,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
             const saved=ranges.get(clip.id),key=`tempo:${len.toFixed(3)}:${count}:${clip.duration.toFixed(3)}`;
             if(saved?.has(key)) return saved.get(key);
             options.onProgress?.(index,total);
-            const result=await analyzeGood3SecClip(videoRefs.current.get(clip.id),clip,()=>{},len,count);
+            const result=await analyzeGood3SecClip(videoRefs.current.get(clip.id),clip,()=>{},len,count,true);
             const starts=(result.candidates||[]).map(c=>c.start);
             if(starts.length) saved?.set(key,starts);
             return starts;
@@ -26835,6 +26901,27 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           next:c._transitionToNext?{type:c._transitionToNext.type,duration:c._transitionToNext.duration||0}:null}))
       }),
       diagVideos:clear=>{ if(clear) reelVideoTraceRef.current=[]; return reelVideoTraceRef.current.map(trace=>({...trace})); },
+      diagSeeks:clear=>{
+        if(clear) reelSeekLogRef.current=[];
+        const now=performance.now();
+        return reelSeekLogRef.current.map(({at,...entry})=>({...entry,waited:entry.ms==null?Math.round(now-at):null}));
+      },
+      // 動画ファイルごとの映像の情報。初めて呼ばれたときに読み始め、読み終わるまでは reading を返す。
+      diagVideoFiles:()=>{
+        const seen=new Set(),out=[];
+        for(const c of clipsRef.current){
+          if(c.type!=='video' || !c.url || seen.has(c.url)) continue;
+          seen.add(c.url);
+          const cache=reelVideoInfoRef.current;
+          if(!cache.has(c.url)){
+            cache.set(c.url,{reading:true});
+            fetch(c.url).then(r=>r.blob()).then(vlogReadVideoInfo)
+              .then(info=>cache.set(c.url,info),error=>cache.set(c.url,{reason:String(error?.message||error)}));
+          }
+          out.push({name:String(c._cutSegment?.rootName||c.name||''),info:{...cache.get(c.url)}});
+        }
+        return out;
+      },
       diagStack:clear=>{
         if(clear) reelStackDiagRef.current=null;
         const d=reelStackDiagRef.current;
