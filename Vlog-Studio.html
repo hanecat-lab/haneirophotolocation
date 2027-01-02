@@ -11228,6 +11228,12 @@ const vlogDemuxAudio=(MP4Box,arrayBuffer)=>new Promise(resolve=>{
 });
 // なめらか書き出しの音の段取り（一括合成用の純粋関数）。音量は実時間の書き出しと同じ計算にそろえる。
 // 素材の音量: トランジションの重なりで、入る側はフェードイン、出る側はフェードアウト。
+// ぷよリールの「余韻のフェードアウト」: 最後の素材に付けた _reelFadeOut 秒で、映像は黒へ・音は0へ落とす。1 が落とさない状態。
+const vlogReelFadeOutGain=(clip,t)=>{
+  const span=Math.min(clip?._reelFadeOut||0,clip?.duration||0);
+  if(!(span>0)) return 1;
+  return Math.max(0,Math.min(1,(clip.timelineStart+clip.duration-t)/span));
+};
 const vlogExportClipVolume=(items,clip,t)=>{
   let volume=1;
   const sceneIndex=items.findIndex(item=>item.id===(clip._splitGroupId||clip.id));
@@ -11241,7 +11247,7 @@ const vlogExportClipVolume=(items,clip,t)=>{
     const span=Math.max(0.01,clip._transitionToNext.duration||0.5);
     volume=Math.min(volume,Math.max(0,(clip.timelineStart+clip.duration-t)/span));
   }
-  return volume;
+  return volume*vlogReelFadeOutGain(clip,t);
 };
 const vlogFrameAudioSteps=(start,end,step,gainAt)=>{
   const gains=[];
@@ -15070,6 +15076,15 @@ function App(){
         drawVlogCaption(ctx,txt,cw,ch,{elapsed, remaining, totalDuration: txt.end - txt.start});
       });
     });
+
+    // ぷよリールの「余韻のフェードアウト」: 最後の素材の終わりで、文字も含めて画面全体を黒へ落とす。
+    const fadeGain=vlogReelFadeOutGain(clipsNow[clipsNow.length-1],t);
+    if(fadeGain<1){
+      ctx.save();
+      ctx.setTransform(1,0,0,1,0,0);ctx.globalAlpha=1;ctx.globalCompositeOperation='source-over';ctx.filter='none';
+      ctx.fillStyle=`rgba(0,0,0,${1-fadeGain})`;ctx.fillRect(0,0,c.width,c.height);
+      ctx.restore();
+    }
   },[fitMode, filterIntensity, aspectMode, verticalPriority, autoVerticalDetect]);
 
   useEffect(()=>{ drawFrameRef.current = drawFrame; },[drawFrame]);
@@ -16765,6 +16780,7 @@ function App(){
               const t = audioCrossfadeProgress;
               targetGain = vlogClipSourceGain(active,sourceAudioVolumeRef.current) * Math.cos(t * Math.PI / 2);
             }
+            targetGain*=vlogReelFadeOutGain(active,t);
             // スムーズにランプ
             // 뿌옇다霧漏れ v2.2 - Phase2で0.85ダッキング (Mio案)
             try{
@@ -16785,6 +16801,7 @@ function App(){
          !previewAudioGraphFailedRef.current.has(activeVideo)){
         let fallbackGain=vlogClipSourceGain(active,sourceAudioVolumeRef.current);
         if(audioCrossfadeActive)fallbackGain*=Math.cos(audioCrossfadeProgress*Math.PI/2);
+        fallbackGain*=vlogReelFadeOutGain(active,t);
         activeVideo.volume=fallbackGain;
         activeVideo.muted=fallbackGain===0 || previewAutoplayMutedRef.current.has(activeVideo);
       }
@@ -26685,6 +26702,20 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
           snap:list.filter(c=>c._reelSnap).length,snapHook:list.filter(c=>c._reelSnap && c._reelHook).length,
           snapKinds:[...new Set(list.map(c=>c._reelSnap).filter(Boolean))].join('/')};
       },
+      // ぷよリールの「余韻のフェードアウト」: 最後の素材にだけ秒数を付ける（0 なら外す）。並びが変わったら付け直す。
+      setFadeOut(seconds){
+        const value=Math.max(0,Number(seconds)||0);
+        let changed=false;
+        const list=clipsRef.current.map((c,i,arr)=>{
+          const want=i===arr.length-1 ? value : 0;
+          if((c._reelFadeOut||0)===want) return c;
+          changed=true;
+          const next={...c};
+          if(want) next._reelFadeOut=want; else delete next._reelFadeOut;
+          return next;
+        });
+        if(changed){ clipsRef.current=list;setClips(list);drawFrameRef.current._forceNext=true; }
+      },
       // ぷよリールの冒頭の仕掛け。kind が空なら外す。以後のタイミングの計算でも自動で付け直す。
       // 「時間を決めて作る」用：この設定で冒頭を付けたとき、本編の始まりが何秒遅れるか（付けずに計算する）。
       hookLength(settings){
@@ -26716,7 +26747,7 @@ const vlogSnapCutsToBeats=(clips,beats)=>{
         total:durationRef.current,
         clips:clipsRef.current.map(c=>({type:c.type,name:c.name||'',hook:!!c._reelHook,source:c._sourceDuration??null,
           duration:c.duration,trimStart:c.trimStart||0,start:c.timelineStart,rate:vlogClipSourceRate(c),
-          planned:reelCutsRef.current.get(c.id)?.length??null,gain:vlogClipSourceGain(c,sourceAudioVolume),
+          planned:reelCutsRef.current.get(c.id)?.length??null,gain:vlogClipSourceGain(c,sourceAudioVolume),fade:c._reelFadeOut||0,
           next:c._transitionToNext?{type:c._transitionToNext.type,duration:c._transitionToNext.duration||0}:null}))
       }),
       diagVideos:clear=>{ if(clear) reelVideoTraceRef.current=[]; return reelVideoTraceRef.current.map(trace=>({...trace})); },
